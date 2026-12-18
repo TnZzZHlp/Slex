@@ -1339,5 +1339,73 @@ mod tests {
             ocr_scroll.rect
         );
         assert!(ocr_rt.find("ocr-result-text").is_some());
+
+        // 5. Empty OCR result in TranslateAndShow mode must stop running and show notice
+        let mut st_empty = ocr_rt.state;
+        st_empty.ocr_submit_seq = st_empty.ocr_submit_seq.wrapping_add(1);
+        let seq = st_empty.ocr_submit_seq;
+        st_empty.ocr_session.running = true;
+        st_empty.ocr_session.request_id = None;
+        st_empty.ocr_notice = None;
+        st_empty.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
+            request_id: slex_core::RequestId(909),
+            client_seq: seq,
+            text: "   \n ".into(),
+            mode: OcrMode::TranslateAndShow,
+            latency_ms: 8,
+        });
+        assert!(
+            !st_empty.ocr_session.running,
+            "blank OCR text in TranslateAndShow must terminate ocr_session.running"
+        );
+        assert!(st_empty.ocr_notice.is_some());
+
+        // 6. Hot-reloading provider config must be picked up immediately by RetryProvider
+        let mut updated_cfg = st_empty.config.clone();
+        let target_id = p0_id.clone();
+        for t in &mut updated_cfg.translators {
+            if t.id == target_id {
+                t.kind = slex_core::config::TranslatorKind::Mock {
+                    latency_ms: 5,
+                    chunk_delay_ms: 2,
+                    simulate_error: Some("reloaded-config-sentinel".into()),
+                };
+            }
+        }
+        let _ = st_empty
+            .backend
+            .as_ref()
+            .unwrap()
+            .send(slex_core::BackendCommand::UpdateConfig(Box::new(
+                updated_cfg,
+            )));
+        for _ in 0..50 {
+            st_empty.poll_tick(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        st_empty.retry_active_provider();
+        let mut got_reloaded = false;
+        for _ in 0..100 {
+            st_empty.poll_tick(0.0);
+            if st_empty
+                .providers
+                .iter()
+                .find(|p| p.id == p0_id)
+                .is_some_and(|p| {
+                    !p.streaming
+                        && p.error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("reloaded-config-sentinel"))
+                })
+            {
+                got_reloaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            got_reloaded,
+            "single-provider retry after config reload must use updated translator config"
+        );
     }
 }

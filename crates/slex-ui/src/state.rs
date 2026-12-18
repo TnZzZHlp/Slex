@@ -2288,6 +2288,11 @@ impl SlexAppState {
                 if let Some(eng) = self.ocr_engines.get_mut(idx) {
                     eng.recognized_text.clone_from(&text);
                 }
+                if text.trim().is_empty() {
+                    self.ocr_session.running = false;
+                    self.ocr_notice = Some("未在选区中识别到文字".into());
+                    return true;
+                }
                 match mode {
                     OcrMode::SilentCopyToClipboard => {
                         self.ocr_session.running = false;

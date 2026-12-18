@@ -426,8 +426,9 @@ impl Scheduler {
     }
 
     /// Retries a single provider card within an active operation (translation or OCR).
-    /// Cancels that provider's previous attempt, increments its `AttemptId`, and reuses
-    /// the snapshotted translator for this operation without touching other cards.
+    /// Cancels that provider's previous attempt, increments its `AttemptId`, and resolves
+    /// the latest configured translator for `provider_id` so credential/endpoint hot-reloads
+    /// take effect immediately on retry without touching other cards.
     /// `TranslationFinished` is emitted once all providers in the operation reach a terminal state.
     pub fn retry_provider(&mut self, request_id: RequestId, provider_id: &str) -> bool {
         let internal_tx = self.internal_tx.clone();
@@ -439,6 +440,15 @@ impl Scheduler {
                 error: reason.to_string(),
             });
             false
+        };
+
+        let Some(latest_translator) = self
+            .translators
+            .iter()
+            .find(|t| t.id() == provider_id)
+            .cloned()
+        else {
+            return reject(self, "该翻译源已在最新设置中移除或禁用");
         };
 
         let Some(active) = self.operation_by_id_mut(request_id) else {
@@ -459,12 +469,13 @@ impl Scheduler {
         let next_cancel = active.cancel.child_token();
         run.attempt_id = next_attempt;
         run.cancel = next_cancel.clone();
+        run.translator = Arc::clone(&latest_translator);
         run.finished = false;
 
         spawn_provider_attempt(
             request_id,
             next_attempt,
-            Arc::clone(&run.translator),
+            latest_translator,
             trans.request.clone(),
             next_cancel,
             internal_tx,
