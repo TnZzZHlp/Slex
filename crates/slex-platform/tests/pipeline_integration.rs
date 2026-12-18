@@ -101,6 +101,7 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
                 height: 2,
             }),
             mode: OcrMode::TranslateAndShow,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -155,25 +156,26 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
 }
 
 #[tokio::test]
-async fn p0_01_stale_ocr_never_overwrites_newer_manual_translation() {
+async fn p0_01_ocr_and_manual_translation_run_in_independent_concurrent_slots() {
     let slow_ocr = Arc::new(DelayedNativeOcr {
         delay: Duration::from_millis(120),
-        text: "STALE OCR TEXT".into(),
+        text: "CONCURRENT OCR TEXT".into(),
     });
     let ocr_engine = Arc::new(slex_platform::NativeOcrAdapter::new(slow_ocr, None));
     let mut handle = BackendHandle::spawn(test_config(), Some(ocr_engine), None).unwrap();
 
     let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
-    // 1. Start slow OCR (RequestId #1)
+    // 1. Start slow OCR in OCR slot (RequestId #1)
     handle
         .send(BackendCommand::RunOcr {
             image: img,
             crop: None,
             mode: OcrMode::TranslateAndShow,
+            client_seq: 1,
         })
         .unwrap();
 
-    // 2. Immediately supersede with a manual translation (RequestId #2)
+    // 2. Immediately start a manual translation in Translator slot (RequestId #2)
     tokio::time::sleep(Duration::from_millis(15)).await;
     handle
         .send(BackendCommand::Translate {
@@ -182,28 +184,46 @@ async fn p0_01_stale_ocr_never_overwrites_newer_manual_translation() {
             target: Language::ZhCn,
             trigger: TriggerSource::ManualInput,
             clean_options: None,
+            client_seq: 2,
         })
         .unwrap();
 
-    // Wait long enough for the slow OCR blocking thread to finish and confirm ZERO stale events arrive.
+    // Both independent window slots should complete cleanly without cancelling or clobbering each other.
     let mut manual_finished = false;
-    let deadline = tokio::time::sleep(Duration::from_millis(350));
+    let mut ocr_completed = false;
+    let mut ocr_translation_finished = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(2));
     tokio::pin!(deadline);
 
     loop {
+        if manual_finished && ocr_completed && ocr_translation_finished {
+            break;
+        }
         tokio::select! {
             _ = &mut deadline => break,
             ev = handle.recv_event() => {
                 match ev.unwrap() {
-                    BackendEvent::OcrCompleted { .. } => {
-                        panic!("stale OCR completed event must never be committed after newer translation");
+                    BackendEvent::OcrCompleted { request_id, text, .. } => {
+                        assert_eq!(request_id, RequestId(1));
+                        assert_eq!(text, "CONCURRENT OCR TEXT");
+                        ocr_completed = true;
                     }
-                    BackendEvent::TranslationStarted { cleaned_text, .. } => {
-                        assert_eq!(cleaned_text, "Fresh user text");
+                    BackendEvent::TranslationStarted { request_id, cleaned_text, trigger, .. } => {
+                        if request_id == RequestId(2) {
+                            assert_eq!(trigger, TriggerSource::ManualInput);
+                            assert_eq!(cleaned_text, "Fresh user text");
+                        } else {
+                            assert_eq!(request_id, RequestId(1));
+                            assert_eq!(trigger, TriggerSource::OcrCapture);
+                            assert_eq!(cleaned_text, "CONCURRENT OCR TEXT");
+                        }
                     }
                     BackendEvent::TranslationFinished { request_id } => {
-                        assert_eq!(request_id, RequestId(2));
-                        manual_finished = true;
+                        if request_id == RequestId(2) {
+                            manual_finished = true;
+                        } else if request_id == RequestId(1) {
+                            ocr_translation_finished = true;
+                        }
                     }
                     _ => {}
                 }
@@ -211,7 +231,12 @@ async fn p0_01_stale_ocr_never_overwrites_newer_manual_translation() {
         }
     }
 
-    assert!(manual_finished);
+    assert!(manual_finished, "manual translation should finish");
+    assert!(ocr_completed, "OCR should complete independently");
+    assert!(
+        ocr_translation_finished,
+        "OCR chained translation should finish independently"
+    );
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
 }
 
@@ -230,6 +255,7 @@ async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
             image: img,
             crop: None,
             mode: OcrMode::TranslateAndShow,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -278,6 +304,7 @@ async fn p0_03_retry_provider_increments_attempt_id_and_cancels_previous_attempt
             target: Language::ZhCn,
             trigger: TriggerSource::ManualInput,
             clean_options: None,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -347,6 +374,7 @@ async fn p0_08_drop_is_non_blocking_even_with_slow_native_ocr() {
             image: img,
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -383,6 +411,7 @@ async fn p1_05_transactional_config_update_preserves_existing_state_on_failure()
             target: Language::ZhCn,
             trigger: TriggerSource::ManualInput,
             clean_options: None,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -412,6 +441,7 @@ async fn ocr_silent_copy_does_not_trigger_translation() {
             image: img,
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -486,6 +516,7 @@ async fn r2_02_event_queue_never_drops_terminal_events_under_delta_flood() {
             target: Language::ZhCn,
             trigger: TriggerSource::ManualInput,
             clean_options: None,
+            client_seq: 1,
         })
         .unwrap();
 
@@ -562,5 +593,116 @@ async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dy
     let ev = handle.recv_event().await.unwrap();
     assert!(matches!(ev, BackendEvent::ConfigUpdated));
 
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn slot_scoped_cancellation_keeps_other_window_running() {
+    let slow_ocr = Arc::new(DelayedNativeOcr {
+        delay: Duration::from_millis(80),
+        text: "SURVIVING OCR".into(),
+    });
+    let ocr_engine = Arc::new(slex_platform::NativeOcrAdapter::new(slow_ocr, None));
+    let mut cfg = test_config();
+    cfg.translators = vec![TranslatorConfig {
+        id: "slow_tr".into(),
+        name: "Slow Translator".into(),
+        enabled: true,
+        kind: TranslatorKind::Mock {
+            latency_ms: 80,
+            chunk_delay_ms: 0,
+            simulate_error: None,
+        },
+    }];
+    let mut handle = BackendHandle::spawn(cfg, Some(ocr_engine), None).unwrap();
+
+    // 1. Start OCR (#1) and Translation (#2), then CancelTranslation -> OCR must still complete!
+    let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            client_seq: 10,
+        })
+        .unwrap();
+    handle
+        .send(BackendCommand::Translate {
+            text: "Cancelled manual".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+            client_seq: 20,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle.send(BackendCommand::CancelTranslation).unwrap();
+
+    let mut ocr_done = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(deadline);
+    loop {
+        if ocr_done {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = handle.recv_event() => {
+                if let Some(BackendEvent::OcrCompleted { client_seq, text, .. }) = ev {
+                    assert_eq!(client_seq, 10);
+                    assert_eq!(text, "SURVIVING OCR");
+                    ocr_done = true;
+                }
+            }
+        }
+    }
+    assert!(ocr_done, "CancelTranslation must not cancel OCR");
+
+    // 2. Start OCR (#3) and Translation (#4), then CancelOcr -> Translation must still complete!
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            client_seq: 11,
+        })
+        .unwrap();
+    handle
+        .send(BackendCommand::Translate {
+            text: "Surviving manual".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+            client_seq: 21,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle.send(BackendCommand::CancelOcr).unwrap();
+
+    let mut tr_done = false;
+    let deadline2 = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(deadline2);
+    loop {
+        if tr_done {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline2 => break,
+            ev = handle.recv_event() => {
+                match ev {
+                    Some(BackendEvent::OcrCompleted { client_seq: 11, .. }) => {
+                        panic!("cancelled OCR must not complete");
+                    }
+                    Some(BackendEvent::TranslationFinished { .. }) => {
+                        tr_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(tr_done, "CancelOcr must not cancel manual translation");
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
 }

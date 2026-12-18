@@ -5,37 +5,12 @@ mod icons;
 mod state;
 mod theme;
 mod views;
+mod windows;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, el};
+use rune::{App, AppSpec, Tx, Waker};
 use slex_core::BackendHandle;
 
 use crate::state::{ActiveScreen, SettingsTab, SlexAppState, ThemeMode};
-use crate::theme::SlexTheme;
-use crate::views::ocr_panel::view_ocr_panel;
-use crate::views::settings::view_settings;
-use crate::views::translator_mini::view_translator_mini;
-
-fn view(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
-    let dark = s.is_dark(cx.system_dark());
-    let t = SlexTheme::for_dark(dark);
-    let mut layer = Vec::new();
-
-    let body = match s.screen {
-        ActiveScreen::TranslatorMini => view_translator_mini(s, &t, &mut layer),
-        ActiveScreen::OcrPanel => view_ocr_panel(s, &t, &mut layer),
-        ActiveScreen::Settings(tab) => view_settings(s, tab, &t, &mut layer),
-    };
-
-    if layer.is_empty() {
-        body
-    } else {
-        let mut root = el().w_full().h_full().child(body);
-        for overlay in layer {
-            root = root.child(overlay);
-        }
-        root
-    }
-}
 
 fn setup_backend(s: &mut SlexAppState, waker: Waker) {
     let system_ocr = s.platform.core_ocr_engine(None);
@@ -45,7 +20,7 @@ fn setup_backend(s: &mut SlexAppState, waker: Waker) {
         }
         Err(e) => {
             tracing::error!("failed to spawn slex-core backend: {e}");
-            s.status_notice = Some(format!("后端初始化失败：{e}"));
+            s.global_notice = Some(format!("后端初始化失败：{e}"));
         }
     }
 }
@@ -54,58 +29,16 @@ fn poll(s: &mut SlexAppState, now: f64, _tx: &mut Tx) -> bool {
     s.poll_tick(now)
 }
 
-fn on_key(s: &mut SlexAppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if ev.key == Key::Escape {
-        if s.sources_popover_open || s.ocr_popover_open || s.active_dropdown.is_some() {
-            s.sources_popover_open = false;
-            s.ocr_popover_open = false;
-            s.active_dropdown = None;
-            return true;
-        }
-        return s.navigate_back();
+fn on_mini_focus(s: &mut SlexAppState, focused: bool, _tx: &mut Tx) {
+    if !focused
+        && s.has_global_recovery_entry
+        && s.auto_hide_on_blur
+        && !s.mini_pinned
+        && !s.is_demo_scene
+        && let Some(w) = &s.mini_window
+    {
+        w.hide();
     }
-
-    if ev.mods.cmd {
-        match &ev.key {
-            Key::Command(ch) if ('1'..='9').contains(ch) => {
-                let idx = (*ch as usize) - ('1' as usize);
-                match s.screen {
-                    ActiveScreen::TranslatorMini => {
-                        s.select_enabled_provider_index(idx);
-                        return true;
-                    }
-                    ActiveScreen::OcrPanel => {
-                        s.select_ocr_engine(idx);
-                        return true;
-                    }
-                    ActiveScreen::Settings(_) => {}
-                }
-            }
-            Key::Command('p' | 'P') => {
-                s.pinned = !s.pinned;
-                return true;
-            }
-            Key::Command(',') => {
-                s.navigate_to(ActiveScreen::Settings(SettingsTab::General));
-                return true;
-            }
-            Key::Command('o' | 'O') if ev.mods.shift => {
-                s.navigate_to(ActiveScreen::OcrPanel);
-                return true;
-            }
-            Key::Command('c' | 'C') if ev.mods.shift => {
-                match s.screen {
-                    ActiveScreen::TranslatorMini => s.trigger_copy_mini(),
-                    ActiveScreen::OcrPanel => s.trigger_copy_ocr(),
-                    ActiveScreen::Settings(_) => {}
-                }
-                return true;
-            }
-            _ => {}
-        }
-    }
-
-    false
 }
 
 fn scene_mini_light(s: &mut SlexAppState) {
@@ -176,8 +109,8 @@ fn main() {
         )
         .try_init();
 
-    rune::run(AppSpec::<SlexAppState> {
-        min_size: Some((540.0, 420.0)),
+    let spec = AppSpec::<SlexAppState> {
+        min_size: Some(windows::MINI_MIN_SIZE),
         scenes: &[
             ("mini-light", scene_mini_light),
             ("mini-dark", scene_mini_dark),
@@ -191,9 +124,35 @@ fn main() {
         ],
         setup: Some(setup_backend),
         poll: Some(poll),
-        on_key: Some(on_key),
-        ..AppSpec::new("Slex", (640.0, 460.0), SlexAppState::new, view)
+        on_key: Some(windows::on_key_mini),
+        ..AppSpec::new(
+            "Slex",
+            windows::MINI_DEFAULT_SIZE,
+            SlexAppState::new,
+            windows::view_mini_window,
+        )
+    };
+
+    let app = App::new(spec)
+        .window_options(windows::borderless_window_options(
+            true,
+            windows::MINI_MIN_SIZE,
+        ))
+        .window_backdrop(windows::platform_window_backdrop())
+        .on_focus(on_mini_focus);
+
+    let app_handle = app.handle();
+    let app = app.on_window(move |window| {
+        let win = window.clone();
+        let handle = app_handle.clone();
+        app_handle.update(move |s, _| {
+            win.set_always_on_top(s.mini_pinned);
+            s.mini_window = Some(win);
+            s.app_handle = Some(handle);
+        });
     });
+
+    app.run();
 }
 
 #[cfg(test)]
@@ -206,7 +165,7 @@ mod tests {
     use slex_core::config::{TranslatorConfig, TranslatorKind};
     use slex_core::{
         AppConfig, AttemptId, BackendEvent, ConfigStore, ImageData, Language, OcrMode,
-        ProviderDescriptor, RequestId, TriggerSource,
+        OperationSlot, ProviderDescriptor, RequestId, TriggerSource,
     };
     use slex_platform::{ClipboardAndSelection, MockPlatform, PlatformServices};
 
@@ -222,11 +181,8 @@ mod tests {
     }
 
     fn temp_config_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "slex-ui-test-{}-{}",
-            std::process::id(),
-            name
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("slex-ui-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("config.toml")
     }
@@ -352,12 +308,14 @@ mod tests {
 
         // Failing clipboard (stub platform on Linux) must NOT show copied_feedback.
         let stub_platform: PlatformServices = slex_platform::stub::stub_services();
-        let mut fail_st =
-            SlexAppState::from_config_and_platform(temp_config_path("clipboard-fail"), stub_platform);
+        let mut fail_st = SlexAppState::from_config_and_platform(
+            temp_config_path("clipboard-fail"),
+            stub_platform,
+        );
         fail_st.load_stitch_demo_fixture();
         fail_st.trigger_copy_mini();
         assert!(!fail_st.copied_feedback);
-        assert!(fail_st.status_notice.is_some());
+        assert!(fail_st.mini_notice.is_some());
     }
 
     #[test]
@@ -371,11 +329,14 @@ mod tests {
         assert_eq!(st.target_lang, Language::En);
 
         // Simulate in-flight request followed by clear_source()
+        st.mini_submit_seq = 1;
         st.last_submitted_text = "Hello".into();
         st.translation_phase = crate::state::TranslationPhase::Submitting;
         let req = RequestId(7);
         assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
             request_id: req,
+            client_seq: 1,
+            slot: OperationSlot::Translation,
             raw_text: "Hello".into(),
             cleaned_text: "Hello".into(),
             source_lang: Language::En,
@@ -441,22 +402,24 @@ mod tests {
         });
         let mini_a_translation = st.active_provider().unwrap().translation.clone();
 
-        // Step 2: Run OCR B in OCR panel
-        st.navigate_to(ActiveScreen::OcrPanel);
+        // Step 2: Run OCR B in independent OCR window slot
         st.import_clipboard_image_for_ocr();
         pump_until(&mut st, |s| {
             let eng = s.active_ocr_engine().unwrap();
             !eng.recognized_text.is_empty() && eng.translated_text.contains("OCR Text B")
         });
 
-        // P0-A: Mini's input A and translation A must remain completely intact!
+        // Mini's input A and translation A must remain completely intact!
         assert_eq!(st.source_input.text, "Mini Text A");
-        assert_eq!(st.active_provider().unwrap().translation, mini_a_translation);
+        assert_eq!(
+            st.active_provider().unwrap().translation,
+            mini_a_translation
+        );
 
-        // P0-B: Starting Mini translation while OCR is running must immediately clear ocr_session.running.
+        // Multi-window concurrency: starting Mini translation does NOT cancel an active OCR session!
         st.ocr_session.running = true;
         st.trigger_translate();
-        assert!(!st.ocr_session.running);
+        assert!(st.ocr_session.running);
     }
 
     #[test]
@@ -520,7 +483,6 @@ mod tests {
         let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
         let ocr = st.platform.core_ocr_engine(None);
         st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
-        st.navigate_to(ActiveScreen::OcrPanel);
 
         st.import_clipboard_image_for_ocr();
         assert_eq!(st.ocr_session.image_size, Some((16, 8)));
@@ -537,40 +499,64 @@ mod tests {
     }
 
     #[test]
-    fn closed_loop_navigation_works_across_mini_ocr_and_settings() {
+    fn independent_windows_render_borderless_translucent_views_and_separate_pins() {
         let env = Env {
             system_dark: false,
             scale: 2.0,
         };
-        let (st, _mock) = mock_platform_state("nav-loop");
-        let mut rt = Runtime::new(st, view, (1000.0, 680.0), env);
-        rt.frame(0.0);
 
-        assert_eq!(rt.state.screen, ActiveScreen::TranslatorMini);
-        tap_key(&mut rt, "mini-open-ocr");
-        assert_eq!(rt.state.screen, ActiveScreen::OcrPanel);
+        // 1. Mini window renders its frameless titlebar & triggers independent OCR/Settings windows
+        let (st, _mock) = mock_platform_state("multi-win-mini");
+        let mut mini_rt = Runtime::new(st, windows::view_mini_window, (600.0, 420.0), env);
+        mini_rt.frame(0.0);
+        assert!(mini_rt.find("mini-titlebar").is_some());
+        assert!(mini_rt.find("mini-open-ocr").is_some());
+        assert!(mini_rt.find("mini-open-settings").is_some());
+        assert!(mini_rt.find("mini-close").is_some());
 
-        tap_key(&mut rt, "ocr-back");
-        assert_eq!(rt.state.screen, ActiveScreen::TranslatorMini);
+        // Pin toggles are independent per window
+        assert!(mini_rt.state.mini_pinned);
+        assert!(!mini_rt.state.ocr_pinned);
+        tap_key(&mut mini_rt, "mini-pin");
+        assert!(!mini_rt.state.mini_pinned);
+        assert!(!mini_rt.state.ocr_pinned);
 
-        tap_key(&mut rt, "mini-open-settings");
-        assert_eq!(rt.state.screen, ActiveScreen::Settings(SettingsTab::General));
+        // 2. Independent OCR window renders its own frameless titlebar & handles silent OCR copy
+        let (st_ocr, _mock2) = mock_platform_state("multi-win-ocr");
+        let mut ocr_rt = Runtime::new(st_ocr, windows::view_ocr_window, (840.0, 460.0), env);
+        ocr_rt.frame(0.0);
+        assert!(ocr_rt.find("ocr-titlebar").is_some());
+        assert!(ocr_rt.find("ocr-close").is_some());
+        tap_key(&mut ocr_rt, "ocr-pin");
+        assert!(ocr_rt.state.ocr_pinned);
+        ocr_rt.state.ocr_submit_seq = 5;
+        ocr_rt.state.ocr_session.running = true;
+        ocr_rt
+            .state
+            .apply_backend_event(BackendEvent::OcrCompleted {
+                request_id: RequestId(99),
+                client_seq: 5,
+                text: "Silent OCR".into(),
+                latency_ms: 12,
+                mode: OcrMode::SilentCopyToClipboard,
+            });
+        assert!(ocr_rt.state.ocr_copied_feedback);
 
-        tap_key(&mut rt, "settings-tab-sources");
-        assert_eq!(rt.state.screen, ActiveScreen::Settings(SettingsTab::Sources));
+        // 3. Independent Settings window renders tabs & close button without navigating away from Mini
+        let (st_set, _mock3) = mock_platform_state("multi-win-settings");
+        let mut set_rt = Runtime::new(st_set, windows::view_settings_window, (920.0, 620.0), env);
+        set_rt.frame(0.0);
+        assert!(set_rt.find("settings-close").is_some());
+        assert!(set_rt.find("settings-back").is_none());
+        assert_eq!(set_rt.state.settings_tab, SettingsTab::General);
+        tap_key(&mut set_rt, "settings-tab-sources");
+        assert_eq!(set_rt.state.settings_tab, SettingsTab::Sources);
 
-        tap_key(&mut rt, "settings-back");
-        assert_eq!(rt.state.screen, ActiveScreen::TranslatorMini);
-
-        // Also test OCR silent-copy mode routing (only accepted when OCR session is running)
-        rt.state.ocr_session.running = true;
-        rt.state.apply_backend_event(BackendEvent::OcrCompleted {
-            request_id: RequestId(99),
-            text: "Silent OCR".into(),
-            latency_ms: 12,
-            mode: OcrMode::SilentCopyToClipboard,
-        });
-        assert!(rt.state.ocr_copied_feedback);
+        // 4. WindowOptions helper produces borderless + transparent windows
+        let opts = windows::borderless_window_options(true, windows::MINI_MIN_SIZE);
+        assert!(opts.borderless);
+        assert!(opts.transparent);
+        assert!(opts.always_on_top);
     }
 
     #[test]
@@ -598,10 +584,13 @@ mod tests {
 
         // 2. P0-A: late OcrCapture TranslationStarted with same text as Mini Submitting MUST be rejected.
         st.cancel_pending_ocr();
+        st.mini_submit_seq = 10;
         st.last_submitted_text = "Hello".into();
         st.translation_phase = crate::state::TranslationPhase::Submitting;
         assert!(!st.apply_backend_event(BackendEvent::TranslationStarted {
             request_id: RequestId(50),
+            client_seq: 1,
+            slot: OperationSlot::Ocr,
             raw_text: "Hello".into(),
             cleaned_text: "Hello".into(),
             source_lang: Language::En,
@@ -613,22 +602,38 @@ mod tests {
                 supports_streaming: false,
             }],
         }));
-        assert_eq!(st.translation_phase, crate::state::TranslationPhase::Submitting);
+        assert_eq!(
+            st.translation_phase,
+            crate::state::TranslationPhase::Submitting
+        );
         assert!(st.active_request_id.is_none());
 
-        // 3. P0-B: late OcrCompleted after cancel_pending_ocr MUST be rejected (no text or clipboard write).
+        // 3. P1-02: stale OCR A events after OCR close + new OCR B submit MUST be rejected by client_seq.
+        st.ocr_submit_seq = 20;
+        st.ocr_session.running = true;
+        st.ocr_session.request_id = None;
         st.ocr_copied_feedback = false;
+        assert!(!st.apply_backend_event(BackendEvent::OcrStarted {
+            request_id: RequestId(51),
+            client_seq: 19,
+            mode: OcrMode::SilentCopyToClipboard,
+        }));
         assert!(!st.apply_backend_event(BackendEvent::OcrCompleted {
             request_id: RequestId(51),
+            client_seq: 19,
             text: "Late OCR".into(),
             latency_ms: 10,
             mode: OcrMode::SilentCopyToClipboard,
         }));
         assert!(!st.ocr_copied_feedback);
+        assert!(st.ocr_session.running);
+        assert!(st.ocr_session.request_id.is_none());
 
         // 4. P1: cancelled partial streaming text cannot be copied or promoted by swap_languages.
         assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
             request_id: RequestId(60),
+            client_seq: 10,
+            slot: OperationSlot::Translation,
             raw_text: "Hello".into(),
             cleaned_text: "Hello".into(),
             source_lang: Language::En,
@@ -650,11 +655,14 @@ mod tests {
         assert!(st.copyable_mini_text().is_none());
         assert_eq!(st.active_provider().unwrap().translation, "");
 
-        // 5. Round-4 P0-A: newer same-text resubmit (#62) supersedes earlier (#61) even if #61 arrived first.
+        // 5. P1-04: same-text rapid resubmit (#62, seq=12) rejects stale earlier (#61, seq=11).
+        st.mini_submit_seq = 12;
         st.last_submitted_text = "SameText".into();
         st.translation_phase = crate::state::TranslationPhase::Submitting;
-        assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
+        assert!(!st.apply_backend_event(BackendEvent::TranslationStarted {
             request_id: RequestId(61),
+            client_seq: 11,
+            slot: OperationSlot::Translation,
             raw_text: "SameText".into(),
             cleaned_text: "SameText".into(),
             source_lang: Language::En,
@@ -666,9 +674,11 @@ mod tests {
                 supports_streaming: false,
             }],
         }));
-        assert_eq!(st.active_request_id, Some(RequestId(61)));
+        assert!(st.active_request_id.is_none());
         assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
             request_id: RequestId(62),
+            client_seq: 12,
+            slot: OperationSlot::Translation,
             raw_text: "SameText".into(),
             cleaned_text: "SameText".into(),
             source_lang: Language::En,
@@ -684,14 +694,46 @@ mod tests {
 
         // 6. Round-4 P0-B: TranslateAndShow keeps ocr_session.running = true even if user toggles ocr_auto_translate off mid-flight.
         st.ocr_auto_translate = false;
+        st.ocr_submit_seq = 30;
         st.ocr_session.running = true;
         st.ocr_session.request_id = Some(RequestId(70));
         assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
             request_id: RequestId(70),
+            client_seq: 30,
             text: "Midflight OCR".into(),
             latency_ms: 10,
             mode: OcrMode::TranslateAndShow,
         }));
         assert!(st.ocr_session.running);
+    }
+
+    #[test]
+    fn config_save_preserves_live_translations_and_per_window_state_is_isolated() {
+        let (mut st, _mock) = mock_platform_state("p1-03-and-p2-isolation");
+        // Seed a completed Mini translation
+        st.providers[0].translation = "保留的译文".into();
+        st.providers[0].completed = true;
+        st.mini_dropdown = Some("mini-source-lang");
+        st.ocr_dropdown = Some("ocr-lang-select");
+        st.settings_dropdown = Some("set-proxy-mode");
+        st.mini_notice = Some("Mini 提示".into());
+        st.ocr_notice = Some("OCR 提示".into());
+        st.settings_notice = Some("Settings 提示".into());
+
+        // Saving config without backend writes disk and merges providers without clobbering translation
+        st.save_config();
+        assert_eq!(st.providers[0].translation, "保留的译文");
+        assert!(st.providers[0].completed);
+
+        // Dismissing notice in one window does not affect other windows
+        st.dismiss_ocr_notice();
+        assert!(st.ocr_notice.is_none());
+        assert_eq!(st.mini_notice.as_deref(), Some("Mini 提示"));
+        assert!(st.settings_notice.is_some());
+
+        // Each window owns its own dropdown independently
+        st.settings_dropdown = None;
+        assert_eq!(st.mini_dropdown, Some("mini-source-lang"));
+        assert_eq!(st.ocr_dropdown, Some("ocr-lang-select"));
     }
 }

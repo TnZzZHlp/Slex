@@ -1,5 +1,5 @@
-use rune::tok::TextStyle;
 use rune::Color;
+use rune::tok::TextStyle;
 
 /// Strict minimalist black-and-white monochrome design tokens from `DESIGN.md`.
 #[derive(Clone, Copy, Debug)]
@@ -68,8 +68,57 @@ impl SlexTheme {
         }
     }
 
-    pub fn for_dark(dark: bool) -> Self {
-        if dark { Self::dark() } else { Self::light() }
+    pub fn light_translucent() -> Self {
+        Self {
+            canvas_bg: Color::TRANSPARENT,
+            window_bg: Color::srgb(0xFF_FFFF).alpha(0.84),
+            toolbar_bg: Color::srgb(0xF5_F5F5).alpha(0.72),
+            surface_container: Color::srgb(0xEF_EFEF).alpha(0.78),
+            hover_bg: Color::srgb(0x00_0000).alpha(0.06),
+            active_tab_bg: Color::srgb(0xFF_FFFF).alpha(0.92),
+            text_primary: Color::srgb(0x11_1111),
+            text_secondary: Color::srgb(0x52_5252),
+            primary: Color::srgb(0x11_1111),
+            on_primary: Color::srgb(0xFF_FFFF),
+            primary_hover: Color::srgb(0x26_2626),
+            border: Color::srgb(0x00_0000).alpha(0.10),
+            error: Color::srgb(0xB9_1C1C),
+            error_bg: Color::srgb(0xFE_E2E2).alpha(0.92),
+            window_shadow: (12.0, 32.0, Color::srgb(0x00_0000).alpha(0.08)),
+            popover_shadow: (12.0, 28.0, Color::srgb(0x00_0000).alpha(0.14)),
+            tab_shadow: (1.0, 2.0, Color::srgb(0x00_0000).alpha(0.06)),
+        }
+    }
+
+    pub fn dark_translucent() -> Self {
+        Self {
+            canvas_bg: Color::TRANSPARENT,
+            window_bg: Color::srgb(0x16_1616).alpha(0.82),
+            toolbar_bg: Color::srgb(0x20_2020).alpha(0.72),
+            surface_container: Color::srgb(0x2A_2A2A).alpha(0.78),
+            hover_bg: Color::srgb(0xFF_FFFF).alpha(0.08),
+            active_tab_bg: Color::srgb(0x36_3636).alpha(0.90),
+            text_primary: Color::srgb(0xF5_F5F5),
+            text_secondary: Color::srgb(0xA3_A3A3),
+            primary: Color::srgb(0xF5_F5F5),
+            on_primary: Color::srgb(0x11_1111),
+            primary_hover: Color::srgb(0xD4_D4D4),
+            border: Color::srgb(0xFF_FFFF).alpha(0.12),
+            error: Color::srgb(0xFC_A5A5),
+            error_bg: Color::srgb(0x7F_1D1D).alpha(0.88),
+            window_shadow: (16.0, 44.0, Color::srgb(0x00_0000).alpha(0.60)),
+            popover_shadow: (16.0, 36.0, Color::srgb(0x00_0000).alpha(0.65)),
+            tab_shadow: (1.0, 2.0, Color::srgb(0x00_0000).alpha(0.35)),
+        }
+    }
+
+    pub fn for_mode(dark: bool, translucent: bool) -> Self {
+        match (dark, translucent) {
+            (true, true) => Self::dark_translucent(),
+            (false, true) => Self::light_translucent(),
+            (true, false) => Self::dark(),
+            (false, false) => Self::light(),
+        }
     }
 }
 

@@ -1,37 +1,36 @@
 use rune::tok::motion;
-use rune::{Align, Color, El, ScrollSpec, Side, col, el, icon, row, text, text_input};
+use rune::{
+    Align, Color, El, ScrollSpec, Side, SystemMaterial, Tx, col, el, icon, row, text, text_input,
+};
 
 use crate::components::{
-    copy_button, icon_button, select_dropdown_labeled, source_tab_pill, status_banner, v_divider,
+    copy_button, icon_button, icon_button_tx, select_dropdown_labeled, source_tab_pill,
+    status_banner, v_divider,
 };
 use crate::icons;
 use crate::state::{
-    ActiveScreen, SOURCE_LANG_CHOICES, SettingsTab, SlexAppState, SourceGroup, TARGET_LANG_CHOICES,
+    SOURCE_LANG_CHOICES, SettingsTab, SlexAppState, SourceGroup, TARGET_LANG_CHOICES,
     TranslationPhase, choice_index_for_language,
 };
 use crate::theme::{SlexTheme, typo};
+use crate::windows;
 
 /// Screens 1 & 2: Slex — 桌面轻量翻译小窗 (Light & Dark).
 pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let body_font = typo::body_lg(s.mini_body_font_size());
 
     // Band 1 — Source Text Input (padding: 24px, borderless 4-row textarea)
-    let source_pane = col()
-        .w_full()
-        .px(24.0)
-        .py(24.0)
-        .fill(t.window_bg)
-        .child(
-            text_input(&s.source_input, body_font)
-                .key("mini-source-input")
-                .label("输入需要翻译的文本")
-                .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
-                .color(t.text_primary)
-                .w_full()
-                .min_h(104.0)
-                .on_edit(|st: &mut SlexAppState| &mut st.source_input)
-                .on_submit(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.trigger_translate()),
-        );
+    let source_pane = col().w_full().px(24.0).py(24.0).fill(t.window_bg).child(
+        text_input(&s.source_input, body_font)
+            .key("mini-source-input")
+            .label("输入需要翻译的文本")
+            .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
+            .color(t.text_primary)
+            .w_full()
+            .min_h(104.0)
+            .on_edit(|st: &mut SlexAppState| &mut st.source_input)
+            .on_submit(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.trigger_translate()),
+    );
 
     // Band 2 — Middle Language & Utility Bar
     let src_labels: Vec<&str> = SOURCE_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
@@ -43,22 +42,22 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         &src_labels,
         src_idx,
         false,
-        s.active_dropdown == Some("mini-source-lang"),
+        s.mini_dropdown == Some("mini-source-lang"),
         t,
         layer,
         |st| {
-            st.active_dropdown = if st.active_dropdown == Some("mini-source-lang") {
+            st.mini_dropdown = if st.mini_dropdown == Some("mini-source-lang") {
                 None
             } else {
                 Some("mini-source-lang")
             };
         },
-        |st| st.active_dropdown = None,
+        |st| st.mini_dropdown = None,
         |st, idx| {
             if let Some((lang, _)) = SOURCE_LANG_CHOICES.get(idx) {
                 st.source_lang = lang.clone();
             }
-            st.active_dropdown = None;
+            st.mini_dropdown = None;
             st.trigger_translate();
         },
     );
@@ -82,27 +81,27 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         &dst_labels,
         dst_idx,
         false,
-        s.active_dropdown == Some("mini-target-lang"),
+        s.mini_dropdown == Some("mini-target-lang"),
         t,
         layer,
         |st| {
-            st.active_dropdown = if st.active_dropdown == Some("mini-target-lang") {
+            st.mini_dropdown = if st.mini_dropdown == Some("mini-target-lang") {
                 None
             } else {
                 Some("mini-target-lang")
             };
         },
-        |st| st.active_dropdown = None,
+        |st| st.mini_dropdown = None,
         |st, idx| {
             if let Some((lang, _)) = TARGET_LANG_CHOICES.get(idx) {
                 st.target_lang = lang.clone();
             }
-            st.active_dropdown = None;
+            st.mini_dropdown = None;
             st.trigger_translate();
         },
     );
 
-    let pin_icon = if s.pinned {
+    let pin_icon = if s.mini_pinned {
         &icons::PUSH_PIN_FILLED
     } else {
         &icons::PUSH_PIN
@@ -118,7 +117,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             "朗读原文",
             false,
             t,
-            |st| st.status_notice = Some("当前平台暂未启用朗读服务".into()),
+            |st| st.mini_notice = Some("当前平台暂未启用朗读服务".into()),
         ))
         .child(icon_button(
             "mini-clear-source",
@@ -128,41 +127,21 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             false,
             t,
             SlexAppState::clear_source,
-        ))
-        .child(el().px(4.0).child(v_divider(16.0, t)));
+        ));
 
-    // Production closed-loop navigation controls (hidden in Stitch demo snapshots to preserve exact 1:1 visual parity)
-    if !s.is_demo_scene {
+    if s.is_demo_scene {
         right_actions = right_actions
+            .child(el().px(4.0).child(v_divider(16.0, t)))
             .child(icon_button(
-                "mini-open-ocr",
-                &icons::DOCUMENT_SCANNER,
+                "mini-pin",
+                pin_icon,
                 16.0,
-                "打开 OCR 面板",
-                false,
+                "窗口置顶",
+                s.mini_pinned,
                 t,
-                |st| st.navigate_to(ActiveScreen::OcrPanel),
-            ))
-            .child(icon_button(
-                "mini-open-settings",
-                &icons::TUNE,
-                16.0,
-                "打开设置",
-                false,
-                t,
-                |st| st.navigate_to(ActiveScreen::Settings(SettingsTab::General)),
+                SlexAppState::toggle_mini_pinned,
             ));
     }
-
-    right_actions = right_actions.child(icon_button(
-        "mini-pin",
-        pin_icon,
-        16.0,
-        "窗口置顶",
-        s.pinned,
-        t,
-        |st| st.pinned = !st.pinned,
-    ));
 
     let middle_bar = row()
         .w_full()
@@ -249,7 +228,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                     "朗读译文",
                     false,
                     t,
-                    |st| st.status_notice = Some("当前平台暂未启用朗读服务".into()),
+                    |st| st.mini_notice = Some("当前平台暂未启用朗读服务".into()),
                 ))
                 .child(copy_button(
                     "mini-copy-result",
@@ -322,7 +301,107 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .child(v_divider(16.0, t))
         .child(more_btn);
 
-    // Outer floating window card
+    // Production frameless translucent window vs Stitch headless demo scene
+    if !s.is_demo_scene {
+        let drag_header = row()
+            .key("mini-titlebar")
+            .w_full()
+            .h(34.0)
+            .items_center()
+            .justify_between()
+            .px(14.0)
+            .fill(t.toolbar_bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+            .child(
+                row()
+                    .grow(1.0)
+                    .h_full()
+                    .items_center()
+                    .gap(6.0)
+                    .window_drag()
+                    .child(
+                        row()
+                            .size(16.0, 16.0)
+                            .center()
+                            .radius(4.0)
+                            .fill(t.primary)
+                            .child(text("S").font(typo::LABEL_SM).color(t.on_primary)),
+                    )
+                    .child(text("Slex").font(typo::TITLE_SM).color(t.text_primary)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(2.0)
+                    .child(icon_button_tx(
+                        "mini-open-ocr",
+                        &icons::DOCUMENT_SCANNER,
+                        15.0,
+                        "打开 OCR 窗口",
+                        false,
+                        t,
+                        windows::open_ocr_window,
+                    ))
+                    .child(icon_button_tx(
+                        "mini-open-settings",
+                        &icons::TUNE,
+                        15.0,
+                        "打开设置窗口",
+                        false,
+                        t,
+                        |st, tx| windows::open_settings_window(st, SettingsTab::General, tx),
+                    ))
+                    .child(icon_button(
+                        "mini-pin",
+                        pin_icon,
+                        15.0,
+                        "窗口置顶",
+                        s.mini_pinned,
+                        t,
+                        SlexAppState::toggle_mini_pinned,
+                    ))
+                    .child(icon_button_tx(
+                        "mini-close",
+                        &icons::CLOSE,
+                        15.0,
+                        "关闭窗口",
+                        false,
+                        t,
+                        |st, tx| {
+                            if st.has_global_recovery_entry {
+                                if let Some(w) = &st.mini_window {
+                                    w.hide();
+                                }
+                            } else {
+                                tx.quit();
+                            }
+                        },
+                    )),
+            );
+
+        let mut surface = col()
+            .key("mini-window-card")
+            .w_full()
+            .h_full()
+            .radius(12.0)
+            .fill(t.window_bg)
+            .border(1.0, t.border)
+            .clip_rounded(12.0)
+            .system_material(SystemMaterial::Popover)
+            .child(drag_header);
+
+        if let Some(notice) = s.mini_banner_notice() {
+            surface = surface.child(status_banner(notice, t, SlexAppState::dismiss_mini_notice));
+        }
+
+        return surface
+            .child(source_pane)
+            .child(middle_bar)
+            .child(result_pane.grow(1.0).min_h(120.0))
+            .child(bottom_bar);
+    }
+
+    // Headless Stitch demo scene layout
     let mut card = col()
         .key("mini-window-card")
         .w_full()
@@ -333,8 +412,8 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .shadow(t.window_shadow.0, t.window_shadow.1, t.window_shadow.2)
         .clip_rounded(12.0);
 
-    if let Some(notice) = &s.status_notice {
-        card = card.child(status_banner(notice, t));
+    if let Some(notice) = s.mini_banner_notice() {
+        card = card.child(status_banner(notice, t, SlexAppState::dismiss_mini_notice));
     }
 
     card = card
@@ -427,11 +506,11 @@ fn build_sources_popover(s: &SlexAppState, t: &SlexTheme) -> El {
 
     if matched == 0 {
         list = list.child(
-            row()
-                .w_full()
-                .center()
-                .py(16.0)
-                .child(text("无匹配来源").font(typo::LABEL_LG).color(t.text_secondary)),
+            row().w_full().center().py(16.0).child(
+                text("无匹配来源")
+                    .font(typo::LABEL_LG)
+                    .color(t.text_secondary),
+            ),
         );
     }
 
@@ -463,8 +542,8 @@ fn build_sources_popover(s: &SlexAppState, t: &SlexTheme) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .hover_fill(t.hover_bg)
-                .on_press(|st: &mut SlexAppState| {
-                    st.navigate_to(ActiveScreen::Settings(SettingsTab::Sources));
+                .on_press(|st: &mut SlexAppState, tx: &mut Tx| {
+                    windows::open_settings_window(st, SettingsTab::Sources, tx);
                 })
                 .child(text("管理排序").font(typo::LABEL_SM).color(t.text_primary)),
         );
@@ -478,11 +557,7 @@ fn build_sources_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .radius(12.0)
         .fill(t.window_bg)
         .border(1.0, t.border)
-        .shadow(
-            t.popover_shadow.0,
-            t.popover_shadow.1,
-            t.popover_shadow.2,
-        )
+        .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
         .anchored("mini-more-sources", Side::Top, Align::End, 8.0)
         .on_escape(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.sources_popover_open = false)
         .child(search_box)

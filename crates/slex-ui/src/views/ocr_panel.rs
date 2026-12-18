@@ -1,14 +1,16 @@
 use rune::tok::motion;
-use rune::{Align, Color, El, ScrollSpec, Side, col, el, icon, row, text, text_input};
+use rune::{
+    Align, Color, El, ScrollSpec, Side, SystemMaterial, Tx, col, el, icon, row, text, text_input,
+};
 
 use crate::components::{
-    copy_button, icon_button, select_dropdown, source_tab_pill, status_banner, v_divider,
+    copy_button, icon_button, icon_button_tx, select_dropdown, source_tab_pill, status_banner,
+    v_divider,
 };
 use crate::icons;
-use crate::state::{
-    ActiveScreen, OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState,
-};
+use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState};
 use crate::theme::{SlexTheme, typo};
+use crate::windows;
 
 /// Screen 3: Slex — OCR 识别面板.
 pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
@@ -133,20 +135,20 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         OCR_LANG_OPTIONS,
         s.ocr_lang_idx,
         false,
-        s.active_dropdown == Some("ocr-lang-select"),
+        s.ocr_dropdown == Some("ocr-lang-select"),
         t,
         layer,
         |st| {
-            st.active_dropdown = if st.active_dropdown == Some("ocr-lang-select") {
+            st.ocr_dropdown = if st.ocr_dropdown == Some("ocr-lang-select") {
                 None
             } else {
                 Some("ocr-lang-select")
             };
         },
-        |st| st.active_dropdown = None,
+        |st| st.ocr_dropdown = None,
         |st, idx| {
             st.ocr_lang_idx = idx;
-            st.active_dropdown = None;
+            st.ocr_dropdown = None;
         },
     );
 
@@ -176,11 +178,33 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         b
     };
 
-    let pin_icon = if s.pinned {
+    let pin_icon = if s.ocr_pinned {
         &icons::PUSH_PIN_FILLED
     } else {
         &icons::PUSH_PIN
     };
+
+    let mut right_top_actions = row().items_center().gap(4.0).child(icon_button_tx(
+        "ocr-send-to-translator",
+        &icons::TRANSLATE,
+        16.0,
+        "发送到翻译窗口",
+        false,
+        t,
+        SlexAppState::send_ocr_to_translator,
+    ));
+
+    if s.is_demo_scene {
+        right_top_actions = right_top_actions.child(icon_button(
+            "ocr-pin",
+            pin_icon,
+            16.0,
+            "窗口置顶",
+            s.ocr_pinned,
+            t,
+            SlexAppState::toggle_ocr_pinned,
+        ));
+    }
 
     let right_top_bar = row()
         .w_full()
@@ -200,7 +224,11 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                     row()
                         .items_center()
                         .gap(4.0)
-                        .child(seg_btn("ocr-mode-original", "原文", OcrOutputMode::Original))
+                        .child(seg_btn(
+                            "ocr-mode-original",
+                            "原文",
+                            OcrOutputMode::Original,
+                        ))
                         .child(seg_btn(
                             "ocr-mode-translated",
                             "译文",
@@ -208,44 +236,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                         )),
                 ),
         )
-        .child(
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(icon_button(
-                    "ocr-send-to-translator",
-                    &icons::TRANSLATE,
-                    16.0,
-                    "发送到翻译",
-                    false,
-                    t,
-                    SlexAppState::send_ocr_to_translator,
-                ))
-                .child(icon_button(
-                    "ocr-pin",
-                    pin_icon,
-                    16.0,
-                    "窗口置顶",
-                    s.pinned,
-                    t,
-                    |st| st.pinned = !st.pinned,
-                ))
-                .child(if s.is_demo_scene {
-                    el().size(0.0, 0.0)
-                } else {
-                    icon_button(
-                        "ocr-back",
-                        &icons::CLOSE,
-                        16.0,
-                        "返回翻译小窗",
-                        false,
-                        t,
-                        |st| {
-                            st.navigate_back();
-                        },
-                    )
-                }),
-        );
+        .child(right_top_actions);
 
     let result_content = s.ocr_session.error.as_deref().map_or_else(
         || {
@@ -305,7 +296,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                     "朗读",
                     false,
                     t,
-                    |st| st.status_notice = Some("当前平台暂未启用朗读服务".into()),
+                    |st| st.ocr_notice = Some("当前平台暂未启用朗读服务".into()),
                 ))
                 .child(copy_button(
                     "ocr-copy",
@@ -358,10 +349,14 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             "放大查看",
             false,
             t,
-            |st| st.status_notice = Some("当前版本暂未启用图像缩放查看".into()),
+            |st| st.ocr_notice = Some("当前版本暂未启用图像缩放查看".into()),
         ))
         .child(el().px(4.0).child(v_divider(14.0, t)))
-        .child(text(dims_label).font(typo::LABEL_SM).color(t.text_secondary));
+        .child(
+            text(dims_label)
+                .font(typo::LABEL_SM)
+                .color(t.text_secondary),
+        );
 
     let mut engine_tabs = row().items_center().gap(4.0).pr(16.0);
     let mut prev_group: Option<OcrGroup> = None;
@@ -416,6 +411,90 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .child(v_divider(16.0, t))
         .child(more_btn);
 
+    if !s.is_demo_scene {
+        let drag_header = row()
+            .key("ocr-titlebar")
+            .w_full()
+            .h(34.0)
+            .items_center()
+            .justify_between()
+            .px(14.0)
+            .fill(t.toolbar_bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+            .child(
+                row()
+                    .grow(1.0)
+                    .h_full()
+                    .items_center()
+                    .gap(6.0)
+                    .window_drag()
+                    .child(icon(&icons::DOCUMENT_SCANNER, 15.0).color(t.text_primary))
+                    .child(
+                        text("Slex · OCR")
+                            .font(typo::TITLE_SM)
+                            .color(t.text_primary),
+                    ),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(2.0)
+                    .child(icon_button_tx(
+                        "ocr-open-mini",
+                        &icons::TRANSLATE,
+                        15.0,
+                        "切换到翻译窗口",
+                        false,
+                        t,
+                        windows::focus_mini_window,
+                    ))
+                    .child(icon_button_tx(
+                        "ocr-open-settings",
+                        &icons::TUNE,
+                        15.0,
+                        "OCR 设置",
+                        false,
+                        t,
+                        |st, tx| windows::open_settings_window(st, SettingsTab::Ocr, tx),
+                    ))
+                    .child(icon_button(
+                        "ocr-pin",
+                        pin_icon,
+                        15.0,
+                        "窗口置顶",
+                        s.ocr_pinned,
+                        t,
+                        SlexAppState::toggle_ocr_pinned,
+                    ))
+                    .child(icon_button_tx(
+                        "ocr-close",
+                        &icons::CLOSE,
+                        15.0,
+                        "关闭 OCR 窗口",
+                        false,
+                        t,
+                        |_st, tx| tx.close_window(),
+                    )),
+            );
+
+        let mut surface = col()
+            .key("ocr-window-card")
+            .w_full()
+            .h_full()
+            .radius(12.0)
+            .fill(t.window_bg)
+            .border(1.0, t.border)
+            .clip_rounded(12.0)
+            .system_material(SystemMaterial::Popover)
+            .child(drag_header);
+
+        if let Some(notice) = s.ocr_banner_notice() {
+            surface = surface.child(status_banner(notice, t, SlexAppState::dismiss_ocr_notice));
+        }
+
+        return surface.child(split_body.grow(1.0).min_h(0.0)).child(footer);
+    }
+
     let mut card = col()
         .key("ocr-window-card")
         .w_full()
@@ -426,8 +505,8 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .shadow(t.window_shadow.0, t.window_shadow.1, t.window_shadow.2)
         .clip_rounded(12.0);
 
-    if let Some(notice) = &s.status_notice {
-        card = card.child(status_banner(notice, t));
+    if let Some(notice) = s.ocr_banner_notice() {
+        card = card.child(status_banner(notice, t, SlexAppState::dismiss_ocr_notice));
     }
 
     card = card.child(split_body).child(footer);
@@ -513,11 +592,11 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
 
     if matched == 0 {
         list = list.child(
-            row()
-                .w_full()
-                .center()
-                .py(16.0)
-                .child(text("无匹配引擎").font(typo::LABEL_LG).color(t.text_secondary)),
+            row().w_full().center().py(16.0).child(
+                text("无匹配引擎")
+                    .font(typo::LABEL_LG)
+                    .color(t.text_secondary),
+            ),
         );
     }
 
@@ -549,8 +628,8 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
                 .py(2.0)
                 .radius(4.0)
                 .hover_fill(t.hover_bg)
-                .on_press(|st: &mut SlexAppState| {
-                    st.navigate_to(ActiveScreen::Settings(SettingsTab::Ocr));
+                .on_press(|st: &mut SlexAppState, tx: &mut Tx| {
+                    windows::open_settings_window(st, SettingsTab::Ocr, tx);
                 })
                 .child(text("管理排序").font(typo::LABEL_SM).color(t.text_primary)),
         );
@@ -564,11 +643,7 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .radius(12.0)
         .fill(t.window_bg)
         .border(1.0, t.border)
-        .shadow(
-            t.popover_shadow.0,
-            t.popover_shadow.1,
-            t.popover_shadow.2,
-        )
+        .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
         .anchored("ocr-more-engines", Side::Top, Align::End, 8.0)
         .on_escape(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.ocr_popover_open = false)
         .child(search_box)

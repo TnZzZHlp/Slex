@@ -1,5 +1,5 @@
 use rune::tok::motion;
-use rune::{Align, Color, El, Icon, Side, col, el, icon, row, text};
+use rune::{Align, Color, El, Icon, Side, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::SlexAppState;
@@ -38,6 +38,39 @@ where
         .child(icon(ic, ic_size).color(fg))
 }
 
+/// 28×28 monochrome icon button with `&mut Tx` access for window / host actions.
+pub fn icon_button_tx<F>(
+    key: &'static str,
+    ic: &'static Icon,
+    ic_size: f32,
+    label: &'static str,
+    active: bool,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState, &mut Tx) + 'static,
+{
+    let fg = if active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .center()
+        .radius(4.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(t.hover_bg)
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut SlexAppState, tx: &mut Tx| on_press(s, tx))
+        .child(icon(ic, ic_size).color(fg))
+}
+
 /// 1px vertical hairline divider.
 pub fn v_divider(height: f32, t: &SlexTheme) -> El {
     el().size(1.0, height).fill(t.border)
@@ -49,12 +82,7 @@ pub fn h_divider(t: &SlexTheme) -> El {
 }
 
 /// Copy button (`content_copy` + "复制" -> `check` + "已复制").
-pub fn copy_button<F>(
-    key: &'static str,
-    copied: bool,
-    t: &SlexTheme,
-    on_press: F,
-) -> El
+pub fn copy_button<F>(key: &'static str, copied: bool, t: &SlexTheme, on_press: F) -> El
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
@@ -84,13 +112,7 @@ where
 }
 
 /// 40×24 pill toggle switch matching Stitch settings screens.
-pub fn toggle_switch<F>(
-    key: &'static str,
-    label: &str,
-    on: bool,
-    t: &SlexTheme,
-    on_toggle: F,
-) -> El
+pub fn toggle_switch<F>(key: &'static str, label: &str, on: bool, t: &SlexTheme, on_toggle: F) -> El
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
@@ -121,8 +143,11 @@ where
         .child(knob)
 }
 
-/// Dismissible error/notice banner rendered only when `status_notice` is present.
-pub fn status_banner(message: &str, t: &SlexTheme) -> El {
+/// Dismissible error/notice banner rendered only when a window or global notice is present.
+pub fn status_banner<F>(message: &str, t: &SlexTheme, on_dismiss: F) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
     row()
         .key("status-notice-banner")
         .w_full()
@@ -151,7 +176,7 @@ pub fn status_banner(message: &str, t: &SlexTheme) -> El {
                 .center()
                 .radius(4.0)
                 .hover_fill(t.hover_bg)
-                .on_press(|st: &mut SlexAppState| st.status_notice = None)
+                .on_press(move |st: &mut SlexAppState| on_dismiss(st))
                 .child(icon(&icons::CLOSE, 13.0).color(t.error)),
         )
 }
@@ -197,7 +222,11 @@ where
         .hover_fill(t.hover_bg)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_toggle(s))
-        .child(text(trigger_label).font(typo::LABEL_LG).color(t.text_primary))
+        .child(
+            text(trigger_label)
+                .font(typo::LABEL_LG)
+                .color(t.text_primary),
+        )
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(t.text_secondary));
 
     if bordered {
@@ -334,12 +363,7 @@ pub fn setting_row(title: &str, subtitle: Option<&str>, control: El, t: &SlexThe
         .gap(2.0)
         .child(text(title).font(typo::TITLE_SM).color(t.text_primary));
     if let Some(sub) = subtitle {
-        left = left.child(
-            text(sub)
-                .font(typo::BODY_MD)
-                .color(t.text_secondary)
-                .wrap(),
-        );
+        left = left.child(text(sub).font(typo::BODY_MD).color(t.text_secondary).wrap());
     }
     row()
         .w_full()
@@ -353,13 +377,7 @@ pub fn setting_row(title: &str, subtitle: Option<&str>, control: El, t: &SlexThe
 }
 
 /// Single pill tab inside the bottom source / OCR switcher bar.
-pub fn source_tab_pill<F>(
-    key: String,
-    name: &str,
-    active: bool,
-    t: &SlexTheme,
-    on_press: F,
-) -> El
+pub fn source_tab_pill<F>(key: String, name: &str, active: bool, t: &SlexTheme, on_press: F) -> El
 where
     F: Fn(&mut SlexAppState) + 'static,
 {

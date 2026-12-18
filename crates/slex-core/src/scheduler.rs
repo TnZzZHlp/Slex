@@ -10,7 +10,7 @@ use crate::config::{AppConfig, OcrBackendConfig};
 use crate::error::CoreResult;
 use crate::http::build_http_client;
 use crate::ocr::{OcrEngine, build_ocr_engine};
-use crate::protocol::{BackendEvent, TriggerSource};
+use crate::protocol::{BackendEvent, OperationSlot, TriggerSource};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
@@ -171,6 +171,7 @@ enum OperationPhase {
 
 struct ActiveOperation {
     id: RequestId,
+    client_seq: u64,
     cancel: CancellationToken,
     phase: OperationPhase,
 }
@@ -184,7 +185,8 @@ pub struct Scheduler {
     active_ocr: Option<(Arc<dyn OcrEngine>, Option<String>)>,
 
     next_id: u64,
-    active: Option<ActiveOperation>,
+    active_translation: Option<ActiveOperation>,
+    active_ocr_op: Option<ActiveOperation>,
 
     internal_tx: mpsc::Sender<InternalEvent>,
     event_queue: Arc<EventQueue>,
@@ -206,7 +208,8 @@ impl Scheduler {
             system_ocr,
             active_ocr,
             next_id: 1,
-            active: None,
+            active_translation: None,
+            active_ocr_op: None,
             internal_tx,
             event_queue,
             wake,
@@ -248,12 +251,53 @@ impl Scheduler {
 
     /// Cancels any active operation (both OCR and translation) and invalidates its generation.
     pub fn cancel_current(&mut self) {
-        if let Some(op) = self.active.take() {
+        self.cancel_translation();
+        self.cancel_ocr();
+    }
+
+    /// Cancels only the active translation slot (leaving OCR running independently).
+    pub fn cancel_translation(&mut self) {
+        if let Some(op) = self.active_translation.take() {
             op.cancel.cancel();
         }
     }
 
-    /// Starts a new foreground translation operation, cancelling any prior OCR or translation.
+    /// Cancels only the active OCR slot (leaving manual translation running independently).
+    pub fn cancel_ocr(&mut self) {
+        if let Some(op) = self.active_ocr_op.take() {
+            op.cancel.cancel();
+        }
+    }
+
+    fn operation_by_id(&self, id: RequestId) -> Option<&ActiveOperation> {
+        if let Some(op) = self.active_translation.as_ref()
+            && op.id == id
+        {
+            return Some(op);
+        }
+        if let Some(op) = self.active_ocr_op.as_ref()
+            && op.id == id
+        {
+            return Some(op);
+        }
+        None
+    }
+
+    fn operation_by_id_mut(&mut self, id: RequestId) -> Option<&mut ActiveOperation> {
+        if let Some(op) = self.active_translation.as_mut()
+            && op.id == id
+        {
+            return Some(op);
+        }
+        if let Some(op) = self.active_ocr_op.as_mut()
+            && op.id == id
+        {
+            return Some(op);
+        }
+        None
+    }
+
+    /// Starts a new foreground translation operation, cancelling only a prior translation.
     pub fn start_translation(
         &mut self,
         raw_text: String,
@@ -261,18 +305,21 @@ impl Scheduler {
         requested_target: Language,
         trigger: TriggerSource,
         clean_override: Option<TextCleanOptions>,
+        client_seq: u64,
     ) -> RequestId {
-        self.cancel_current();
+        self.cancel_translation();
         let op_id = self.alloc_request_id();
         let cancel = CancellationToken::new();
         self.begin_translation_for_operation(
             op_id,
+            client_seq,
             cancel,
             raw_text,
             requested_source,
             requested_target,
             trigger,
             clean_override,
+            OperationSlot::Translation,
         );
         op_id
     }
@@ -281,12 +328,14 @@ impl Scheduler {
     fn begin_translation_for_operation(
         &mut self,
         op_id: RequestId,
+        client_seq: u64,
         op_cancel: CancellationToken,
         raw_text: String,
         requested_source: Language,
         requested_target: Language,
         trigger: TriggerSource,
         clean_override: Option<TextCleanOptions>,
+        slot: OperationSlot,
     ) {
         let clean_opts = clean_override.as_ref().unwrap_or(&self.config.text_clean);
         let cleaned_text = clean_text(&raw_text, clean_opts);
@@ -304,6 +353,8 @@ impl Scheduler {
 
         self.commit(BackendEvent::TranslationStarted {
             request_id: op_id,
+            client_seq,
+            slot,
             raw_text,
             cleaned_text: cleaned_text.clone(),
             source_lang: source_lang.clone(),
@@ -318,9 +369,15 @@ impl Scheduler {
             target_lang,
         };
 
+        let target_slot = match slot {
+            OperationSlot::Ocr => &mut self.active_ocr_op,
+            OperationSlot::Translation => &mut self.active_translation,
+        };
+
         if cleaned_text.is_empty() || providers_snapshot.is_empty() {
-            self.active = Some(ActiveOperation {
+            *target_slot = Some(ActiveOperation {
                 id: op_id,
+                client_seq,
                 cancel: op_cancel,
                 phase: OperationPhase::Translating(ActiveTranslation {
                     request: translate_req,
@@ -357,8 +414,9 @@ impl Scheduler {
             );
         }
 
-        self.active = Some(ActiveOperation {
+        *target_slot = Some(ActiveOperation {
             id: op_id,
+            client_seq,
             cancel: op_cancel,
             phase: OperationPhase::Translating(ActiveTranslation {
                 request: translate_req,
@@ -367,15 +425,16 @@ impl Scheduler {
         });
     }
 
-    /// Retries a single provider card within the active operation.
+    /// Retries a single provider card within an active operation (translation or OCR).
     /// Cancels that provider's previous attempt, increments its `AttemptId`, and reuses
     /// the snapshotted translator for this operation without touching other cards.
     /// `TranslationFinished` is emitted once all providers in the operation reach a terminal state.
     pub fn retry_provider(&mut self, request_id: RequestId, provider_id: &str) -> bool {
-        let Some(active) = self.active.as_mut() else {
+        let internal_tx = self.internal_tx.clone();
+        let Some(active) = self.operation_by_id_mut(request_id) else {
             return false;
         };
-        if active.id != request_id || active.cancel.is_cancelled() {
+        if active.cancel.is_cancelled() {
             return false;
         }
         let OperationPhase::Translating(trans) = &mut active.phase else {
@@ -398,33 +457,42 @@ impl Scheduler {
             Arc::clone(&run.translator),
             trans.request.clone(),
             next_cancel,
-            self.internal_tx.clone(),
+            internal_tx,
         );
         true
     }
 
-    /// Starts an OCR operation (cancelling any prior translation or OCR).
+    /// Starts an OCR operation in its independent slot (cancelling only a prior OCR operation).
     /// When `mode == OcrMode::TranslateAndShow`, successful OCR transitions the SAME `RequestId`
     /// into the translation phase so stale OCR can never overwrite a newer user operation.
-    pub fn start_ocr(&mut self, image: ImageData, crop: Option<Rect>, mode: OcrMode) -> RequestId {
-        self.cancel_current();
+    pub fn start_ocr(
+        &mut self,
+        image: ImageData,
+        crop: Option<Rect>,
+        mode: OcrMode,
+        client_seq: u64,
+    ) -> RequestId {
+        self.cancel_ocr();
         let op_id = self.alloc_request_id();
         self.commit(BackendEvent::OcrStarted {
             request_id: op_id,
+            client_seq,
             mode,
         });
 
         let Some((engine, lang_hint)) = self.active_ocr.clone() else {
             self.commit(BackendEvent::OcrFailed {
                 request_id: op_id,
+                client_seq,
                 error: "no OCR engine configured or available on this platform".into(),
             });
             return op_id;
         };
 
         let cancel = CancellationToken::new();
-        self.active = Some(ActiveOperation {
+        self.active_ocr_op = Some(ActiveOperation {
             id: op_id,
+            client_seq,
             cancel: cancel.clone(),
             phase: OperationPhase::Recognizing { mode },
         });
@@ -510,7 +578,7 @@ impl Scheduler {
                 text,
                 latency_ms,
             } => {
-                let Some(active) = self.active.as_ref() else {
+                let Some(active) = self.active_ocr_op.as_ref() else {
                     return;
                 };
                 if active.id != operation_id || active.cancel.is_cancelled() {
@@ -520,8 +588,10 @@ impl Scheduler {
                     return;
                 };
 
+                let client_seq = active.client_seq;
                 self.commit(BackendEvent::OcrCompleted {
                     request_id: operation_id,
+                    client_seq,
                     text: text.clone(),
                     latency_ms,
                     mode,
@@ -533,22 +603,24 @@ impl Scheduler {
                     let default_dst = self.config.language.default_target.clone();
                     self.begin_translation_for_operation(
                         operation_id,
+                        client_seq,
                         cancel,
                         text,
                         default_src,
                         default_dst,
                         TriggerSource::OcrCapture,
                         None,
+                        OperationSlot::Ocr,
                     );
                 } else {
-                    self.active = None;
+                    self.active_ocr_op = None;
                 }
             }
             InternalEvent::OcrFailed {
                 operation_id,
                 error,
             } => {
-                let Some(active) = self.active.as_mut() else {
+                let Some(active) = self.active_ocr_op.as_mut() else {
                     return;
                 };
                 if active.id != operation_id || active.cancel.is_cancelled() {
@@ -557,9 +629,11 @@ impl Scheduler {
                 if !matches!(active.phase, OperationPhase::Recognizing { .. }) {
                     return;
                 }
+                let client_seq = active.client_seq;
                 active.phase = OperationPhase::Failed;
                 self.commit(BackendEvent::OcrFailed {
                     request_id: operation_id,
+                    client_seq,
                     error,
                 });
             }
@@ -646,10 +720,10 @@ impl Scheduler {
         provider_id: &str,
         attempt_id: AttemptId,
     ) -> bool {
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.operation_by_id(operation_id) else {
             return false;
         };
-        if active.id != operation_id || active.cancel.is_cancelled() {
+        if active.cancel.is_cancelled() {
             return false;
         }
         let OperationPhase::Translating(trans) = &active.phase else {
@@ -666,10 +740,10 @@ impl Scheduler {
         provider_id: &str,
         attempt_id: AttemptId,
     ) -> bool {
-        let Some(active) = self.active.as_mut() else {
+        let Some(active) = self.operation_by_id_mut(operation_id) else {
             return false;
         };
-        if active.id != operation_id || active.cancel.is_cancelled() {
+        if active.cancel.is_cancelled() {
             return false;
         }
         let OperationPhase::Translating(trans) = &mut active.phase else {
@@ -686,12 +760,9 @@ impl Scheduler {
     }
 
     fn all_providers_finished(&self, operation_id: RequestId) -> bool {
-        let Some(active) = self.active.as_ref() else {
+        let Some(active) = self.operation_by_id(operation_id) else {
             return false;
         };
-        if active.id != operation_id {
-            return false;
-        }
         let OperationPhase::Translating(trans) = &active.phase else {
             return false;
         };

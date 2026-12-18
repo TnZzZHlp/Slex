@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use rune::TextEdit;
+use rune::{AppHandle, ColorScheme, TextEdit, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    OcrMode, RequestId, TriggerSource,
+    OcrMode, OperationSlot, RequestId, TriggerSource,
 };
 use slex_platform::PlatformServices;
+
+use crate::windows;
 
 pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
     (Language::Auto, "自动检测"),
@@ -41,7 +43,8 @@ pub const SETTINGS_DEFAULT_TARGET_CHOICES: &[(Language, &str)] = &[
 ];
 
 pub const SETTINGS_PROXY_OPTS: &[&str] = &["跟随系统代理", "直连", "自定义 HTTP / SOCKS5"];
-pub const SETTINGS_LOCAL_OCR_OPTS: &[&str] = &["Apple Vision", "PaddleOCR", "RapidOCR", "Tesseract"];
+pub const SETTINGS_LOCAL_OCR_OPTS: &[&str] =
+    &["Apple Vision", "PaddleOCR", "RapidOCR", "Tesseract"];
 pub const SETTINGS_OCR_COMBO_OPTS: &[&str] = &["自动 · 中英混排", "英语", "日语", "韩语"];
 pub const SETTINGS_THEME_OPTS: &[&str] = &["跟随系统", "极简浅色", "极简深色"];
 pub const SETTINGS_FONT_SIZE_OPTS: &[&str] = &["13 px · 紧凑", "14 px · 标准", "16 px · 舒适"];
@@ -180,6 +183,13 @@ pub enum TranslationPhase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTarget {
+    Mini,
+    Ocr,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigSaveState {
     Idle,
     Applying,
@@ -205,17 +215,30 @@ pub struct OcrSession {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct SlexAppState {
+    /// Used only by headless `--scene` fixtures to select which demo view to render.
     pub screen: ActiveScreen,
-    pub screen_history: Vec<ActiveScreen>,
+    /// Currently selected tab in the independent Settings window.
+    pub settings_tab: SettingsTab,
     pub theme_mode: ThemeMode,
-    pub pinned: bool,
+    pub mini_pinned: bool,
+    pub ocr_pinned: bool,
     pub is_demo_scene: bool,
+
+    // Native window handles & lifecycle (multi-window architecture)
+    pub app_handle: Option<AppHandle<Self>>,
+    pub mini_window: Option<WindowHandle>,
+    pub ocr_window: Option<WindowHandle>,
+    pub settings_window: Option<WindowHandle>,
+    /// True once a system tray icon or global hotkey is registered so hiding Mini is recoverable.
+    pub has_global_recovery_entry: bool,
 
     // Translator Mini state
     pub source_lang: Language,
     pub target_lang: Language,
     pub source_input: TextEdit,
     pub last_submitted_text: String,
+    pub mini_submit_seq: u64,
+    pub mini_dropdown: Option<&'static str>,
     pub providers: Vec<ProviderItem>,
     pub active_provider_id: Option<String>,
     pub translation_phase: TranslationPhase,
@@ -227,6 +250,8 @@ pub struct SlexAppState {
     // OCR Panel state
     pub ocr_lang_idx: usize,
     pub ocr_mode: OcrOutputMode,
+    pub ocr_dropdown: Option<&'static str>,
+    pub ocr_submit_seq: u64,
     pub ocr_engines: Vec<OcrEngineItem>,
     pub active_ocr_engine_idx: usize,
     pub ocr_popover_open: bool,
@@ -236,7 +261,7 @@ pub struct SlexAppState {
     pub ocr_copied_clear_at: Option<f64>,
 
     // Settings state (hydrated from AppConfig)
-    pub active_dropdown: Option<&'static str>,
+    pub settings_dropdown: Option<&'static str>,
     pub config_save_state: ConfigSaveState,
     pub saved_clear_at: Option<f64>,
     pub general_source_lang: Language,
@@ -265,8 +290,10 @@ pub struct SlexAppState {
     pub platform: PlatformServices,
     pub backend: Option<BackendHandle>,
     pub active_request_id: Option<RequestId>,
-    pub last_seen_request_id: Option<RequestId>,
-    pub status_notice: Option<String>,
+    pub global_notice: Option<String>,
+    pub mini_notice: Option<String>,
+    pub ocr_notice: Option<String>,
+    pub settings_notice: Option<String>,
     pub clock_now: f64,
 }
 
@@ -307,19 +334,28 @@ impl SlexAppState {
         };
         let ocr_auto_translate = matches!(config.ocr.default_mode, OcrMode::TranslateAndShow);
         let ocr_merge_lines = config.text_clean.merge_line_breaks;
-        let status_notice = config_load_error.clone();
+        let global_notice = config_load_error.clone();
 
         Self {
             screen: ActiveScreen::TranslatorMini,
-            screen_history: Vec::new(),
+            settings_tab: SettingsTab::General,
             theme_mode: ThemeMode::System,
-            pinned: true,
+            mini_pinned: true,
+            ocr_pinned: false,
             is_demo_scene: false,
+
+            app_handle: None,
+            mini_window: None,
+            ocr_window: None,
+            settings_window: None,
+            has_global_recovery_entry: false,
 
             source_lang,
             target_lang,
             source_input: TextEdit::new(""),
             last_submitted_text: String::new(),
+            mini_submit_seq: 0,
+            mini_dropdown: None,
             providers,
             active_provider_id,
             translation_phase: TranslationPhase::Idle,
@@ -330,6 +366,8 @@ impl SlexAppState {
 
             ocr_lang_idx: 0,
             ocr_mode: OcrOutputMode::Original,
+            ocr_dropdown: None,
+            ocr_submit_seq: 0,
             ocr_engines,
             active_ocr_engine_idx: 0,
             ocr_popover_open: false,
@@ -338,7 +376,7 @@ impl SlexAppState {
             ocr_copied_feedback: false,
             ocr_copied_clear_at: None,
 
-            active_dropdown: None,
+            settings_dropdown: None,
             config_save_state: ConfigSaveState::Idle,
             saved_clear_at: None,
             general_source_lang,
@@ -366,8 +404,10 @@ impl SlexAppState {
             platform,
             backend: None,
             active_request_id: None,
-            last_seen_request_id: None,
-            status_notice,
+            global_notice,
+            mini_notice: None,
+            ocr_notice: None,
+            settings_notice: None,
             clock_now: 0.0,
         }
     }
@@ -375,7 +415,10 @@ impl SlexAppState {
     /// Populates Stitch design-system fixture data strictly for headless visual `--scene` snapshots.
     pub fn load_stitch_demo_fixture(&mut self) {
         self.is_demo_scene = true;
-        self.status_notice = None;
+        self.global_notice = None;
+        self.mini_notice = None;
+        self.ocr_notice = None;
+        self.settings_notice = None;
         self.config_load_error = None;
         self.source_lang = Language::Auto;
         self.target_lang = Language::ZhCn;
@@ -421,29 +464,29 @@ impl SlexAppState {
         }
     }
 
-    pub fn navigate_to(&mut self, next: ActiveScreen) {
-        if self.screen != next {
-            self.screen_history.push(self.screen);
-            self.screen = next;
+    pub fn toggle_mini_pinned(&mut self) {
+        self.mini_pinned = !self.mini_pinned;
+        if let Some(w) = &self.mini_window {
+            w.set_always_on_top(self.mini_pinned);
         }
-        self.active_dropdown = None;
-        self.sources_popover_open = false;
-        self.ocr_popover_open = false;
     }
 
-    pub fn navigate_back(&mut self) -> bool {
-        self.active_dropdown = None;
-        self.sources_popover_open = false;
-        self.ocr_popover_open = false;
-        if let Some(prev) = self.screen_history.pop() {
-            self.screen = prev;
-            return true;
+    pub fn toggle_ocr_pinned(&mut self) {
+        self.ocr_pinned = !self.ocr_pinned;
+        if let Some(w) = &self.ocr_window {
+            w.set_always_on_top(self.ocr_pinned);
         }
-        if self.screen != ActiveScreen::TranslatorMini {
-            self.screen = ActiveScreen::TranslatorMini;
-            return true;
+    }
+
+    pub fn sync_color_scheme(&self) {
+        if let Some(app) = &self.app_handle {
+            let scheme = match self.theme_mode {
+                ThemeMode::System => ColorScheme::System,
+                ThemeMode::Light => ColorScheme::Light,
+                ThemeMode::Dark => ColorScheme::Dark,
+            };
+            app.set_color_scheme(scheme);
         }
-        false
     }
 
     pub fn enabled_providers(&self) -> Vec<&ProviderItem> {
@@ -564,13 +607,62 @@ impl SlexAppState {
         }
     }
 
+    pub fn mini_banner_notice(&self) -> Option<&str> {
+        self.mini_notice
+            .as_deref()
+            .or(self.global_notice.as_deref())
+    }
+
+    pub fn dismiss_mini_notice(&mut self) {
+        if self.mini_notice.is_some() {
+            self.mini_notice = None;
+        } else {
+            self.global_notice = None;
+        }
+    }
+
+    pub fn ocr_banner_notice(&self) -> Option<&str> {
+        self.ocr_notice.as_deref().or(self.global_notice.as_deref())
+    }
+
+    pub fn dismiss_ocr_notice(&mut self) {
+        if self.ocr_notice.is_some() {
+            self.ocr_notice = None;
+        } else {
+            self.global_notice = None;
+        }
+    }
+
+    pub fn settings_banner_notice(&self) -> Option<&str> {
+        self.settings_notice
+            .as_deref()
+            .or(self.global_notice.as_deref())
+    }
+
+    pub fn dismiss_settings_notice(&mut self) {
+        if self.settings_notice.is_some() {
+            self.settings_notice = None;
+        } else {
+            self.global_notice = None;
+        }
+    }
+
     pub fn cancel_pending_ocr(&mut self) {
+        let was_running = self.ocr_session.running;
+        self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
         self.ocr_session.running = false;
         self.ocr_session.request_id = None;
         self.ocr_session.translation_provider_id = None;
+        if was_running
+            && let Some(eng) = self.ocr_engines.get_mut(self.ocr_session.target_engine_idx)
+        {
+            eng.translated_text.clear();
+        }
     }
 
+    #[cfg(test)]
     pub fn cancel_pending_mini_translation(&mut self) {
+        self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
         self.active_request_id = None;
         if matches!(
             self.translation_phase,
@@ -599,30 +691,30 @@ impl SlexAppState {
     }
 
     pub fn clear_source(&mut self) {
+        self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
         self.source_input = TextEdit::new("");
         self.last_submitted_text.clear();
         self.invalidate_translations();
-        self.cancel_pending_ocr();
         self.translation_phase = TranslationPhase::Cancelled;
-        self.send_backend_cmd(BackendCommand::CancelCurrent);
+        let _ = self.send_backend_cmd_to(BackendCommand::CancelTranslation, NoticeTarget::Mini);
     }
 
     pub fn trigger_copy_mini(&mut self) {
         let Some(text) = self.copyable_mini_text() else {
             self.copied_feedback = false;
-            self.status_notice = Some("当前没有可复制的译文".into());
+            self.mini_notice = Some("当前没有可复制的译文".into());
             return;
         };
         match self.platform.clipboard.write_text(&text) {
             Ok(()) => {
                 self.copied_feedback = true;
                 self.copied_clear_at = Some(self.clock_now + 1.4);
-                self.status_notice = None;
+                self.mini_notice = None;
             }
             Err(e) => {
                 self.copied_feedback = false;
                 self.copied_clear_at = None;
-                self.status_notice = Some(format!("复制到剪贴板失败：{e}"));
+                self.mini_notice = Some(format!("复制到剪贴板失败：{e}"));
             }
         }
     }
@@ -642,25 +734,25 @@ impl SlexAppState {
     pub fn trigger_copy_ocr(&mut self) {
         if self.ocr_session.running || self.ocr_session.error.is_some() {
             self.ocr_copied_feedback = false;
-            self.status_notice = Some("当前没有可复制的 OCR 结果".into());
+            self.ocr_notice = Some("当前没有可复制的 OCR 结果".into());
             return;
         }
         let text = self.current_ocr_display_text().to_string();
         if text.trim().is_empty() {
             self.ocr_copied_feedback = false;
-            self.status_notice = Some("当前没有可复制的 OCR 结果".into());
+            self.ocr_notice = Some("当前没有可复制的 OCR 结果".into());
             return;
         }
         match self.platform.clipboard.write_text(&text) {
             Ok(()) => {
                 self.ocr_copied_feedback = true;
                 self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
-                self.status_notice = None;
+                self.ocr_notice = None;
             }
             Err(e) => {
                 self.ocr_copied_feedback = false;
                 self.ocr_copied_clear_at = None;
-                self.status_notice = Some(format!("复制到剪贴板失败：{e}"));
+                self.ocr_notice = Some(format!("复制到剪贴板失败：{e}"));
             }
         }
     }
@@ -673,7 +765,7 @@ impl SlexAppState {
             Err(e) => {
                 let msg = format!("屏幕截图不可用：{e}");
                 self.ocr_session.error = Some(msg.clone());
-                self.status_notice = Some(msg);
+                self.ocr_notice = Some(msg);
             }
         }
     }
@@ -686,20 +778,19 @@ impl SlexAppState {
             Ok(None) => {
                 let msg = "剪贴板中未检测到图片，请先截图或复制图片".to_string();
                 self.ocr_session.error = Some(msg.clone());
-                self.status_notice = Some(msg);
+                self.ocr_notice = Some(msg);
             }
             Err(e) => {
                 let msg = format!("读取剪贴板图片失败：{e}");
                 self.ocr_session.error = Some(msg.clone());
-                self.status_notice = Some(msg);
+                self.ocr_notice = Some(msg);
             }
         }
     }
 
     pub fn run_ocr_with_image(&mut self, image: ImageData) {
-        // Starting OCR cancels any active Mini translation in the scheduler; reflect that in UI state immediately.
-        self.cancel_pending_mini_translation();
-
+        self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
+        let client_seq = self.ocr_submit_seq;
         let dims = (image.width(), image.height());
         let mode = if self.ocr_auto_translate {
             OcrMode::TranslateAndShow
@@ -718,28 +809,32 @@ impl SlexAppState {
             eng.recognized_text.clear();
             eng.translated_text.clear();
         }
-        self.status_notice = None;
-        if !self.send_backend_cmd(BackendCommand::RunOcr {
-            image,
-            crop: None,
-            mode,
-        }) {
+        self.ocr_notice = None;
+        if !self.send_backend_cmd_to(
+            BackendCommand::RunOcr {
+                image,
+                crop: None,
+                mode,
+                client_seq,
+            },
+            NoticeTarget::Ocr,
+        ) {
             self.ocr_session.running = false;
-            self.ocr_session.error = self.status_notice.clone();
+            self.ocr_session.error = self.ocr_notice.clone();
         }
     }
 
-    pub fn send_ocr_to_translator(&mut self) {
+    pub fn send_ocr_to_translator(&mut self, tx: &mut Tx) {
         let text = self
             .active_ocr_engine()
             .map_or_default(|e| e.recognized_text.clone());
         if text.trim().is_empty() {
-            self.status_notice = Some("当前没有可发送的识别文本".into());
+            self.ocr_notice = Some("当前没有可发送的识别文本".into());
             return;
         }
         self.source_input = TextEdit::new(text);
-        self.navigate_to(ActiveScreen::TranslatorMini);
         self.trigger_translate();
+        windows::focus_mini_window(self, tx);
     }
 
     pub fn trigger_translate(&mut self) {
@@ -751,43 +846,56 @@ impl SlexAppState {
         if self.enabled_providers().is_empty() {
             self.invalidate_translations();
             self.translation_phase = TranslationPhase::Failed;
-            self.status_notice = Some("未启用任何翻译来源，请先在「设置 → 翻译来源」中启用".into());
+            self.mini_notice = Some("未启用任何翻译来源，请先在「设置 → 翻译来源」中启用".into());
             return;
         }
 
+        self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
+        let client_seq = self.mini_submit_seq;
         self.last_submitted_text.clone_from(&text);
         self.invalidate_translations();
-        self.cancel_pending_ocr();
         self.translation_phase = TranslationPhase::Submitting;
-        self.status_notice = None;
+        self.mini_notice = None;
 
-        if !self.send_backend_cmd(BackendCommand::Translate {
-            text,
-            source: self.source_lang.clone(),
-            target: self.target_lang.clone(),
-            trigger: TriggerSource::ManualInput,
-            clean_options: Some(self.config.text_clean.clone()),
-        }) {
+        if !self.send_backend_cmd_to(
+            BackendCommand::Translate {
+                text,
+                source: self.source_lang.clone(),
+                target: self.target_lang.clone(),
+                trigger: TriggerSource::ManualInput,
+                clean_options: Some(self.config.text_clean.clone()),
+                client_seq,
+            },
+            NoticeTarget::Mini,
+        ) {
             self.translation_phase = TranslationPhase::Failed;
         }
     }
 
-    pub fn send_backend_cmd(&mut self, cmd: BackendCommand) -> bool {
+    pub fn send_backend_cmd_to(&mut self, cmd: BackendCommand, target: NoticeTarget) -> bool {
         let Some(backend) = &self.backend else {
-            self.status_notice = Some("后端服务未就绪".into());
+            self.set_notice(target, "后端服务未就绪".into());
             return false;
         };
         if let Err(e) = backend.send(cmd) {
-            self.status_notice = Some(format!("后端命令发送失败：{e}"));
+            self.set_notice(target, format!("后端命令发送失败：{e}"));
             return false;
         }
         true
     }
 
+    fn set_notice(&mut self, target: NoticeTarget, msg: String) {
+        match target {
+            NoticeTarget::Mini => self.mini_notice = Some(msg),
+            NoticeTarget::Ocr => self.ocr_notice = Some(msg),
+            NoticeTarget::Settings => self.settings_notice = Some(msg),
+        }
+    }
+
     pub fn save_config(&mut self) {
         if self.config_load_error.is_some() {
             self.config_save_state = ConfigSaveState::Failed;
-            self.status_notice = Some(
+            self.settings_notice = Some(
                 "原始配置文件加载失败，已阻止覆盖保存。请修复配置文件或点击「恢复默认」后再保存。"
                     .into(),
             );
@@ -800,7 +908,7 @@ impl SlexAppState {
         let candidate = self.build_candidate_config();
         if let Err(e) = candidate.validate() {
             self.config_save_state = ConfigSaveState::Failed;
-            self.status_notice = Some(format!("配置校验失败：{e}"));
+            self.settings_notice = Some(format!("配置校验失败：{e}"));
             return;
         }
 
@@ -809,37 +917,83 @@ impl SlexAppState {
         if self.backend.is_some() {
             self.pending_config_op = Some(PendingConfigOp::Save(Box::new(candidate.clone())));
             self.config_save_state = ConfigSaveState::Applying;
-            self.status_notice = None;
-            if !self.send_backend_cmd(BackendCommand::UpdateConfig(Box::new(candidate))) {
+            self.settings_notice = None;
+            if !self.send_backend_cmd_to(
+                BackendCommand::UpdateConfig(Box::new(candidate)),
+                NoticeTarget::Settings,
+            ) {
                 self.pending_config_op = None;
                 self.config_save_state = ConfigSaveState::Failed;
             }
         } else {
             match ConfigStore::save_atomic(&self.config_path, &candidate) {
                 Ok(()) => {
-                    self.config = candidate;
+                    self.apply_committed_config(candidate);
                     self.config_save_state = ConfigSaveState::Saved;
                     self.saved_clear_at = Some(self.clock_now + 1.4);
-                    self.status_notice = Some("配置已写入磁盘（后端未运行）".into());
+                    self.settings_notice = Some("配置已写入磁盘（后端未运行）".into());
                 }
                 Err(e) => {
                     self.config_save_state = ConfigSaveState::Failed;
-                    self.status_notice = Some(format!("保存配置失败：{e}"));
+                    self.settings_notice = Some(format!("保存配置失败：{e}"));
                 }
             }
         }
     }
 
+    /// Merges newly committed config into live UI state without clobbering in-flight or completed
+    /// results for providers / OCR engines that remain compatible.
+    fn apply_committed_config(&mut self, candidate: AppConfig) {
+        let prev_providers = std::mem::take(&mut self.providers);
+        let mut merged = providers_from_config(&candidate.translators);
+        for item in &mut merged {
+            if let Some(old) = prev_providers.iter().find(|p| p.id == item.id) {
+                item.translation.clone_from(&old.translation);
+                item.streaming = old.streaming;
+                item.completed = old.completed;
+                item.error.clone_from(&old.error);
+                item.latency_ms = old.latency_ms;
+            }
+        }
+        self.providers = merged;
+        if !self
+            .active_provider_id
+            .as_ref()
+            .is_some_and(|id| self.providers.iter().any(|p| p.id == *id && p.enabled))
+        {
+            self.active_provider_id = first_enabled_provider_id(&self.providers);
+        }
+
+        let new_ocr_engines = production_ocr_engines_from_config(&candidate.ocr.backend);
+        let same_ocr_engine = self
+            .ocr_engines
+            .first()
+            .zip(new_ocr_engines.first())
+            .is_some_and(|(old, new)| old.id == new.id && old.name == new.name);
+        if !same_ocr_engine {
+            if self.ocr_session.running {
+                self.cancel_pending_ocr();
+                let _ = self.send_backend_cmd_to(BackendCommand::CancelOcr, NoticeTarget::Ocr);
+            }
+            self.ocr_engines = new_ocr_engines;
+            self.active_ocr_engine_idx = 0;
+        }
+
+        self.config = candidate;
+        self.reset_to_default_pending = false;
+    }
+
     pub fn reset_settings_defaults(&mut self) {
         // Do not clobber an in-flight transactional config update.
         if self.config_save_state == ConfigSaveState::Applying {
-            self.status_notice = Some("配置正在应用中，请稍后再恢复默认".into());
+            self.settings_notice = Some("配置正在应用中，请稍后再恢复默认".into());
             return;
         }
         let defaults = AppConfig::default();
         self.reset_to_default_pending = true;
         self.config_load_error = None;
-        self.status_notice = Some("已重置表单草稿，点击「保存配置」以应用并生效".into());
+        self.global_notice = None;
+        self.settings_notice = Some("已重置表单草稿，点击「保存配置」以应用并生效".into());
         self.general_source_lang = defaults.language.default_source.clone();
         self.general_target_lang = defaults.language.default_target;
         self.source_lang = self.general_source_lang.clone();
@@ -856,8 +1010,12 @@ impl SlexAppState {
         self.ocr_combo_idx = 0;
         self.appearance_theme_idx = 0;
         self.theme_mode = ThemeMode::System;
+        self.sync_color_scheme();
         self.default_window_pinned = true;
-        self.pinned = true;
+        self.mini_pinned = true;
+        if let Some(w) = &self.mini_window {
+            w.set_always_on_top(true);
+        }
         self.font_size_idx = 1;
         self.mini_width_idx = 1;
         // NOTE: Do NOT mutate `self.config` or `self.ocr_engines` yet — they must continue
@@ -865,22 +1023,30 @@ impl SlexAppState {
         self.config_save_state = ConfigSaveState::Idle;
     }
 
-    pub const fn apply_appearance_theme_idx(&mut self, idx: usize) {
+    pub fn apply_appearance_theme_idx(&mut self, idx: usize) {
         self.appearance_theme_idx = idx;
         self.theme_mode = match idx {
             1 => ThemeMode::Light,
             2 => ThemeMode::Dark,
             _ => ThemeMode::System,
         };
+        self.sync_color_scheme();
     }
 
     pub fn toggle_provider_enabled(&mut self, provider_id: &str) {
-        if let Some(p) = self.providers.iter_mut().find(|item| item.id == provider_id) {
+        if let Some(p) = self
+            .providers
+            .iter_mut()
+            .find(|item| item.id == provider_id)
+        {
             p.enabled = !p.enabled;
         }
         // Keep active_provider_id pointing at an enabled provider when possible.
         if let Some(active_id) = &self.active_provider_id
-            && !self.providers.iter().any(|p| p.id == *active_id && p.enabled)
+            && !self
+                .providers
+                .iter()
+                .any(|p| p.id == *active_id && p.enabled)
         {
             self.active_provider_id = first_enabled_provider_id(&self.providers);
         }
@@ -921,15 +1087,16 @@ impl SlexAppState {
         match ev {
             BackendEvent::TranslationStarted {
                 request_id,
-                raw_text,
-                trigger,
+                client_seq,
+                slot,
                 providers,
                 ..
             } => {
-                // Strictly isolate OCR-initiated translation by TriggerSource:
-                // an OcrCapture event may NEVER fall through into Mini state.
-                if trigger == TriggerSource::OcrCapture {
-                    if !self.ocr_session.running || self.ocr_session.request_id != Some(request_id)
+                // Strictly isolate OCR-initiated translation by explicit OperationSlot + client_seq.
+                if slot == OperationSlot::Ocr {
+                    if !self.ocr_session.running
+                        || client_seq != self.ocr_submit_seq
+                        || self.ocr_session.request_id != Some(request_id)
                     {
                         return false;
                     }
@@ -947,22 +1114,14 @@ impl SlexAppState {
                     return true;
                 }
 
-                // Reject stale Mini TranslationStarted if user already edited/cleared input
-                // or if request_id is not strictly newer than previously observed requests.
-                // Allow a strictly newer request_id to supersede an earlier same-text Streaming
-                // event (e.g. rapid resubmit where #11 arrives before #12).
-                if !matches!(
-                    self.translation_phase,
-                    TranslationPhase::Submitting | TranslationPhase::Streaming
-                ) || raw_text.trim() != self.last_submitted_text
-                    || self
-                        .last_seen_request_id
-                        .is_some_and(|prev| request_id <= prev)
+                // Strictly validate Mini generation via client_seq (immune to same-text resubmits
+                // and stale queued completions).
+                if client_seq != self.mini_submit_seq
+                    || !matches!(self.translation_phase, TranslationPhase::Submitting)
                 {
                     return false;
                 }
 
-                self.last_seen_request_id = Some(request_id);
                 self.active_request_id = Some(request_id);
                 self.translation_phase = TranslationPhase::Streaming;
 
@@ -1146,29 +1305,33 @@ impl SlexAppState {
                 }
                 true
             }
-            BackendEvent::OcrStarted { request_id, .. } => {
-                if !self.ocr_session.running {
+            BackendEvent::OcrStarted {
+                request_id,
+                client_seq,
+                ..
+            } => {
+                if !self.ocr_session.running || client_seq != self.ocr_submit_seq {
                     return false;
                 }
-                self.last_seen_request_id = Some(request_id);
                 self.ocr_session.request_id = Some(request_id);
                 self.ocr_session.error = None;
                 true
             }
             BackendEvent::OcrCompleted {
                 request_id,
+                client_seq,
                 text,
                 mode,
                 ..
             } => {
-                // Reject late OCR completions if OCR was already cancelled or belongs to another request.
+                // Reject late OCR completions if generation mismatches or OCR was cancelled.
                 if !self.ocr_session.running
+                    || client_seq != self.ocr_submit_seq
                     || (self.ocr_session.request_id.is_some()
                         && self.ocr_session.request_id != Some(request_id))
                 {
                     return false;
                 }
-                self.last_seen_request_id = Some(request_id);
                 self.ocr_session.request_id = Some(request_id);
                 self.ocr_session.error = None;
                 let idx = self.ocr_session.target_engine_idx;
@@ -1186,7 +1349,7 @@ impl SlexAppState {
                             Err(e) => {
                                 self.ocr_copied_feedback = false;
                                 self.ocr_copied_clear_at = None;
-                                self.status_notice = Some(format!("静默复制 OCR 文本失败：{e}"));
+                                self.ocr_notice = Some(format!("静默复制 OCR 文本失败：{e}"));
                             }
                         }
                     }
@@ -1198,8 +1361,13 @@ impl SlexAppState {
                 }
                 true
             }
-            BackendEvent::OcrFailed { request_id, error } => {
+            BackendEvent::OcrFailed {
+                request_id,
+                client_seq,
+                error,
+            } => {
                 if !self.ocr_session.running
+                    || client_seq != self.ocr_submit_seq
                     || (self.ocr_session.request_id.is_some()
                         && self.ocr_session.request_id != Some(request_id))
                 {
@@ -1207,7 +1375,7 @@ impl SlexAppState {
                 }
                 self.ocr_session.running = false;
                 self.ocr_session.error = Some(error.clone());
-                self.status_notice = Some(format!("OCR 识别失败：{error}"));
+                self.ocr_notice = Some(format!("OCR 识别失败：{error}"));
                 true
             }
             BackendEvent::ConfigUpdated => {
@@ -1218,17 +1386,10 @@ impl SlexAppState {
                     PendingConfigOp::Save(candidate) => {
                         match ConfigStore::save_atomic(&self.config_path, &candidate) {
                             Ok(()) => {
-                                self.providers = providers_from_config(&candidate.translators);
-                                self.active_provider_id =
-                                    first_enabled_provider_id(&self.providers);
-                                self.ocr_engines =
-                                    production_ocr_engines_from_config(&candidate.ocr.backend);
-                                self.active_ocr_engine_idx = 0;
-                                self.config = *candidate;
-                                self.reset_to_default_pending = false;
+                                self.apply_committed_config(*candidate);
                                 self.config_save_state = ConfigSaveState::Saved;
                                 self.saved_clear_at = Some(self.clock_now + 1.4);
-                                self.status_notice = None;
+                                self.settings_notice = None;
                             }
                             Err(e) => {
                                 let disk_error = e.to_string();
@@ -1237,16 +1398,17 @@ impl SlexAppState {
                                     disk_error: disk_error.clone(),
                                 });
                                 self.config_save_state = ConfigSaveState::Applying;
-                                if self.send_backend_cmd(BackendCommand::UpdateConfig(Box::new(
-                                    self.config.clone(),
-                                ))) {
-                                    self.status_notice = Some(format!(
+                                if self.send_backend_cmd_to(
+                                    BackendCommand::UpdateConfig(Box::new(self.config.clone())),
+                                    NoticeTarget::Settings,
+                                ) {
+                                    self.settings_notice = Some(format!(
                                         "写入磁盘失败，正在回滚运行时配置：{disk_error}"
                                     ));
                                 } else {
                                     self.pending_config_op = None;
                                     self.config_save_state = ConfigSaveState::Failed;
-                                    self.status_notice = Some(format!(
+                                    self.settings_notice = Some(format!(
                                         "写入磁盘失败且回滚命令发送失败：{disk_error}"
                                     ));
                                 }
@@ -1255,7 +1417,7 @@ impl SlexAppState {
                     }
                     PendingConfigOp::Rollback { disk_error } => {
                         self.config_save_state = ConfigSaveState::Failed;
-                        self.status_notice = Some(format!(
+                        self.settings_notice = Some(format!(
                             "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
                         ));
                     }
@@ -1265,7 +1427,7 @@ impl SlexAppState {
             BackendEvent::ConfigUpdateFailed { error } => {
                 let op = self.pending_config_op.take();
                 self.config_save_state = ConfigSaveState::Failed;
-                self.status_notice = match op {
+                self.settings_notice = match op {
                     Some(PendingConfigOp::Rollback { disk_error }) => Some(format!(
                         "写入磁盘失败（{disk_error}），且后端回滚失败：{error}"
                     )),
@@ -1337,17 +1499,11 @@ pub const fn language_label(lang: &Language) -> &str {
 }
 
 pub fn choice_index_for_language(choices: &[(Language, &str)], lang: &Language) -> usize {
-    choices
-        .iter()
-        .position(|(l, _)| l == lang)
-        .unwrap_or(0)
+    choices.iter().position(|(l, _)| l == lang).unwrap_or(0)
 }
 
 fn first_enabled_provider_id(providers: &[ProviderItem]) -> Option<String> {
-    providers
-        .iter()
-        .find(|p| p.enabled)
-        .map(|p| p.id.clone())
+    providers.iter().find(|p| p.enabled).map(|p| p.id.clone())
 }
 
 fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> {
@@ -1355,11 +1511,11 @@ fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> 
         .iter()
         .map(|t| {
             let (group, meta) = match &t.kind {
-                TranslatorKind::Google { .. } => (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into()),
+                TranslatorKind::Google { .. } => {
+                    (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into())
+                }
                 TranslatorKind::DeepL {
-                    api_key,
-                    is_deeplx,
-                    ..
+                    api_key, is_deeplx, ..
                 } => {
                     let detail = if *is_deeplx {
                         "传统引擎 · DeepLX 兼容通道".into()
@@ -1472,7 +1628,12 @@ fn default_config_path() -> PathBuf {
         }
         std::env::var_os("HOME").map_or_else(
             || PathBuf::from("slex-config.toml"),
-            |home| Path::new(&home).join(".config").join("slex").join("config.toml"),
+            |home| {
+                Path::new(&home)
+                    .join(".config")
+                    .join("slex")
+                    .join("config.toml")
+            },
         )
     }
 }

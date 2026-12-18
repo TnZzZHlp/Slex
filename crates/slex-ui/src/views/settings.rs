@@ -1,9 +1,9 @@
 use rune::tok::motion;
-use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, SystemMaterial, col, el, icon, row, text};
 
 use crate::components::{
-    h_divider, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row, settings_group,
-    status_banner, toggle_switch,
+    h_divider, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row,
+    settings_group, status_banner, toggle_switch,
 };
 use crate::icons;
 use crate::state::{
@@ -15,12 +15,7 @@ use crate::state::{
 use crate::theme::{SlexTheme, typo};
 
 /// Screens 4–8: Slex — 配置与设置中心 (General, Sources, OCR, Shortcuts, Appearance).
-pub fn view_settings(
-    s: &SlexAppState,
-    tab: SettingsTab,
-    t: &SlexTheme,
-    layer: &mut Vec<El>,
-) -> El {
+pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     // Left Sidebar (224px)
     let brand_header = row()
         .w_full()
@@ -28,6 +23,7 @@ pub fn view_settings(
         .justify_between()
         .px(8.0)
         .py(8.0)
+        .window_drag()
         .child(
             row()
                 .items_center()
@@ -42,7 +38,11 @@ pub fn view_settings(
                 )
                 .child(text("Slex").font(typo::TITLE_MD).color(t.text_primary)),
         )
-        .child(text("v1.4.2").font(typo::LABEL_SM).color(t.text_secondary));
+        .child(
+            text(concat!("v", env!("CARGO_PKG_VERSION")))
+                .font(typo::LABEL_SM)
+                .color(t.text_secondary),
+        );
 
     let mut nav_list = col().w_full().gap(4.0);
     for item in SettingsTab::ALL {
@@ -73,8 +73,11 @@ pub fn view_settings(
             .radius(8.0)
             .motion(motion::SNAPPY)
             .on_press(move |st: &mut SlexAppState| {
-                st.active_dropdown = None;
-                st.screen = ActiveScreen::Settings(item);
+                st.settings_dropdown = None;
+                st.settings_tab = item;
+                if st.is_demo_scene {
+                    st.screen = ActiveScreen::Settings(item);
+                }
             })
             .child(
                 row()
@@ -125,7 +128,11 @@ pub fn view_settings(
                 .hover_fill(t.hover_bg)
                 .on_press(SlexAppState::reset_settings_defaults)
                 .child(icon(&icons::RESTART_ALT, 15.0).color(t.text_secondary))
-                .child(text("恢复默认").font(typo::LABEL_SM).color(t.text_secondary)),
+                .child(
+                    text("恢复默认")
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                ),
         )
         .child(
             text(platform_name)
@@ -166,29 +173,18 @@ pub fn view_settings(
         .on_press(SlexAppState::save_config)
         .child(text(save_label).font(typo::LABEL_LG).color(t.on_primary));
 
-    let mut header_actions = row().items_center().gap(8.0);
+    let mut header_actions = row().items_center().gap(8.0).child(save_btn);
     if !s.is_demo_scene {
-        header_actions = header_actions.child(
-            row()
-                .key("settings-back")
-                .role("button")
-                .label("返回")
-                .focusable(true)
-                .items_center()
-                .px(10.0)
-                .py(6.0)
-                .radius(4.0)
-                .fill(t.toolbar_bg)
-                .hover_fill(t.hover_bg)
-                .border(1.0, t.border)
-                .motion(motion::SNAPPY)
-                .on_press(|st: &mut SlexAppState| {
-                    st.navigate_back();
-                })
-                .child(text("返回").font(typo::LABEL_LG).color(t.text_primary)),
-        );
+        header_actions = header_actions.child(icon_button_tx(
+            "settings-close",
+            &icons::CLOSE,
+            16.0,
+            "关闭设置窗口",
+            false,
+            t,
+            |_st, tx| tx.close_window(),
+        ));
     }
-    header_actions = header_actions.child(save_btn);
 
     let content_header = row()
         .w_full()
@@ -201,8 +197,14 @@ pub fn view_settings(
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .child(
             col()
+                .grow(1.0)
                 .gap(2.0)
-                .child(text(tab.title()).font(typo::HEADLINE_MD).color(t.text_primary))
+                .window_drag()
+                .child(
+                    text(tab.title())
+                        .font(typo::HEADLINE_MD)
+                        .color(t.text_primary),
+                )
                 .child(
                     text(tab.subtitle())
                         .font(typo::BODY_MD)
@@ -238,11 +240,29 @@ pub fn view_settings(
         .fill(t.window_bg)
         .child(content_header);
 
-    if let Some(notice) = &s.status_notice {
-        content_pane = content_pane.child(status_banner(notice, t));
+    if let Some(notice) = s.settings_banner_notice() {
+        content_pane = content_pane.child(status_banner(
+            notice,
+            t,
+            SlexAppState::dismiss_settings_notice,
+        ));
     }
 
     content_pane = content_pane.child(body_scroll);
+
+    if !s.is_demo_scene {
+        return row()
+            .key("settings-window-card")
+            .w_full()
+            .h_full()
+            .radius(12.0)
+            .fill(t.window_bg)
+            .border(1.0, t.border)
+            .clip_rounded(12.0)
+            .system_material(SystemMaterial::Popover)
+            .child(sidebar)
+            .child(content_pane);
+    }
 
     let shell = row()
         .key("settings-window-card")
@@ -272,13 +292,15 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         .iter()
         .map(|(_, l)| *l)
         .collect();
-    let src_idx = choice_index_for_language(SETTINGS_DEFAULT_SOURCE_CHOICES, &s.general_source_lang);
+    let src_idx =
+        choice_index_for_language(SETTINGS_DEFAULT_SOURCE_CHOICES, &s.general_source_lang);
 
     let dst_labels: Vec<&str> = SETTINGS_DEFAULT_TARGET_CHOICES
         .iter()
         .map(|(_, l)| *l)
         .collect();
-    let dst_idx = choice_index_for_language(SETTINGS_DEFAULT_TARGET_CHOICES, &s.general_target_lang);
+    let dst_idx =
+        choice_index_for_language(SETTINGS_DEFAULT_TARGET_CHOICES, &s.general_target_lang);
 
     let lang_group = settings_group(
         "语言偏好",
@@ -292,16 +314,16 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                     &src_labels,
                     src_idx,
                     true,
-                    s.active_dropdown == Some("set-general-source"),
+                    s.settings_dropdown == Some("set-general-source"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-general-source"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         if let Some((lang, _)) = SETTINGS_DEFAULT_SOURCE_CHOICES.get(idx) {
                             st.general_source_lang = lang.clone();
                         }
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -315,16 +337,16 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                     &dst_labels,
                     dst_idx,
                     true,
-                    s.active_dropdown == Some("set-general-target"),
+                    s.settings_dropdown == Some("set-general-target"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-general-target"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         if let Some((lang, _)) = SETTINGS_DEFAULT_TARGET_CHOICES.get(idx) {
                             st.general_target_lang = lang.clone();
                         }
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -386,14 +408,14 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                 SETTINGS_PROXY_OPTS,
                 s.proxy_mode_idx,
                 true,
-                s.active_dropdown == Some("set-proxy-mode"),
+                s.settings_dropdown == Some("set-proxy-mode"),
                 t,
                 layer,
                 |st| toggle_dropdown(st, "set-proxy-mode"),
-                |st| st.active_dropdown = None,
+                |st| st.settings_dropdown = None,
                 |st, idx| {
                     st.proxy_mode_idx = idx;
-                    st.active_dropdown = None;
+                    st.settings_dropdown = None;
                 },
             ),
             t,
@@ -445,7 +467,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                 .motion(motion::SNAPPY)
                 .on_press(|st: &mut SlexAppState| {
                     let path_str = st.config_path.display().to_string();
-                    st.status_notice = Some(format!(
+                    st.settings_notice = Some(format!(
                         "自定义来源可在 {path_str} 的 [[translators]] 中配置"
                     ));
                 })
@@ -533,11 +555,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                                         .font(typo::TITLE_SM)
                                         .color(t.text_primary),
                                 )
-                                .child(
-                                    text(&p.meta)
-                                        .font(typo::LABEL_SM)
-                                        .color(t.text_secondary),
-                                ),
+                                .child(text(&p.meta).font(typo::LABEL_SM).color(t.text_secondary)),
                         ),
                 )
                 .child(switch_el),
@@ -559,14 +577,14 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                     SETTINGS_LOCAL_OCR_OPTS,
                     s.ocr_default_local_idx,
                     true,
-                    s.active_dropdown == Some("set-ocr-local"),
+                    s.settings_dropdown == Some("set-ocr-local"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-ocr-local"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.ocr_default_local_idx = idx;
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -622,14 +640,14 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                     SETTINGS_OCR_COMBO_OPTS,
                     s.ocr_combo_idx,
                     true,
-                    s.active_dropdown == Some("set-ocr-combo"),
+                    s.settings_dropdown == Some("set-ocr-combo"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-ocr-combo"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.ocr_combo_idx = idx;
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -638,7 +656,11 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
         t,
     );
 
-    col().w_full().gap(24.0).child(local_group).child(cloud_group)
+    col()
+        .w_full()
+        .gap(24.0)
+        .child(local_group)
+        .child(cloud_group)
 }
 
 fn view_shortcuts_tab(_s: &SlexAppState, t: &SlexTheme) -> El {
@@ -677,7 +699,11 @@ fn view_shortcuts_tab(_s: &SlexAppState, t: &SlexTheme) -> El {
         t,
     );
 
-    col().w_full().gap(24.0).child(global_group).child(window_group)
+    col()
+        .w_full()
+        .gap(24.0)
+        .child(global_group)
+        .child(window_group)
 }
 
 fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
@@ -692,14 +718,14 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     SETTINGS_THEME_OPTS,
                     s.appearance_theme_idx,
                     true,
-                    s.active_dropdown == Some("set-appearance-theme"),
+                    s.settings_dropdown == Some("set-appearance-theme"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-appearance-theme"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.apply_appearance_theme_idx(idx);
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -714,7 +740,10 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     t,
                     |st| {
                         st.default_window_pinned = !st.default_window_pinned;
-                        st.pinned = st.default_window_pinned;
+                        st.mini_pinned = st.default_window_pinned;
+                        if let Some(w) = &st.mini_window {
+                            w.set_always_on_top(st.mini_pinned);
+                        }
                     },
                 ),
                 t,
@@ -734,14 +763,14 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     SETTINGS_FONT_SIZE_OPTS,
                     s.font_size_idx,
                     true,
-                    s.active_dropdown == Some("set-font-size"),
+                    s.settings_dropdown == Some("set-font-size"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-font-size"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.font_size_idx = idx;
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -754,14 +783,14 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     SETTINGS_MINI_WIDTH_OPTS,
                     s.mini_width_idx,
                     true,
-                    s.active_dropdown == Some("set-mini-width"),
+                    s.settings_dropdown == Some("set-mini-width"),
                     t,
                     layer,
                     |st| toggle_dropdown(st, "set-mini-width"),
-                    |st| st.active_dropdown = None,
+                    |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.mini_width_idx = idx;
-                        st.active_dropdown = None;
+                        st.settings_dropdown = None;
                     },
                 ),
                 t,
@@ -770,11 +799,15 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
         t,
     );
 
-    col().w_full().gap(24.0).child(theme_group).child(typo_group)
+    col()
+        .w_full()
+        .gap(24.0)
+        .child(theme_group)
+        .child(typo_group)
 }
 
 fn toggle_dropdown(st: &mut SlexAppState, key: &'static str) {
-    st.active_dropdown = if st.active_dropdown == Some(key) {
+    st.settings_dropdown = if st.settings_dropdown == Some(key) {
         None
     } else {
         Some(key)

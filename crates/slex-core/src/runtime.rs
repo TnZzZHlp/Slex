@@ -104,6 +104,7 @@ impl BackendHandle {
                                         target,
                                         trigger,
                                         clean_options,
+                                        client_seq,
                                     } => {
                                         scheduler.start_translation(
                                             text,
@@ -111,6 +112,7 @@ impl BackendHandle {
                                             target,
                                             trigger,
                                             clean_options,
+                                            client_seq,
                                         );
                                     }
                                     BackendCommand::RetryProvider { request_id, provider_id } => {
@@ -119,8 +121,19 @@ impl BackendHandle {
                                     BackendCommand::CancelCurrent => {
                                         scheduler.cancel_current();
                                     }
-                                    BackendCommand::RunOcr { image, crop, mode } => {
-                                        scheduler.start_ocr(image, crop, mode);
+                                    BackendCommand::CancelTranslation => {
+                                        scheduler.cancel_translation();
+                                    }
+                                    BackendCommand::CancelOcr => {
+                                        scheduler.cancel_ocr();
+                                    }
+                                    BackendCommand::RunOcr {
+                                        image,
+                                        crop,
+                                        mode,
+                                        client_seq,
+                                    } => {
+                                        scheduler.start_ocr(image, crop, mode, client_seq);
                                     }
                                     BackendCommand::UpdateConfig(new_cfg) => {
                                         scheduler.update_config(*new_cfg);

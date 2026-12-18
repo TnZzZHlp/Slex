@@ -14,7 +14,9 @@ pub use config::{AppConfig, ConfigStore};
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
 pub use ocr::OcrEngine;
-pub use protocol::{BackendCommand, BackendEvent, ProviderDescriptor, TriggerSource};
+pub use protocol::{
+    BackendCommand, BackendEvent, OperationSlot, ProviderDescriptor, TriggerSource,
+};
 pub use runtime::BackendHandle;
 pub use text::{TextCleanOptions, clean_text};
 pub use translator::{TranslateRequest, Translator};

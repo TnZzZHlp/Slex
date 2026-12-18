@@ -4,6 +4,14 @@ use crate::config::AppConfig;
 use crate::text::TextCleanOptions;
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
 
+/// Which independent execution slot an operation belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationSlot {
+    Translation,
+    Ocr,
+}
+
 /// Origin of a translation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,28 +26,36 @@ pub enum TriggerSource {
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     /// Start a new concurrent translation across all enabled engines.
-    /// Automatically cancels any in-flight translation or OCR operation.
+    /// Automatically cancels any prior in-flight manual/selection translation without
+    /// interrupting an independent OCR window session.
     Translate {
         text: String,
         source: Language,
         target: Language,
         trigger: TriggerSource,
         clean_options: Option<TextCleanOptions>,
+        client_seq: u64,
     },
-    /// Retry a single provider card for the current active operation without cancelling other cards.
+    /// Retry a single provider card for an active operation without cancelling other cards.
     /// Cancels any previous attempt of the same provider and increments its `AttemptId`.
     RetryProvider {
         request_id: RequestId,
         provider_id: String,
     },
-    /// Cancel any currently active translation or OCR operation.
+    /// Cancel any currently active translation AND OCR operations.
     CancelCurrent,
+    /// Cancel only the active translation slot (leaving OCR untouched).
+    CancelTranslation,
+    /// Cancel only the active OCR slot (leaving manual translation untouched).
+    CancelOcr,
     /// Run OCR on a captured bitmap (optionally cropped to `crop`), then either
     /// transition the same operation into translation or emit silent-copy completion.
+    /// Runs in an independent slot so it does not cancel an active Translator window request.
     RunOcr {
         image: ImageData,
         crop: Option<Rect>,
         mode: OcrMode,
+        client_seq: u64,
     },
     /// Transactionally validate and hot-reload backend configuration.
     /// On failure, the existing configuration remains active and `ConfigUpdateFailed` is emitted.
@@ -62,6 +78,9 @@ pub struct ProviderDescriptor {
 pub enum BackendEvent {
     TranslationStarted {
         request_id: RequestId,
+        #[serde(default)]
+        client_seq: u64,
+        slot: OperationSlot,
         raw_text: String,
         cleaned_text: String,
         source_lang: Language,
@@ -98,16 +117,22 @@ pub enum BackendEvent {
     },
     OcrStarted {
         request_id: RequestId,
+        #[serde(default)]
+        client_seq: u64,
         mode: OcrMode,
     },
     OcrCompleted {
         request_id: RequestId,
+        #[serde(default)]
+        client_seq: u64,
         text: String,
         latency_ms: u64,
         mode: OcrMode,
     },
     OcrFailed {
         request_id: RequestId,
+        #[serde(default)]
+        client_seq: u64,
         error: String,
     },
     ConfigUpdated,

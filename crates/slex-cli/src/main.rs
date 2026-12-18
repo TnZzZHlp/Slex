@@ -93,6 +93,7 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
             height: 2,
         }),
         mode: OcrMode::TranslateAndShow,
+        client_seq: 1,
     })?;
 
     while let Some(ev) = backend.recv_event().await {
