@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use rune::{AppHandle, ColorScheme, TextEdit, Tx, WindowHandle};
+use rune::{AppHandle, ColorScheme, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
@@ -8,6 +8,7 @@ use slex_core::{
 };
 use slex_platform::PlatformServices;
 
+use crate::shell::{self, RegisteredHotkeys, ShellLifecycle};
 use crate::windows;
 
 pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
@@ -229,7 +230,14 @@ pub struct SlexAppState {
     pub mini_window: Option<WindowHandle>,
     pub ocr_window: Option<WindowHandle>,
     pub settings_window: Option<WindowHandle>,
-    /// True once a system tray icon or global hotkey is registered so hiding Mini is recoverable.
+    pub mini_focused: bool,
+    pub shell_lifecycle: ShellLifecycle,
+    pub tray: Option<Tray>,
+    pub tray_host_shown: Option<bool>,
+    pub registered_hotkeys: RegisteredHotkeys,
+    pub shortcut_errors: Vec<String>,
+    pub selection_capture_in_flight: bool,
+    /// True once a confirmed tray icon or `toggle_mini` global hotkey can recover a hidden Mini window.
     pub has_global_recovery_entry: bool,
 
     // Translator Mini state
@@ -348,6 +356,13 @@ impl SlexAppState {
             mini_window: None,
             ocr_window: None,
             settings_window: None,
+            mini_focused: true,
+            shell_lifecycle: ShellLifecycle::Uninitialized,
+            tray: None,
+            tray_host_shown: None,
+            registered_hotkeys: RegisteredHotkeys::default(),
+            shortcut_errors: Vec::new(),
+            selection_capture_in_flight: false,
             has_global_recovery_entry: false,
 
             source_lang,
@@ -487,6 +502,64 @@ impl SlexAppState {
             };
             app.set_color_scheme(scheme);
         }
+    }
+
+    pub fn recompute_global_recovery_entry(&mut self) {
+        let was_recoverable = self.has_global_recovery_entry;
+        // On Linux SNI, tray host attachment is async so require confirmed `Some(true)`;
+        // on macOS/Windows, `Tray::host_shown()` is immediately known or active when tray exists.
+        let tray_reachable = if cfg!(target_os = "linux") {
+            self.tray.is_some() && self.tray_host_shown == Some(true)
+        } else {
+            self.tray.is_some() && self.tray_host_shown != Some(false)
+        };
+        let hotkey_reachable = self.registered_hotkeys.can_recover_mini();
+        self.has_global_recovery_entry = tray_reachable || hotkey_reachable;
+
+        // Invariant: if the last recovery entry disappears while Mini is hidden (and not shutting down),
+        // immediately restore Mini so the user is never stranded with an unreachable background process.
+        if was_recoverable
+            && !self.has_global_recovery_entry
+            && self.shell_lifecycle != ShellLifecycle::ShuttingDown
+            && let Some(app) = &self.app_handle
+            && !app.is_visible()
+        {
+            app.open();
+        }
+    }
+
+    pub fn init_desktop_shell_once(&mut self) {
+        if self.shell_lifecycle != ShellLifecycle::Uninitialized || self.is_demo_scene {
+            return;
+        }
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        self.shell_lifecycle = ShellLifecycle::Running;
+
+        match shell::spawn_tray(app.clone()) {
+            Ok(tray) => {
+                self.tray_host_shown = tray.host_shown();
+                self.tray = Some(tray);
+            }
+            Err(e) => {
+                tracing::warn!("system tray unavailable: {e}");
+            }
+        }
+
+        self.shortcut_errors =
+            shell::sync_runtime_hotkeys(&app, &mut self.registered_hotkeys, &self.config.hotkeys);
+        self.recompute_global_recovery_entry();
+    }
+
+    pub fn shutdown_desktop_shell(&mut self) {
+        self.shell_lifecycle = ShellLifecycle::ShuttingDown;
+        if let Some(app) = &self.app_handle {
+            self.registered_hotkeys.unregister_all(app);
+        }
+        self.tray = None;
+        self.tray_host_shown = None;
+        self.has_global_recovery_entry = false;
     }
 
     pub fn enabled_providers(&self) -> Vec<&ProviderItem> {
@@ -758,9 +831,18 @@ impl SlexAppState {
     }
 
     pub fn capture_screen_for_ocr(&mut self) {
+        let mode = if self.ocr_auto_translate {
+            OcrMode::TranslateAndShow
+        } else {
+            OcrMode::SilentCopyToClipboard
+        };
+        self.capture_screen_for_ocr_mode(mode);
+    }
+
+    pub fn capture_screen_for_ocr_mode(&mut self, mode: OcrMode) {
         match self.platform.capture.capture_primary_screen() {
             Ok(frame) => {
-                self.run_ocr_with_image(frame.image);
+                self.run_ocr_with_image_mode(frame.image, mode);
             }
             Err(e) => {
                 let msg = format!("屏幕截图不可用：{e}");
@@ -789,14 +871,18 @@ impl SlexAppState {
     }
 
     pub fn run_ocr_with_image(&mut self, image: ImageData) {
-        self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
-        let client_seq = self.ocr_submit_seq;
-        let dims = (image.width(), image.height());
         let mode = if self.ocr_auto_translate {
             OcrMode::TranslateAndShow
         } else {
             OcrMode::SilentCopyToClipboard
         };
+        self.run_ocr_with_image_mode(image, mode);
+    }
+
+    pub fn run_ocr_with_image_mode(&mut self, image: ImageData, mode: OcrMode) {
+        self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
+        let client_seq = self.ocr_submit_seq;
+        let dims = (image.width(), image.height());
         self.ocr_session = OcrSession {
             request_id: None,
             target_engine_idx: self.active_ocr_engine_idx,
@@ -838,6 +924,10 @@ impl SlexAppState {
     }
 
     pub fn trigger_translate(&mut self) {
+        self.trigger_translate_with_source(TriggerSource::ManualInput);
+    }
+
+    pub fn trigger_translate_with_source(&mut self, trigger: TriggerSource) {
         let text = self.source_input.text.trim().to_string();
         if text.is_empty() {
             self.clear_source();
@@ -862,7 +952,7 @@ impl SlexAppState {
                 text,
                 source: self.source_lang.clone(),
                 target: self.target_lang.clone(),
-                trigger: TriggerSource::ManualInput,
+                trigger,
                 clean_options: Some(self.config.text_clean.clone()),
                 client_seq,
             },
@@ -979,8 +1069,18 @@ impl SlexAppState {
             self.active_ocr_engine_idx = 0;
         }
 
+        let hotkeys_changed = candidate.hotkeys != self.config.hotkeys;
         self.config = candidate;
         self.reset_to_default_pending = false;
+
+        if hotkeys_changed && let Some(app) = self.app_handle.clone() {
+            self.shortcut_errors = shell::sync_runtime_hotkeys(
+                &app,
+                &mut self.registered_hotkeys,
+                &self.config.hotkeys,
+            );
+            self.recompute_global_recovery_entry();
+        }
     }
 
     pub fn reset_settings_defaults(&mut self) {

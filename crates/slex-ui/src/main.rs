@@ -2,12 +2,13 @@
 
 mod components;
 mod icons;
+mod shell;
 mod state;
 mod theme;
 mod views;
 mod windows;
 
-use rune::{App, AppSpec, Tx, Waker};
+use rune::{App, AppSpec, CloseResponse, Tx, Waker};
 use slex_core::BackendHandle;
 
 use crate::state::{ActiveScreen, SettingsTab, SlexAppState, ThemeMode};
@@ -30,6 +31,7 @@ fn poll(s: &mut SlexAppState, now: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_mini_focus(s: &mut SlexAppState, focused: bool, _tx: &mut Tx) {
+    s.mini_focused = focused;
     if !focused
         && s.has_global_recovery_entry
         && s.auto_hide_on_blur
@@ -39,6 +41,27 @@ fn on_mini_focus(s: &mut SlexAppState, focused: bool, _tx: &mut Tx) {
     {
         w.hide();
     }
+}
+
+fn on_mini_close_request(s: &mut SlexAppState, tx: &mut Tx) -> CloseResponse {
+    if s.has_global_recovery_entry && !s.is_demo_scene {
+        if let Some(w) = &s.mini_window {
+            w.hide();
+        }
+        CloseResponse::Defer
+    } else {
+        tx.quit();
+        CloseResponse::Close
+    }
+}
+
+fn on_app_quit(s: &mut SlexAppState, _tx: &mut Tx) {
+    s.shutdown_desktop_shell();
+}
+
+fn on_app_reopen(s: &mut SlexAppState, _has_visible: bool, tx: &mut Tx) -> bool {
+    windows::focus_mini_window(s, tx);
+    true
 }
 
 fn scene_mini_light(s: &mut SlexAppState) {
@@ -134,12 +157,16 @@ fn main() {
     };
 
     let app = App::new(spec)
+        .keep_running()
         .window_options(windows::borderless_window_options(
             true,
             windows::MINI_MIN_SIZE,
         ))
         .window_backdrop(windows::platform_window_backdrop())
-        .on_focus(on_mini_focus);
+        .on_focus(on_mini_focus)
+        .on_close_request(on_mini_close_request)
+        .on_quit(on_app_quit)
+        .on_reopen(on_app_reopen);
 
     let app_handle = app.handle();
     let app = app.on_window(move |window| {
@@ -149,6 +176,7 @@ fn main() {
             win.set_always_on_top(s.mini_pinned);
             s.mini_window = Some(win);
             s.app_handle = Some(handle);
+            s.init_desktop_shell_once();
         });
     });
 
@@ -735,5 +763,86 @@ mod tests {
         st.settings_dropdown = None;
         assert_eq!(st.mini_dropdown, Some("mini-source-lang"));
         assert_eq!(st.ocr_dropdown, Some("ocr-lang-select"));
+    }
+
+    #[test]
+    fn selection_capture_triggers_translation_and_shell_helpers_work() {
+        let path = temp_config_path("step2-selection");
+        let cfg = AppConfig {
+            translators: vec![TranslatorConfig {
+                id: "mock_sel".into(),
+                name: "Mock Sel".into(),
+                enabled: true,
+                kind: TranslatorKind::Mock {
+                    latency_ms: 5,
+                    chunk_delay_ms: 0,
+                    simulate_error: None,
+                },
+            }],
+            ..AppConfig::default()
+        };
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+        let mock = MockPlatform::new();
+        mock.set_selection_text(Some("Selected from desktop".into()));
+
+        let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+        let ocr = st.platform.core_ocr_engine(None);
+        st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
+
+        let mut tx = Tx::default();
+        shell::trigger_selection_capture_async(&mut st, &mut tx);
+        assert_eq!(st.source_input.text, "Selected from desktop");
+
+        pump_until(&mut st, |s| {
+            s.active_provider()
+                .is_some_and(|p| p.translation.contains("Selected from desktop") && !p.streaming)
+        });
+
+        // Tray menu must contain all core actions including Quit
+        let menu = shell::build_tray_menu();
+        let ids: Vec<&str> = menu
+            .iter()
+            .filter_map(|item| match item {
+                rune::TrayItem::Action { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(ids.contains(&shell::TRAY_MENU_OPEN_MINI));
+        assert!(ids.contains(&shell::TRAY_MENU_SELECTION));
+        assert!(ids.contains(&shell::TRAY_MENU_OCR));
+        assert!(ids.contains(&shell::TRAY_MENU_SETTINGS));
+        assert!(ids.contains(&shell::TRAY_MENU_QUIT));
+
+        // Platform-aware hotkey display formatting
+        let formatted = shell::format_hotkey_display("Alt+Shift+S");
+        if cfg!(target_os = "macos") {
+            assert_eq!(formatted, "⌥ + ⇧ + S");
+        } else {
+            assert_eq!(formatted, "Alt + Shift + S");
+        }
+        assert_eq!(shell::format_hotkey_display(""), "未设置");
+
+        // Re-entry guard prevents concurrent selection capture
+        st.selection_capture_in_flight = true;
+        st.source_input = TextEdit::new("Keep existing");
+        shell::trigger_selection_capture_async(&mut st, &mut tx);
+        assert_eq!(st.source_input.text, "Keep existing");
+        st.selection_capture_in_flight = false;
+
+        // Recovery entry invariant: only toggle_mini (not ocr_silent) qualifies as Mini recovery
+        st.registered_hotkeys = shell::RegisteredHotkeys::default();
+        st.recompute_global_recovery_entry();
+        assert!(!st.has_global_recovery_entry);
+        assert_eq!(
+            on_mini_close_request(&mut st, &mut tx),
+            CloseResponse::Close
+        );
+
+        st.has_global_recovery_entry = true;
+        assert_eq!(
+            on_mini_close_request(&mut st, &mut tx),
+            CloseResponse::Defer
+        );
     }
 }

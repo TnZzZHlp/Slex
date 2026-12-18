@@ -6,6 +6,7 @@ use crate::components::{
     settings_group, status_banner, toggle_switch,
 };
 use crate::icons;
+use crate::shell;
 use crate::state::{
     ActiveScreen, ConfigSaveState, SETTINGS_DEFAULT_SOURCE_CHOICES,
     SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOCAL_OCR_OPTS,
@@ -663,47 +664,84 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
         .child(cloud_group)
 }
 
-fn view_shortcuts_tab(_s: &SlexAppState, t: &SlexTheme) -> El {
+fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
+    let hk_sel = shell::format_hotkey_display(&s.config.hotkeys.translate_selection);
+    let hk_ocr = shell::format_hotkey_display(&s.config.hotkeys.ocr_translate);
+    let hk_ocr_silent = shell::format_hotkey_display(&s.config.hotkeys.ocr_silent_copy);
+    let hk_input = shell::format_hotkey_display(&s.config.hotkeys.translate_input);
+
     let global_group = settings_group(
         "全局热键",
         vec![
             setting_row(
                 "划词翻译",
                 Some("选中任意文本后直接呼出翻译结果"),
-                kbd_pill("⌥ + D", t),
+                kbd_pill(&hk_sel, t),
                 t,
             ),
             setting_row(
                 "截图 OCR 识别",
-                Some("框选屏幕区域并打开 OCR 识别面板"),
-                kbd_pill("⌥ + S", t),
+                Some("捕获屏幕并打开独立 OCR 窗口识别翻译"),
+                kbd_pill(&hk_ocr, t),
+                t,
+            ),
+            setting_row(
+                "静默截图 OCR 复制",
+                Some("直接识别并将结果写入系统剪贴板"),
+                kbd_pill(&hk_ocr_silent, t),
                 t,
             ),
             setting_row(
                 "呼出 / 隐藏翻译小窗",
                 Some("快速聚焦输入框开始键入文本"),
-                kbd_pill("⌥ + Space", t),
+                kbd_pill(&hk_input, t),
                 t,
             ),
         ],
         t,
     );
 
+    let win_src = shell::format_window_shortcut(false, "1~9");
+    let win_copy = shell::format_window_shortcut(true, "C");
+    let win_pin = shell::format_window_shortcut(false, "P");
+    let win_ocr = shell::format_window_shortcut(true, "O");
+    let win_set = shell::format_window_shortcut(false, ",");
+
     let window_group = settings_group(
         "窗口内快捷操作",
         vec![
-            setting_row("快速切换翻译来源", None, kbd_pill("⌘ + 1~9", t), t),
-            setting_row("复制当前译文", None, kbd_pill("⌘ + ⇧ + C", t), t),
-            setting_row("置顶 / 取消窗口置顶", None, kbd_pill("⌘ + P", t), t),
+            setting_row("快速切换翻译来源", None, kbd_pill(&win_src, t), t),
+            setting_row("复制当前译文 / 识别结果", None, kbd_pill(&win_copy, t), t),
+            setting_row("置顶 / 取消窗口置顶", None, kbd_pill(&win_pin, t), t),
+            setting_row("打开独立 OCR 窗口", None, kbd_pill(&win_ocr, t), t),
+            setting_row("打开独立设置窗口", None, kbd_pill(&win_set, t), t),
         ],
         t,
     );
 
-    col()
+    let mut content = col()
         .w_full()
         .gap(24.0)
         .child(global_group)
-        .child(window_group)
+        .child(window_group);
+    if !s.shortcut_errors.is_empty() {
+        let err_text = s.shortcut_errors.join("；");
+        content = content.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(t.error_bg)
+                .child(
+                    text(format!("部分全局热键注册失败：{err_text}"))
+                        .font(typo::BODY_MD)
+                        .color(t.error)
+                        .wrap(),
+                ),
+        );
+    }
+    content
 }
 
 fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
