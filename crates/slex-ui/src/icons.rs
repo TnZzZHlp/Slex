@@ -86,11 +86,6 @@ pub static CONTRAST: Icon = Icon::svg(
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>"#,
 );
 
-pub static RESTART_ALT: Icon = Icon::svg(
-    "restart_alt",
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"#,
-);
-
 #[allow(dead_code)]
 pub static ADD: Icon = Icon::svg(
     "add",

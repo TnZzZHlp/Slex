@@ -4,8 +4,8 @@ use rune::{
 };
 
 use crate::components::{
-    ProviderTabStatus, copy_button, icon_button, icon_button_tx, select_dropdown_labeled,
-    source_tab_pill_with_status, status_banner, v_divider,
+    ProviderTabStatus, icon_button, icon_button_tx, select_dropdown_labeled,
+    source_tab_pill_with_status, status_banner, toolbar_copy_button, v_divider,
 };
 use crate::icons;
 use crate::state::{
@@ -134,7 +134,36 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         &icons::PUSH_PIN
     };
 
-    let mut right_actions = row().items_center().gap(4.0);
+    let active_provider = s.active_provider();
+
+    let mut right_actions = row().items_center().gap(6.0);
+    if !s.is_demo_scene {
+        if active_provider.is_some_and(|p| p.streaming) {
+            right_actions = right_actions.child(
+                text("翻译中...")
+                    .key("mini-latency-badge")
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+        } else if let Some(ms) = active_provider.and_then(|p| {
+            (!p.translation.is_empty())
+                .then_some(p.latency_ms)
+                .flatten()
+        }) {
+            right_actions = right_actions.child(
+                text(format!("{ms} ms"))
+                    .key("mini-latency-badge")
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+        }
+    }
+    right_actions = right_actions.child(toolbar_copy_button(
+        "mini-copy-result",
+        s.copied_feedback,
+        t,
+        SlexAppState::trigger_copy_mini,
+    ));
     if s.is_demo_scene {
         right_actions = right_actions.child(icon_button(
             "mini-speak-source",
@@ -190,7 +219,6 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .child(right_actions);
 
     // Band 3 — Translation Result Area (padding: 24px, min-height: 156px, scrollable + selectable)
-    let active_provider = s.active_provider();
     let result_content = active_provider
         .and_then(|p| p.error.as_deref())
         .map_or_else(
@@ -276,46 +304,6 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             },
         );
 
-    let mut result_actions = row().items_center().gap(6.0);
-    if !s.is_demo_scene {
-        if active_provider.is_some_and(|p| p.streaming) {
-            result_actions = result_actions.child(
-                text("翻译中...")
-                    .key("mini-latency-badge")
-                    .font(typo::LABEL_SM)
-                    .color(t.text_secondary),
-            );
-        } else if let Some(ms) = active_provider.and_then(|p| {
-            (!p.translation.is_empty())
-                .then_some(p.latency_ms)
-                .flatten()
-        }) {
-            result_actions = result_actions.child(
-                text(format!("{ms} ms"))
-                    .key("mini-latency-badge")
-                    .font(typo::LABEL_SM)
-                    .color(t.text_secondary),
-            );
-        }
-    }
-    if s.is_demo_scene {
-        result_actions = result_actions.child(icon_button(
-            "mini-speak-target",
-            &icons::VOLUME_UP,
-            16.0,
-            "朗读译文",
-            false,
-            t,
-            |_| {},
-        ));
-    }
-    result_actions = result_actions.child(copy_button(
-        "mini-copy-result",
-        s.copied_feedback,
-        t,
-        SlexAppState::trigger_copy_mini,
-    ));
-
     let result_pane = if s.is_demo_scene {
         row()
             .w_full()
@@ -327,7 +315,15 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             .justify_between()
             .fill(t.window_bg)
             .child(result_content)
-            .child(result_actions)
+            .child(icon_button(
+                "mini-speak-target",
+                &icons::VOLUME_UP,
+                16.0,
+                "朗读译文",
+                false,
+                t,
+                |_| {},
+            ))
     } else {
         row()
             .w_full()
@@ -335,12 +331,9 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             .min_h(64.0)
             .px(20.0)
             .py(12.0)
-            .gap(12.0)
             .items_start()
-            .justify_between()
             .fill(t.window_bg)
             .child(result_content)
-            .child(result_actions)
     };
 
     // Band 4 — Bottom Source Switcher Bar

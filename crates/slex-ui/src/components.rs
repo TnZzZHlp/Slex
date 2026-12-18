@@ -81,29 +81,8 @@ pub fn h_divider(t: &SlexTheme) -> El {
     el().w_full().h(1.0).fill(t.border)
 }
 
-/// Copy button (`content_copy` + "复制" -> `check` + "已复制").
-pub fn copy_button<F>(key: &'static str, copied: bool, t: &SlexTheme, on_press: F) -> El
-where
-    F: Fn(&mut SlexAppState) + 'static,
-{
-    copy_button_styled(key, copied, false, t, on_press)
-}
-
-/// Elevated copy button for `toolbar_bg` surfaces so it stands out cleanly as the primary action.
+/// Elevated copy button (`content_copy` + "复制" -> `check` + "已复制") for `toolbar_bg` surfaces.
 pub fn toolbar_copy_button<F>(key: &'static str, copied: bool, t: &SlexTheme, on_press: F) -> El
-where
-    F: Fn(&mut SlexAppState) + 'static,
-{
-    copy_button_styled(key, copied, true, t, on_press)
-}
-
-fn copy_button_styled<F>(
-    key: &'static str,
-    copied: bool,
-    on_toolbar: bool,
-    t: &SlexTheme,
-    on_press: F,
-) -> El
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
@@ -113,31 +92,24 @@ where
         &icons::CONTENT_COPY
     };
     let label_str = if copied { "已复制" } else { "复制" };
-    let mut btn = row()
+    row()
         .key(key)
         .role("button")
         .label(label_str)
         .focusable(true)
         .items_center()
         .gap(5.0)
-        .px(if on_toolbar { 10.0 } else { 8.0 })
+        .px(10.0)
         .py(4.0)
-        .radius(if on_toolbar { 6.0 } else { 4.0 })
-        .fill(if on_toolbar {
-            t.active_tab_bg
-        } else {
-            t.toolbar_bg
-        })
+        .radius(6.0)
+        .fill(t.active_tab_bg)
         .hover_fill(t.hover_bg)
         .border(1.0, t.border)
+        .shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_press(s))
         .child(icon(ic, 14.0).color(t.text_primary))
-        .child(text(label_str).font(typo::LABEL_LG).color(t.text_primary));
-    if on_toolbar {
-        btn = btn.shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2);
-    }
-    btn
+        .child(text(label_str).font(typo::LABEL_LG).color(t.text_primary))
 }
 
 /// 40×24 pill toggle switch matching Stitch settings screens.

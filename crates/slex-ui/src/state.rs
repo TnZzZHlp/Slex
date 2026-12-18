@@ -628,7 +628,6 @@ pub struct SlexAppState {
     pub auto_save_due_at: Option<f64>,
     pub auto_save_pending_after_apply: bool,
     pub pending_config_op: Option<PendingConfigOp>,
-    pub reset_to_default_pending: bool,
     pub config_path: PathBuf,
     pub config_load_error: Option<String>,
     pub platform: PlatformServices,
@@ -808,7 +807,6 @@ impl SlexAppState {
             auto_save_pending_after_apply: false,
             config,
             pending_config_op: None,
-            reset_to_default_pending: false,
             config_path,
             config_load_error,
             platform,
@@ -1700,8 +1698,7 @@ impl SlexAppState {
         if self.config_load_error.is_some() {
             self.config_save_state = ConfigSaveState::Failed;
             self.settings_notice = Some(
-                "原始配置文件加载失败，已阻止覆盖保存。请修复配置文件或点击「恢复默认」后再保存。"
-                    .into(),
+                "原始配置文件加载失败，已阻止覆盖保存。请修复或删除配置文件后重启应用。".into(),
             );
             return;
         }
@@ -1813,7 +1810,6 @@ impl SlexAppState {
             self.ui_font_dirty = false;
             self.ui_width_dirty = false;
             self.ui_opacity_dirty = false;
-            self.reset_to_default_pending = false;
         }
         self.config = candidate;
         self.last_failed_candidate = None;
@@ -1822,10 +1818,7 @@ impl SlexAppState {
             crate::logging::set_log_level(self.config.ui.log_level);
         }
 
-        if self.auto_save_pending_after_apply
-            || self.reset_to_default_pending
-            || self.build_candidate_config() != self.config
-        {
+        if self.auto_save_pending_after_apply || self.build_candidate_config() != self.config {
             self.auto_save_pending_after_apply = false;
             if self.auto_save_due_at.is_none() {
                 self.auto_save_due_at = Some(self.clock_now + 0.10);
@@ -1841,71 +1834,6 @@ impl SlexAppState {
                 &self.config.hotkeys,
             );
             self.recompute_global_recovery_entry();
-        }
-    }
-
-    pub fn reset_settings_defaults(&mut self) {
-        let defaults = AppConfig::default();
-        self.reset_to_default_pending = true;
-        self.draft_revision = self.draft_revision.wrapping_add(1);
-        self.config_load_error = None;
-        self.global_notice = None;
-        self.settings_notice = Some("已恢复默认配置，正在自动保存并生效...".into());
-        self.general_source_lang = defaults.language.default_source.clone();
-        self.general_target_lang = defaults.language.default_target;
-        self.source_lang = self.general_source_lang.clone();
-        self.target_lang = defaults.language.primary_target;
-        self.auto_copy_result = defaults.ui.auto_copy_result;
-        self.auto_hide_on_blur = defaults.ui.auto_hide_on_blur;
-        self.proxy_mode_idx = 0;
-        self.proxy_url_edit = TextEdit::new("");
-        self.draft_translators = defaults
-            .translators
-            .iter()
-            .map(TranslatorDraft::from_config)
-            .collect();
-        self.draft_revision = self.draft_revision.wrapping_add(1);
-        self.editing_translator_id = None;
-        let (ocr_mode_idx, ocr_lang_idx, vlm_url, vlm_key, vlm_model, vlm_prompt) =
-            hydrate_ocr_draft(&defaults.ocr.backend);
-        self.ocr_backend_mode_idx = ocr_mode_idx;
-        self.ocr_native_lang_idx = ocr_lang_idx;
-        self.ocr_backend_dirty = true;
-        self.ocr_vlm_base_url = TextEdit::new(vlm_url);
-        self.ocr_vlm_api_key = TextEdit::new(vlm_key);
-        self.ocr_vlm_model = TextEdit::new(vlm_model);
-        self.ocr_vlm_prompt = TextEdit::new(vlm_prompt);
-        self.ocr_auto_translate = matches!(defaults.ocr.default_mode, OcrMode::TranslateAndShow);
-        self.ocr_merge_lines = defaults.text_clean.merge_line_breaks;
-        self.hk_input_edit = TextEdit::new(&defaults.hotkeys.translate_input);
-        self.hk_selection_edit = TextEdit::new(&defaults.hotkeys.translate_selection);
-        self.hk_ocr_edit = TextEdit::new(&defaults.hotkeys.ocr_translate);
-        self.hk_ocr_silent_edit = TextEdit::new(&defaults.hotkeys.ocr_silent_copy);
-        self.disable_hotkeys_in_fullscreen = defaults.hotkeys.disable_in_fullscreen;
-        self.appearance_theme_idx = 0;
-        self.theme_mode = ThemeMode::System;
-        self.sync_color_scheme();
-        self.default_window_pinned = defaults.ui.default_pinned;
-        self.font_size_idx = font_size_to_idx(defaults.ui.font_size);
-        self.mini_width_idx = mini_width_to_idx(defaults.ui.mini_width);
-        self.window_opacity_idx = opacity_pct_to_idx(defaults.ui.window_opacity_pct);
-        self.log_level_idx = log_level_to_idx(defaults.ui.log_level);
-        self.ui_font_dirty = true;
-        self.ui_width_dirty = true;
-        self.ui_opacity_dirty = true;
-        // NOTE: Do NOT mutate `self.config` or `self.ocr_engines` yet — they must continue
-        // reflecting the live backend engine until `ConfigUpdated` confirms the new config.
-        // Explicitly schedule auto-save even if `last_observed_candidate` already matched defaults
-        // (e.g. after falling back from a corrupt `config.toml`).
-        self.last_failed_candidate = None;
-        self.last_observed_candidate = self.build_candidate_config();
-        if self.config_save_state == ConfigSaveState::Applying {
-            self.auto_save_pending_after_apply = true;
-        } else {
-            self.config_save_state = ConfigSaveState::Idle;
-            if !self.is_demo_scene {
-                self.auto_save_due_at = Some(self.clock_now + 0.15);
-            }
         }
     }
 
@@ -1930,10 +1858,7 @@ impl SlexAppState {
         {
             return;
         }
-        if self.auto_save_due_at.is_some()
-            || candidate != self.last_observed_candidate
-            || self.reset_to_default_pending
-        {
+        if self.auto_save_due_at.is_some() || candidate != self.last_observed_candidate {
             self.save_config();
         }
     }
@@ -1958,8 +1883,7 @@ impl SlexAppState {
         let has_in_flight_save = matches!(self.pending_config_op, Some(PendingConfigOp::Save(_)));
         let needs_save = has_in_flight_save
             || self.auto_save_due_at.is_some()
-            || candidate != self.last_observed_candidate
-            || self.reset_to_default_pending;
+            || candidate != self.last_observed_candidate;
         if needs_save
             && candidate.validate().is_ok()
             && slex_core::http::build_http_client(&candidate.network).is_ok()
@@ -1969,7 +1893,6 @@ impl SlexAppState {
             self.last_observed_candidate = candidate;
             self.auto_save_due_at = None;
             self.auto_save_pending_after_apply = false;
-            self.reset_to_default_pending = false;
         }
     }
 
@@ -2156,11 +2079,7 @@ impl SlexAppState {
     }
 
     fn build_candidate_config(&self) -> AppConfig {
-        let mut cfg = if self.reset_to_default_pending {
-            AppConfig::default()
-        } else {
-            self.config.clone()
-        };
+        let mut cfg = self.config.clone();
         cfg.language.default_source = self.general_source_lang.clone();
         cfg.language.default_target = self.general_target_lang.clone();
         cfg.text_clean.merge_line_breaks = self.ocr_merge_lines;
@@ -2169,7 +2088,7 @@ impl SlexAppState {
         } else {
             OcrMode::SilentCopyToClipboard
         };
-        if self.ocr_backend_dirty || self.reset_to_default_pending {
+        if self.ocr_backend_dirty {
             cfg.ocr.backend = if self.ocr_backend_mode_idx == 1 {
                 OcrBackendConfig::VlmOpenAi {
                     base_url: self.ocr_vlm_base_url.text.trim().to_string(),
@@ -2218,13 +2137,13 @@ impl SlexAppState {
             2 => ThemePreference::Dark,
             _ => ThemePreference::System,
         };
-        if self.ui_font_dirty || self.reset_to_default_pending {
+        if self.ui_font_dirty {
             cfg.ui.font_size = idx_to_font_size(self.font_size_idx);
         }
-        if self.ui_width_dirty || self.reset_to_default_pending {
+        if self.ui_width_dirty {
             cfg.ui.mini_width = idx_to_mini_width(self.mini_width_idx);
         }
-        if self.ui_opacity_dirty || self.reset_to_default_pending {
+        if self.ui_opacity_dirty {
             cfg.ui.window_opacity_pct = idx_to_opacity_pct(self.window_opacity_idx);
         }
         cfg.ui.default_pinned = self.default_window_pinned;
@@ -2641,9 +2560,7 @@ impl SlexAppState {
                     }
                     PendingConfigOp::Rollback { disk_error } => {
                         self.config_rollback_failed = false;
-                        if !self.reset_to_default_pending
-                            && self.build_candidate_config() == self.config
-                        {
+                        if self.build_candidate_config() == self.config {
                             self.config_save_state = ConfigSaveState::Idle;
                             self.settings_notice = None;
                             self.last_failed_candidate = None;
@@ -2672,7 +2589,6 @@ impl SlexAppState {
                 let is_rollback = matches!(op, Some(PendingConfigOp::Rollback { .. }));
                 if !is_rollback
                     && !self.config_rollback_failed
-                    && !self.reset_to_default_pending
                     && self.build_candidate_config() == self.config
                 {
                     // User already reverted the draft back to the active config while the failed
@@ -2775,7 +2691,6 @@ impl SlexAppState {
                     Some(PendingConfigOp::Rollback { .. })
                 );
                 if candidate == self.config
-                    && !self.reset_to_default_pending
                     && !self.config_rollback_failed
                     && !rollback_in_flight
                 {
@@ -2803,10 +2718,7 @@ impl SlexAppState {
                 } else if now >= due {
                     self.auto_save_due_at = None;
                     self.auto_save_pending_after_apply = false;
-                    if self.build_candidate_config() != self.config
-                        || self.reset_to_default_pending
-                        || self.config_rollback_failed
-                    {
+                    if self.build_candidate_config() != self.config || self.config_rollback_failed {
                         self.save_config();
                     }
                     dirty = true;

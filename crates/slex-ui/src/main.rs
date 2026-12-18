@@ -621,7 +621,7 @@ mod tests {
     fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_partial() {
         use slex_core::config::OcrBackendConfig;
 
-        // 1. P0-C privacy: cloud VLM config + reset_settings_defaults must NOT prematurely show local OCR.
+        // 1. P0-C privacy: cloud VLM config + switching OCR draft to local must NOT prematurely show local OCR.
         let path = temp_config_path("round3-vlm-privacy");
         let mut vlm_cfg = AppConfig::default();
         vlm_cfg.ocr.backend = OcrBackendConfig::VlmOpenAi {
@@ -635,10 +635,10 @@ mod tests {
         let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
         assert_eq!(st.ocr_engines.len(), 1);
         assert_eq!(st.ocr_engines[0].id, "vlm_openai");
-        st.reset_settings_defaults();
+        st.ocr_backend_mode_idx = 0;
+        st.ocr_backend_dirty = true;
         // Still shows vlm_openai until Save + ConfigUpdated confirms backend switch!
         assert_eq!(st.ocr_engines[0].id, "vlm_openai");
-        assert!(st.reset_to_default_pending);
 
         // 2. P0-A: late OcrCapture TranslationStarted with same text as Mini Submitting MUST be rejected.
         st.cancel_pending_ocr();
@@ -1339,13 +1339,44 @@ mod tests {
             tabs_el.rect
         );
 
-        // Latency badge shows "42 ms" and inactive errored provider still shows its status dot
-        let badge = rt
-            .elements()
-            .into_iter()
+        // Latency badge + copy button sit in the middle toolbar to the left of clear button
+        let elem_rect = |elems: &[rune::ElementInfo], key: &str| {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} should render"))
+                .rect
+        };
+        let elems = rt.elements();
+        let badge = elems
+            .iter()
             .find(|e| e.key.as_deref() == Some("mini-latency-badge"))
             .expect("mini-latency-badge should render");
         assert_eq!(badge.text.as_deref(), Some("42 ms"));
+        let copy_rect = elem_rect(&elems, "mini-copy-result");
+        let clear_rect = elem_rect(&elems, "mini-clear-source");
+        let dst_rect = elem_rect(&elems, "mini-target-lang");
+        assert!(
+            dst_rect[0] + dst_rect[2] < badge.rect[0]
+                && badge.rect[0] + badge.rect[2] < copy_rect[0]
+                && copy_rect[0] + copy_rect[2] < clear_rect[0]
+                && clear_rect[0] + clear_rect[2] <= 600.5,
+            "middle toolbar items should be ordered left-to-right without overlap: dst={:?} badge={:?} copy={:?} clear={:?}",
+            dst_rect,
+            badge.rect,
+            copy_rect,
+            clear_rect
+        );
+        let copy_center_y = copy_rect[1] + copy_rect[3] * 0.5;
+        let clear_center_y = clear_rect[1] + clear_rect[3] * 0.5;
+        assert!(
+            (copy_center_y - clear_center_y).abs() <= 4.0
+                && copy_rect[1] + copy_rect[3] <= scroll_el.rect[1] + 1.0,
+            "copy button should sit in middle toolbar above result scroll: copy={:?} clear={:?} scroll={:?}",
+            copy_rect,
+            clear_rect,
+            scroll_el.rect
+        );
         let err_dot_key = format!("mini-source-tab-{p1_id}-status");
         assert!(
             rt.find(&err_dot_key).is_some(),
@@ -1355,6 +1386,22 @@ mod tests {
         // 2. Minimum window size 460x320: tabs stay inside window and clicking errored tab + retry works
         let mut small_rt = Runtime::new(rt.state, windows::view_mini_window, (460.0, 320.0), env);
         small_rt.frame(0.0);
+        let small_elems = small_rt.elements();
+        let small_dst = elem_rect(&small_elems, "mini-target-lang");
+        let small_badge = elem_rect(&small_elems, "mini-latency-badge");
+        let small_copy = elem_rect(&small_elems, "mini-copy-result");
+        let small_clear = elem_rect(&small_elems, "mini-clear-source");
+        assert!(
+            small_dst[0] + small_dst[2] <= small_badge[0] + 0.5
+                && small_badge[0] + small_badge[2] <= small_copy[0] + 0.5
+                && small_copy[0] + small_copy[2] <= small_clear[0] + 0.5
+                && small_clear[0] + small_clear[2] <= 460.5,
+            "middle toolbar overflowed at 460x320: dst={:?} badge={:?} copy={:?} clear={:?}",
+            small_dst,
+            small_badge,
+            small_copy,
+            small_clear
+        );
         let small_scroll = small_rt
             .elements()
             .into_iter()
@@ -1661,37 +1708,8 @@ mod tests {
         let disk_flushed = ConfigStore::load_or_default(&st.config_path).unwrap();
         assert!(!disk_flushed.ui.auto_hide_on_blur);
 
-        // 5. Reset to defaults auto-saves automatically via poll_tick debounce
-        st.reset_settings_defaults();
-        assert!(st.auto_save_due_at.is_some());
-        st.poll_tick(7.5);
-        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
-        let disk_reset = ConfigStore::load_or_default(&st.config_path).unwrap();
-        assert_eq!(disk_reset.ui.log_level, LogLevel::Info);
-        assert!(!disk_reset.ui.auto_copy_result);
-
-        // 6. Corrupt config fallback + reset_settings_defaults still schedules auto-save
-        let corrupt_path = temp_config_path("corrupt-reset-autosave");
-        std::fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
-        std::fs::write(&corrupt_path, "not valid toml = [[[").unwrap();
-        let mock2 = MockPlatform::new();
-        let mut st_corrupt =
-            SlexAppState::from_config_and_platform(corrupt_path.clone(), mock2.into_services());
-        st_corrupt.backend =
-            Some(BackendHandle::spawn(st_corrupt.config.clone(), None, None).unwrap());
-        assert!(st_corrupt.config_load_error.is_some());
-        st_corrupt.reset_settings_defaults();
-        assert!(st_corrupt.config_load_error.is_none());
-        assert!(st_corrupt.auto_save_due_at.is_some());
-        st_corrupt.poll_tick(1.0);
-        pump_until(&mut st_corrupt, |s| {
-            s.config_save_state == ConfigSaveState::Saved
-        });
-        assert!(ConfigStore::load_or_default(&corrupt_path).is_ok());
-
-        // 7. In-flight save completing while reset_settings_defaults is pending must preserve
-        // reset_to_default_pending and still reset non-UI fields (like network.timeout_secs).
-        let inflight_path = temp_config_path("inflight-reset-autosave");
+        // 5. Quit flush without any user edits must NOT overwrite untouched normalized config.
+        let inflight_path = temp_config_path("inflight-autosave");
         let mut custom_timeout_cfg = AppConfig::default();
         custom_timeout_cfg.network.timeout_secs = 99;
         ConfigStore::save_atomic(&inflight_path, &custom_timeout_cfg).unwrap();
@@ -1699,7 +1717,6 @@ mod tests {
         let mut st_inf =
             SlexAppState::from_config_and_platform(inflight_path.clone(), mock3.into_services());
         st_inf.backend = Some(BackendHandle::spawn(st_inf.config.clone(), None, None).unwrap());
-        // Quit flush without any user edits must NOT overwrite untouched normalized config.
         st_inf.flush_pending_auto_save_on_quit();
         assert_eq!(
             ConfigStore::load_or_default(&inflight_path)
@@ -1708,27 +1725,8 @@ mod tests {
                 .timeout_secs,
             99
         );
-        // Start an in-flight save, then trigger reset_settings_defaults before it commits.
-        st_inf.auto_copy_result = true;
-        st_inf.save_config();
-        assert_eq!(st_inf.config_save_state, ConfigSaveState::Applying);
-        st_inf.reset_settings_defaults();
-        assert!(st_inf.reset_to_default_pending);
-        // Wait for first commit + queued reset auto-save to finish.
-        pump_until(&mut st_inf, |s| {
-            s.config_save_state == ConfigSaveState::Saved
-                && !s.reset_to_default_pending
-                && s.auto_save_due_at.is_none()
-        });
-        assert_eq!(
-            ConfigStore::load_or_default(&inflight_path)
-                .unwrap()
-                .network
-                .timeout_secs,
-            AppConfig::default().network.timeout_secs
-        );
 
-        // 8. Quitting while a valid save is in flight (PendingConfigOp::Save) still persists it.
+        // 6. Quitting while a valid save is in flight (PendingConfigOp::Save) still persists it.
         st_inf.auto_copy_result = true;
         st_inf.save_config();
         assert_eq!(st_inf.config_save_state, ConfigSaveState::Applying);
@@ -1945,7 +1943,7 @@ mod tests {
         st.cancel_region_capture(&mut tx);
 
         // 3. Re-enable setting & leave fullscreen -> hotkeys fire normally.
-        st.reset_settings_defaults();
+        st.disable_hotkeys_in_fullscreen = true;
         assert!(st.disable_hotkeys_in_fullscreen);
         mock.set_foreground_fullscreen(false);
         st.source_input = TextEdit::new("Before non-fullscreen");

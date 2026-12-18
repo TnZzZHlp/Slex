@@ -112,30 +112,10 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
     let sidebar_footer = row()
         .w_full()
         .items_center()
-        .justify_between()
+        .justify_end()
         .pt(12.0)
         .px(4.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(
-            row()
-                .key("settings-reset-defaults")
-                .role("button")
-                .label("恢复默认")
-                .focusable(true)
-                .items_center()
-                .gap(4.0)
-                .px(6.0)
-                .py(4.0)
-                .radius(4.0)
-                .hover_fill(t.hover_bg)
-                .on_press(SlexAppState::reset_settings_defaults)
-                .child(icon(&icons::RESTART_ALT, 15.0).color(t.text_secondary))
-                .child(
-                    text("恢复默认")
-                        .font(typo::LABEL_SM)
-                        .color(t.text_secondary),
-                ),
-        )
         .child(
             text(platform_name)
                 .font(typo::LABEL_SM)
