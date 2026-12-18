@@ -1,7 +1,9 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod components;
 mod icons;
+mod logging;
 mod shell;
 mod state;
 mod theme;
@@ -9,7 +11,7 @@ mod views;
 mod windows;
 
 use rune::{App, AppSpec, CloseResponse, Tx, Waker};
-use slex_core::BackendHandle;
+use slex_core::{BackendHandle, ConfigStore, LogLevel};
 
 use crate::state::{ActiveScreen, SettingsTab, SlexAppState, ThemeMode};
 
@@ -125,12 +127,12 @@ fn main() {
     // are always registered before `rune::run`.
     rune::ensure_el_hooks();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    let config_path = state::default_config_path();
+    let initial_log_level =
+        ConfigStore::load_or_default(&config_path).map_or(LogLevel::Info, |cfg| cfg.ui.log_level);
+    logging::init_logging(&config_path, initial_log_level);
+
+    let is_scene_mode = std::env::args().any(|a| a == "--scene");
 
     let spec = AppSpec::<SlexAppState> {
         min_size: Some(windows::MINI_MIN_SIZE),
@@ -156,7 +158,7 @@ fn main() {
         )
     };
 
-    let app = App::new(spec)
+    let mut app = App::new(spec)
         .keep_running()
         .window_options(windows::borderless_window_options(
             true,
@@ -168,7 +170,25 @@ fn main() {
         .on_quit(on_app_quit)
         .on_reopen(on_app_reopen);
 
+    // Production launch starts directly in the system tray without popping up a window.
+    if !is_scene_mode {
+        app = app.windowless();
+    }
+
     let app_handle = app.handle();
+    if !is_scene_mode {
+        let startup_handle = app_handle.clone();
+        app_handle.update(move |s, _| {
+            s.app_handle = Some(startup_handle.clone());
+            s.init_desktop_shell_once();
+            // Safety fallback: if neither tray nor toggle hotkey is available, open Mini so the
+            // user is never stranded with an unreachable background process.
+            if !s.has_global_recovery_entry {
+                startup_handle.open();
+            }
+        });
+    }
+
     let app = app.on_window(move |window| {
         let win = window.clone();
         let handle = app_handle.clone();

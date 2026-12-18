@@ -9,10 +9,10 @@ use crate::icons;
 use crate::shell;
 use crate::state::{
     ActiveScreen, ConfigSaveState, DraftField, SETTINGS_DEFAULT_SOURCE_CHOICES,
-    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_MINI_WIDTH_OPTS,
-    SETTINGS_OCR_BACKEND_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS,
-    SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind,
-    choice_index_for_language, language_label,
+    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS,
+    SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_BACKEND_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS,
+    SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState,
+    TranslatorDraftKind, choice_index_for_language, language_label,
 };
 use crate::theme::{SlexTheme, typo};
 
@@ -431,12 +431,42 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
 
     let network_group = settings_group("网络与代理", network_rows, t);
 
+    let log_subtitle = format!(
+        "日志自动轮换写入 {}（单文件 5 MB，保留 5 份）",
+        s.log_dir_display()
+    );
+    let logging_group = settings_group(
+        "日志与诊断",
+        vec![setting_row(
+            "日志等级",
+            Some(&log_subtitle),
+            select_dropdown(
+                "set-log-level",
+                SETTINGS_LOG_LEVEL_OPTS,
+                s.log_level_idx,
+                true,
+                s.settings_dropdown == Some("set-log-level"),
+                t,
+                layer,
+                |st| toggle_dropdown(st, "set-log-level"),
+                |st| st.settings_dropdown = None,
+                |st, idx| {
+                    st.log_level_idx = idx;
+                    st.settings_dropdown = None;
+                },
+            ),
+            t,
+        )],
+        t,
+    );
+
     col()
         .w_full()
         .gap(18.0)
         .child(lang_group)
         .child(interaction_group)
         .child(network_group)
+        .child(logging_group)
 }
 
 fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {

@@ -10,7 +10,7 @@ pub mod text;
 pub mod translator;
 pub mod types;
 
-pub use config::{AppConfig, ConfigStore, ProxyMode, ThemePreference, UiConfig};
+pub use config::{AppConfig, ConfigStore, LogLevel, ProxyMode, ThemePreference, UiConfig};
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
 pub use ocr::OcrEngine;

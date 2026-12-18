@@ -397,6 +397,31 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Configurable runtime log verbosity persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    #[must_use]
+    pub const fn as_filter_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info,wgpu_core=warn,wgpu_hal=warn,naga=warn",
+            Self::Debug => "debug,wgpu_core=warn,wgpu_hal=warn,naga=warn",
+            Self::Trace => "trace",
+        }
+    }
+}
+
 /// UI appearance & window behavior preferences persisted alongside backend settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -423,6 +448,8 @@ pub struct UiConfig {
     pub auto_hide_on_blur: bool,
     #[serde(default = "default_ui_opacity_pct")]
     pub window_opacity_pct: u8,
+    #[serde(default)]
+    pub log_level: LogLevel,
 }
 
 const fn default_ui_font_size() -> u16 {
@@ -447,6 +474,7 @@ impl Default for UiConfig {
             auto_copy_result: false,
             auto_hide_on_blur: true,
             window_opacity_pct: default_ui_opacity_pct(),
+            log_level: LogLevel::Info,
         }
     }
 }

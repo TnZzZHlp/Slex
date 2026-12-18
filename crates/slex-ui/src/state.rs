@@ -5,7 +5,7 @@ use rune::{AppHandle, ColorScheme, Pixels, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    OcrMode, OperationSlot, ProxyMode, Rect, RequestId, ThemePreference, TriggerSource,
+    LogLevel, OcrMode, OperationSlot, ProxyMode, Rect, RequestId, ThemePreference, TriggerSource,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -62,6 +62,13 @@ pub const SETTINGS_THEME_OPTS: &[&str] = &["跟随系统", "极简浅色", "极�
 pub const SETTINGS_FONT_SIZE_OPTS: &[&str] = &["13 px · 紧凑", "14 px · 标准", "16 px · 舒适"];
 pub const SETTINGS_MINI_WIDTH_OPTS: &[&str] = &["540 px", "600 px", "680 px"];
 pub const SETTINGS_OPACITY_OPTS: &[&str] = &["70% · 轻透", "84% · 标准磨砂", "95% · 高对比"];
+pub const SETTINGS_LOG_LEVEL_OPTS: &[&str] = &[
+    "Error（仅错误）",
+    "Warn（警告）",
+    "Info（默认）",
+    "Debug（调试）",
+    "Trace（详细）",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveScreen {
@@ -530,6 +537,7 @@ pub struct SlexAppState {
     pub font_size_idx: usize,
     pub mini_width_idx: usize,
     pub window_opacity_idx: usize,
+    pub log_level_idx: usize,
     pub ui_font_dirty: bool,
     pub ui_width_dirty: bool,
     pub ui_opacity_dirty: bool,
@@ -606,6 +614,7 @@ impl SlexAppState {
         let font_size_idx = font_size_to_idx(config.ui.font_size);
         let mini_width_idx = mini_width_to_idx(config.ui.mini_width);
         let window_opacity_idx = opacity_pct_to_idx(config.ui.window_opacity_pct);
+        let log_level_idx = log_level_to_idx(config.ui.log_level);
         let default_window_pinned = config.ui.default_pinned;
         let auto_copy_result = config.ui.auto_copy_result;
         let auto_hide_on_blur = config.ui.auto_hide_on_blur;
@@ -697,6 +706,7 @@ impl SlexAppState {
             font_size_idx,
             mini_width_idx,
             window_opacity_idx,
+            log_level_idx,
             ui_font_dirty: false,
             ui_width_dirty: false,
             ui_opacity_dirty: false,
@@ -1705,6 +1715,7 @@ impl SlexAppState {
         }
         self.config = candidate;
         self.reset_to_default_pending = false;
+        crate::logging::set_log_level(self.config.ui.log_level);
 
         if hotkeys_changed && let Some(app) = self.app_handle.clone() {
             self.shortcut_errors = shell::sync_runtime_hotkeys(
@@ -1764,6 +1775,7 @@ impl SlexAppState {
         self.font_size_idx = font_size_to_idx(defaults.ui.font_size);
         self.mini_width_idx = mini_width_to_idx(defaults.ui.mini_width);
         self.window_opacity_idx = opacity_pct_to_idx(defaults.ui.window_opacity_pct);
+        self.log_level_idx = log_level_to_idx(defaults.ui.log_level);
         self.ui_font_dirty = true;
         self.ui_width_dirty = true;
         self.ui_opacity_dirty = true;
@@ -2029,6 +2041,7 @@ impl SlexAppState {
         cfg.ui.default_pinned = self.default_window_pinned;
         cfg.ui.auto_copy_result = self.auto_copy_result;
         cfg.ui.auto_hide_on_blur = self.auto_hide_on_blur;
+        cfg.ui.log_level = idx_to_log_level(self.log_level_idx);
         cfg
     }
 
@@ -2393,6 +2406,13 @@ impl SlexAppState {
         }
     }
 
+    #[must_use]
+    pub fn log_dir_display(&self) -> String {
+        crate::logging::default_log_dir(&self.config_path)
+            .display()
+            .to_string()
+    }
+
     pub fn poll_tick(&mut self, now: f64) -> bool {
         self.clock_now = now;
         let mut dirty = expire_flag(&mut self.copied_feedback, &mut self.copied_clear_at, now);
@@ -2623,7 +2643,7 @@ const fn expire_flag(flag: &mut bool, clear_at: &mut Option<f64>, now: f64) -> b
     false
 }
 
-fn default_config_path() -> PathBuf {
+pub fn default_config_path() -> PathBuf {
     if let Some(override_path) = std::env::var_os("SLEX_CONFIG_PATH")
         && !override_path.is_empty()
     {
@@ -2892,4 +2912,24 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             translated_text: translated.into(),
         },
     ]
+}
+
+const fn log_level_to_idx(level: LogLevel) -> usize {
+    match level {
+        LogLevel::Error => 0,
+        LogLevel::Warn => 1,
+        LogLevel::Info => 2,
+        LogLevel::Debug => 3,
+        LogLevel::Trace => 4,
+    }
+}
+
+const fn idx_to_log_level(idx: usize) -> LogLevel {
+    match idx {
+        0 => LogLevel::Error,
+        1 => LogLevel::Warn,
+        3 => LogLevel::Debug,
+        4 => LogLevel::Trace,
+        _ => LogLevel::Info,
+    }
 }
