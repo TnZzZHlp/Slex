@@ -1,0 +1,445 @@
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
+use crate::text::TextCleanOptions;
+use crate::types::{Language, OcrMode};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Root configuration persisted by `slex-core`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub language: LanguageConfig,
+    #[serde(default)]
+    pub text_clean: TextCleanOptions,
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default = "default_translators")]
+    pub translators: Vec<TranslatorConfig>,
+    #[serde(default)]
+    pub ocr: OcrConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
+}
+
+impl AppConfig {
+    /// Validates structural invariants (unique non-empty provider IDs, sane timeouts).
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.network.timeout_secs == 0 {
+            return Err(CoreError::Config(
+                "network.timeout_secs must be greater than 0".into(),
+            ));
+        }
+
+        let mut seen_ids = HashSet::with_capacity(self.translators.len());
+        for t in &self.translators {
+            let trimmed = t.id.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config("translator id must not be empty".into()));
+            }
+            if !seen_ids.insert(trimmed.to_string()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate translator id '{trimmed}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            language: LanguageConfig::default(),
+            text_clean: TextCleanOptions::default(),
+            network: NetworkConfig::default(),
+            translators: default_translators(),
+            ocr: OcrConfig::default(),
+            hotkeys: HotkeyConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageConfig {
+    #[serde(default)]
+    pub default_source: Language,
+    #[serde(default)]
+    pub default_target: Language,
+    #[serde(default = "default_primary_target")]
+    pub primary_target: Language,
+    #[serde(default = "default_secondary_target")]
+    pub secondary_target: Language,
+}
+
+fn default_primary_target() -> Language {
+    Language::ZhCn
+}
+
+fn default_secondary_target() -> Language {
+    Language::En
+}
+
+impl Default for LanguageConfig {
+    fn default() -> Self {
+        Self {
+            default_source: Language::Auto,
+            default_target: Language::Auto,
+            primary_target: Language::ZhCn,
+            secondary_target: Language::En,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// Idle read timeout per chunk / response in seconds (does not prematurely kill long streams).
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+fn default_timeout_secs() -> u64 {
+    30
+}
+
+fn default_connect_timeout_secs() -> u64 {
+    10
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: default_timeout_secs(),
+            connect_timeout_secs: default_connect_timeout_secs(),
+            proxy_url: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranslatorConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub kind: TranslatorKind,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranslatorKind {
+    /// OpenAI-compatible Chat Completions API (OpenAI, DeepSeek, OpenRouter, Ollama, etc.).
+    OpenAi {
+        base_url: String,
+        #[serde(default)]
+        api_key: String,
+        model: String,
+        #[serde(default = "default_llm_system_prompt")]
+        system_prompt: String,
+        #[serde(default = "default_llm_user_prompt")]
+        user_prompt_template: String,
+        #[serde(default = "default_temperature")]
+        temperature: f32,
+        #[serde(default = "default_enabled")]
+        stream: bool,
+    },
+    /// Lightweight Google Translate web endpoint (no API key required).
+    Google {
+        #[serde(default = "default_google_endpoint")]
+        endpoint: String,
+    },
+    /// DeepL official API (Free / Pro) or DeepLX compatible endpoint.
+    DeepL {
+        #[serde(default = "default_deepl_endpoint")]
+        endpoint: String,
+        #[serde(default)]
+        api_key: String,
+        #[serde(default)]
+        is_deeplx: bool,
+    },
+    /// Deterministic mock engine for tests and headless UI verification.
+    Mock {
+        #[serde(default = "default_mock_latency")]
+        latency_ms: u64,
+        #[serde(default = "default_mock_chunk_delay")]
+        chunk_delay_ms: u64,
+        #[serde(default)]
+        simulate_error: Option<String>,
+    },
+}
+
+fn default_llm_system_prompt() -> String {
+    "You are a professional, concise translator. Output only the translated text without explanations or markdown wrappers.".into()
+}
+
+fn default_llm_user_prompt() -> String {
+    "Translate the following text from {source} to {target}:\n\n{text}".into()
+}
+
+fn default_temperature() -> f32 {
+    0.2
+}
+
+fn default_google_endpoint() -> String {
+    "https://translate.googleapis.com/translate_a/single".into()
+}
+
+fn default_deepl_endpoint() -> String {
+    "https://api-free.deepl.com/v2/translate".into()
+}
+
+fn default_mock_latency() -> u64 {
+    20
+}
+
+fn default_mock_chunk_delay() -> u64 {
+    10
+}
+
+fn default_translators() -> Vec<TranslatorConfig> {
+    vec![
+        TranslatorConfig {
+            id: "google".into(),
+            name: "Google Translate".into(),
+            enabled: true,
+            kind: TranslatorKind::Google {
+                endpoint: default_google_endpoint(),
+            },
+        },
+        TranslatorConfig {
+            id: "openai".into(),
+            name: "OpenAI / LLM".into(),
+            enabled: false,
+            kind: TranslatorKind::OpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                model: "gpt-4o-mini".into(),
+                system_prompt: default_llm_system_prompt(),
+                user_prompt_template: default_llm_user_prompt(),
+                temperature: default_temperature(),
+                stream: true,
+            },
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrConfig {
+    #[serde(default)]
+    pub backend: OcrBackendConfig,
+    #[serde(default)]
+    pub default_mode: OcrMode,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            backend: OcrBackendConfig::default(),
+            default_mode: OcrMode::TranslateAndShow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OcrBackendConfig {
+    /// OS-native OCR (Windows WinRT / macOS Vision) injected from `slex-platform`.
+    SystemNative {
+        #[serde(default)]
+        language_hint: Option<String>,
+    },
+    /// OpenAI-compatible Vision LLM endpoint plugged into the same `Image -> Text` OCR trait.
+    VlmOpenAi {
+        base_url: String,
+        #[serde(default)]
+        api_key: String,
+        model: String,
+        #[serde(default = "default_vlm_ocr_prompt")]
+        prompt: String,
+    },
+    /// Deterministic mock OCR engine for testing and headless UI verification.
+    Mock {
+        #[serde(default = "default_mock_ocr_text")]
+        fixed_text: String,
+    },
+}
+
+fn default_vlm_ocr_prompt() -> String {
+    "Extract all visible text from this image accurately. Preserve line structure and output only the extracted text.".into()
+}
+
+fn default_mock_ocr_text() -> String {
+    "Hello from Slex Mock OCR".into()
+}
+
+impl Default for OcrBackendConfig {
+    fn default() -> Self {
+        Self::SystemNative {
+            language_hint: None,
+        }
+    }
+}
+
+/// Platform-agnostic hotkey bindings consumed by the App layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    #[serde(default = "default_hk_input")]
+    pub translate_input: String,
+    #[serde(default = "default_hk_selection")]
+    pub translate_selection: String,
+    #[serde(default = "default_hk_ocr")]
+    pub ocr_translate: String,
+    #[serde(default = "default_hk_ocr_silent")]
+    pub ocr_silent_copy: String,
+}
+
+fn default_hk_input() -> String {
+    "Alt+A".into()
+}
+
+fn default_hk_selection() -> String {
+    "Alt+D".into()
+}
+
+fn default_hk_ocr() -> String {
+    "Alt+S".into()
+}
+
+fn default_hk_ocr_silent() -> String {
+    "Alt+Shift+S".into()
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            translate_input: default_hk_input(),
+            translate_selection: default_hk_selection(),
+            ocr_translate: default_hk_ocr(),
+            ocr_silent_copy: default_hk_ocr_silent(),
+        }
+    }
+}
+
+/// Crash-safe, concurrency-safe TOML configuration persistence.
+pub struct ConfigStore;
+
+impl ConfigStore {
+    /// Loads configuration from `path`, returning `AppConfig::default()` ONLY when the file
+    /// genuinely does not exist (`ErrorKind::NotFound`). Permission and I/O errors are surfaced.
+    pub fn load_or_default(path: &Path) -> CoreResult<AppConfig> {
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(AppConfig::default()),
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+
+        let cfg = toml::from_str::<AppConfig>(&raw)
+            .map_err(|e| CoreError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates, serializes `config` to TOML, flushes via `sync_all`, and atomically replaces `path`.
+    pub fn save_atomic(path: &Path, config: &AppConfig) -> CoreResult<()> {
+        config.validate()?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let serialized = toml::to_string_pretty(config)
+            .map_err(|e| CoreError::Config(format!("failed to serialize config: {e}")))?;
+
+        let pid = std::process::id();
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(e));
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Io(e));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn roundtrip_atomic_config_save_and_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+
+        assert_eq!(
+            ConfigStore::load_or_default(&path).unwrap(),
+            AppConfig::default()
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.network.timeout_secs = 45;
+        cfg.network.proxy_url = Some("http://127.0.0.1:7890".into());
+        cfg.text_clean.split_identifiers = true;
+
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+        let loaded = ConfigStore::load_or_default(&path).unwrap();
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn rejects_duplicate_provider_ids() {
+        let mut cfg = AppConfig::default();
+        cfg.translators.push(cfg.translators[0].clone());
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate translator id"));
+    }
+}

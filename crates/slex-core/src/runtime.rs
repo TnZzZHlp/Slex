@@ -1,0 +1,222 @@
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+use crate::config::AppConfig;
+use crate::error::{CoreError, CoreResult};
+use crate::ocr::OcrEngine;
+use crate::protocol::{BackendCommand, BackendEvent};
+use crate::scheduler::{EventQueue, InternalEvent, Scheduler, WakeCallback};
+
+const CMD_CHANNEL_CAPACITY: usize = 256;
+const INTERNAL_CHANNEL_CAPACITY: usize = 2048;
+const WORKER_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Non-blocking handle held by the UI / App main thread.
+///
+/// All network, OCR, and scheduling work runs inside the dedicated `slex-backend` thread.
+/// Shutdown uses a dedicated `CancellationToken` that is 100% immune to command queue saturation.
+/// `Drop` NEVER blocks the UI thread — it only cancels the shutdown token.
+pub struct BackendHandle {
+    cmd_tx: mpsc::Sender<BackendCommand>,
+    event_queue: Arc<EventQueue>,
+    shutdown_token: CancellationToken,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl BackendHandle {
+    /// Spawns the dedicated `slex-backend` async worker thread.
+    pub fn spawn(
+        config: AppConfig,
+        system_ocr: Option<Arc<dyn OcrEngine>>,
+        wake: Option<WakeCallback>,
+    ) -> CoreResult<Self> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(CMD_CHANNEL_CAPACITY);
+        let event_queue = EventQueue::new();
+        let worker_events = Arc::clone(&event_queue);
+        let shutdown_token = CancellationToken::new();
+        let worker_shutdown = shutdown_token.clone();
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<CoreResult<()>>();
+
+        let worker = thread::Builder::new()
+            .name("slex-backend".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("slex-worker")
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(CoreError::Io(e)));
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let (internal_tx, mut internal_rx) =
+                        mpsc::channel::<InternalEvent>(INTERNAL_CHANNEL_CAPACITY);
+
+                    let mut scheduler = match Scheduler::new(
+                        config,
+                        system_ocr,
+                        internal_tx,
+                        Arc::clone(&worker_events),
+                        wake,
+                    ) {
+                        Ok(s) => {
+                            let _ = init_tx.send(Ok(()));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    info!("slex-backend actor loop started");
+                    loop {
+                        // Strict priority:
+                        // 1. Out-of-band shutdown_token (immune to full cmd queue)
+                        // 2. User commands (CancelCurrent / Shutdown / Translate / RunOcr)
+                        // 3. Internal worker task events
+                        tokio::select! {
+                            biased;
+
+                            _ = worker_shutdown.cancelled() => {
+                                scheduler.cancel_current();
+                                break;
+                            }
+                            maybe_cmd = cmd_rx.recv() => {
+                                let Some(cmd) = maybe_cmd else {
+                                    scheduler.cancel_current();
+                                    break;
+                                };
+                                match cmd {
+                                    BackendCommand::Translate {
+                                        text,
+                                        source,
+                                        target,
+                                        trigger,
+                                        clean_options,
+                                    } => {
+                                        scheduler.start_translation(
+                                            text,
+                                            source,
+                                            target,
+                                            trigger,
+                                            clean_options,
+                                        );
+                                    }
+                                    BackendCommand::RetryProvider { request_id, provider_id } => {
+                                        scheduler.retry_provider(request_id, &provider_id);
+                                    }
+                                    BackendCommand::CancelCurrent => {
+                                        scheduler.cancel_current();
+                                    }
+                                    BackendCommand::RunOcr { image, crop, mode } => {
+                                        scheduler.start_ocr(image, crop, mode);
+                                    }
+                                    BackendCommand::UpdateConfig(new_cfg) => {
+                                        scheduler.update_config(*new_cfg);
+                                    }
+                                    BackendCommand::Shutdown => {
+                                        scheduler.cancel_current();
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(internal) = internal_rx.recv() => {
+                                scheduler.handle_internal_event(internal);
+                            }
+                        }
+                    }
+
+                    worker_events.close();
+                    info!("slex-backend actor loop stopped");
+                });
+
+                // Bounded runtime teardown ensures a wedged blocking OS OCR call cannot hang exit.
+                rt.shutdown_timeout(WORKER_RUNTIME_SHUTDOWN_TIMEOUT);
+            })
+            .map_err(CoreError::Io)?;
+
+        init_rx.recv().map_err(|_| {
+            CoreError::Platform("backend thread exited during initialization".into())
+        })??;
+
+        Ok(Self {
+            cmd_tx,
+            event_queue,
+            shutdown_token,
+            worker: Some(worker),
+        })
+    }
+
+    /// Sends a command to the background worker without blocking the UI thread.
+    pub fn send(&self, cmd: BackendCommand) -> CoreResult<()> {
+        if matches!(cmd, BackendCommand::Shutdown) {
+            self.request_shutdown();
+            return Ok(());
+        }
+        self.cmd_tx.try_send(cmd).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                CoreError::Platform("backend command queue is full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                CoreError::Platform("backend command channel closed".into())
+            }
+        })
+    }
+
+    /// Non-blocking poll for the next `BackendEvent` (ideal for UI frame pumps).
+    pub fn try_recv_event(&mut self) -> Option<BackendEvent> {
+        self.event_queue.try_pop()
+    }
+
+    /// Drains all currently queued `BackendEvent`s without blocking.
+    pub fn drain_events(&mut self) -> Vec<BackendEvent> {
+        self.event_queue.drain()
+    }
+
+    /// Async receive helper (useful for tests and CLI runners).
+    pub async fn recv_event(&mut self) -> Option<BackendEvent> {
+        self.event_queue.pop_async().await
+    }
+
+    /// Infallible, non-blocking out-of-band shutdown signal (works even if cmd queue is full).
+    pub fn request_shutdown(&self) {
+        self.shutdown_token.cancel();
+    }
+
+    /// Requests shutdown and waits up to `timeout` for the worker thread to exit.
+    /// Returns `true` if the worker thread finished within `timeout`.
+    pub fn shutdown_and_wait(mut self, timeout: Duration) -> bool {
+        self.request_shutdown();
+        let Some(handle) = self.worker.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        // Non-blocking & infallible: UI thread must never stall on Drop.
+        self.request_shutdown();
+    }
+}

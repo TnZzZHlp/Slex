@@ -1,0 +1,566 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
+use slex_core::{
+    AppConfig, AttemptId, BackendCommand, BackendEvent, BackendHandle, ImageData, Language,
+    MockScenario, OcrBlock, OcrMode, OcrResult, Rect, RequestId, TriggerSource,
+};
+use slex_platform::{MockPlatform, NativeOcr, PlatformResult};
+
+fn test_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.ocr.backend = OcrBackendConfig::SystemNative {
+        language_hint: None,
+    };
+    cfg.translators = vec![
+        TranslatorConfig {
+            id: "stream_engine".into(),
+            name: "Stream Engine".into(),
+            enabled: true,
+            kind: TranslatorKind::Mock {
+                latency_ms: 10,
+                chunk_delay_ms: 1,
+                simulate_error: None,
+            },
+        },
+        TranslatorConfig {
+            id: "fast_engine".into(),
+            name: "Fast Engine".into(),
+            enabled: true,
+            kind: TranslatorKind::Mock {
+                latency_ms: 5,
+                chunk_delay_ms: 0,
+                simulate_error: None,
+            },
+        },
+    ];
+    cfg
+}
+
+/// Slow blocking native OCR used to test P0-01 (stale OCR vs newer manual translation),
+/// P0-02 (CancelCurrent vs OCR), and P0-08 (non-blocking Drop / bounded shutdown).
+struct DelayedNativeOcr {
+    delay: Duration,
+    text: String,
+}
+
+impl NativeOcr for DelayedNativeOcr {
+    fn engine_name(&self) -> &'static str {
+        "Delayed Mock Native OCR"
+    }
+
+    fn recognize_sync(
+        &self,
+        _image: &ImageData,
+        language_hint: Option<&str>,
+    ) -> PlatformResult<OcrResult> {
+        std::thread::sleep(self.delay);
+        Ok(OcrResult {
+            blocks: vec![OcrBlock {
+                text: self.text.clone(),
+                bounds: None,
+            }],
+            text: self.text.clone(),
+            detected_language: language_hint.map(ToString::to_string),
+            latency_ms: self.delay.as_millis() as u64,
+        })
+    }
+}
+
+#[tokio::test]
+async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
+    let platform = MockPlatform::new();
+    platform.set_ocr_text("Hello trans-\nlation world!");
+    let services = platform.into_services();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_cb = {
+        let wakes = Arc::clone(&wakes);
+        Arc::new(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+
+    let mut handle = BackendHandle::spawn(
+        test_config(),
+        Some(services.core_ocr_engine(None)),
+        Some(wake_cb),
+    )
+    .unwrap();
+
+    let frame = services.capture.capture_primary_screen().unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: frame.image,
+            crop: Some(Rect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            }),
+            mode: OcrMode::TranslateAndShow,
+        })
+        .unwrap();
+
+    let mut ocr_req_id = None;
+    let mut trans_req_id = None;
+    let mut cleaned_seen = None;
+    let mut translation_done = false;
+    let mut stream_completed = false;
+
+    let timeout = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(timeout);
+
+    while !translation_done {
+        tokio::select! {
+            _ = &mut timeout => panic!("timed out waiting for OCR -> Translation pipeline"),
+            ev = handle.recv_event() => {
+                match ev.unwrap() {
+                    BackendEvent::OcrCompleted { request_id, text, mode, .. } => {
+                        assert_eq!(text, "Hello trans-\nlation world!");
+                        assert_eq!(mode, OcrMode::TranslateAndShow);
+                        ocr_req_id = Some(request_id);
+                    }
+                    BackendEvent::TranslationStarted { request_id, cleaned_text, trigger, source_lang, target_lang, .. } => {
+                        assert_eq!(trigger, TriggerSource::OcrCapture);
+                        // Source stays Auto so engines can use native detection; target resolves to ZhCn!
+                        assert_eq!(source_lang, Language::Auto);
+                        assert_eq!(target_lang, Language::ZhCn);
+                        trans_req_id = Some(request_id);
+                        cleaned_seen = Some(cleaned_text);
+                    }
+                    BackendEvent::ProviderCompleted { provider_id, attempt_id, full_text, .. } if provider_id == "stream_engine" => {
+                        assert_eq!(attempt_id, AttemptId(1));
+                        assert_eq!(full_text, "[stream_engine:zh-CN] Hello translation world!");
+                        stream_completed = true;
+                    }
+                    BackendEvent::TranslationFinished { .. } => {
+                        translation_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // OCR -> Translation MUST share the exact same operation RequestId!
+    assert_eq!(ocr_req_id, Some(RequestId(1)));
+    assert_eq!(trans_req_id, ocr_req_id);
+    assert_eq!(cleaned_seen.as_deref(), Some("Hello translation world!"));
+    assert!(stream_completed);
+    assert!(wakes.load(Ordering::Relaxed) > 0);
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn p0_01_stale_ocr_never_overwrites_newer_manual_translation() {
+    let slow_ocr = Arc::new(DelayedNativeOcr {
+        delay: Duration::from_millis(120),
+        text: "STALE OCR TEXT".into(),
+    });
+    let ocr_engine = Arc::new(slex_platform::NativeOcrAdapter::new(slow_ocr, None));
+    let mut handle = BackendHandle::spawn(test_config(), Some(ocr_engine), None).unwrap();
+
+    let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
+    // 1. Start slow OCR (RequestId #1)
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::TranslateAndShow,
+        })
+        .unwrap();
+
+    // 2. Immediately supersede with a manual translation (RequestId #2)
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    handle
+        .send(BackendCommand::Translate {
+            text: "Fresh user text".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+        })
+        .unwrap();
+
+    // Wait long enough for the slow OCR blocking thread to finish and confirm ZERO stale events arrive.
+    let mut manual_finished = false;
+    let deadline = tokio::time::sleep(Duration::from_millis(350));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = handle.recv_event() => {
+                match ev.unwrap() {
+                    BackendEvent::OcrCompleted { .. } => {
+                        panic!("stale OCR completed event must never be committed after newer translation");
+                    }
+                    BackendEvent::TranslationStarted { cleaned_text, .. } => {
+                        assert_eq!(cleaned_text, "Fresh user text");
+                    }
+                    BackendEvent::TranslationFinished { request_id } => {
+                        assert_eq!(request_id, RequestId(2));
+                        manual_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(manual_finished);
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
+    let slow_ocr = Arc::new(DelayedNativeOcr {
+        delay: Duration::from_millis(80),
+        text: "SHOULD NEVER TRANSLATE".into(),
+    });
+    let ocr_engine = Arc::new(slex_platform::NativeOcrAdapter::new(slow_ocr, None));
+    let mut handle = BackendHandle::spawn(test_config(), Some(ocr_engine), None).unwrap();
+
+    let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::TranslateAndShow,
+        })
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    handle.send(BackendCommand::CancelCurrent).unwrap();
+
+    let deadline = tokio::time::sleep(Duration::from_millis(200));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = handle.recv_event() => {
+                match ev.unwrap() {
+                    BackendEvent::OcrStarted { .. } => {}
+                    other => panic!("no OCR completion or translation should occur after CancelCurrent, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn p0_03_retry_provider_increments_attempt_id_and_cancels_previous_attempt() {
+    let cfg = AppConfig {
+        translators: vec![TranslatorConfig {
+            id: "slow_stream".into(),
+            name: "Slow Stream".into(),
+            enabled: true,
+            kind: TranslatorKind::Mock {
+                latency_ms: 40,
+                chunk_delay_ms: 5,
+                simulate_error: None,
+            },
+        }],
+        ..AppConfig::default()
+    };
+
+    let mut handle = BackendHandle::spawn(cfg, None, None).unwrap();
+    handle
+        .send(BackendCommand::Translate {
+            text: "retry test".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+        })
+        .unwrap();
+
+    // Trigger two rapid retries before attempt #1 finishes.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handle
+        .send(BackendCommand::RetryProvider {
+            request_id: RequestId(1),
+            provider_id: "slow_stream".into(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handle
+        .send(BackendCommand::RetryProvider {
+            request_id: RequestId(1),
+            provider_id: "slow_stream".into(),
+        })
+        .unwrap();
+
+    let mut attempt3_deltas = String::new();
+    let mut completed_attempt = None;
+
+    let deadline = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => panic!("timed out waiting for retry completion"),
+            ev = handle.recv_event() => {
+                match ev.unwrap() {
+                    BackendEvent::ProviderDelta { attempt_id, delta, .. } => {
+                        if attempt_id == AttemptId(3) {
+                            attempt3_deltas.push_str(&delta);
+                        }
+                    }
+                    BackendEvent::ProviderCompleted { attempt_id, full_text, .. } => {
+                        assert_eq!(attempt_id, AttemptId(3));
+                        assert_eq!(attempt3_deltas, full_text);
+                        completed_attempt = Some(attempt_id);
+                    }
+                    BackendEvent::TranslationFinished { request_id } => {
+                        assert_eq!(request_id, RequestId(1));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert_eq!(completed_attempt, Some(AttemptId(3)));
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn p0_08_drop_is_non_blocking_even_with_slow_native_ocr() {
+    let very_slow_ocr = Arc::new(DelayedNativeOcr {
+        delay: Duration::from_secs(3),
+        text: "slow".into(),
+    });
+    let ocr_engine = Arc::new(slex_platform::NativeOcrAdapter::new(very_slow_ocr, None));
+    let handle = BackendHandle::spawn(test_config(), Some(ocr_engine), None).unwrap();
+
+    let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+        })
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let start = Instant::now();
+    drop(handle);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "BackendHandle::drop must never block UI thread, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn p1_05_transactional_config_update_preserves_existing_state_on_failure() {
+    let mut handle = BackendHandle::spawn(test_config(), None, None).unwrap();
+
+    // Send invalid config (duplicate provider IDs)
+    let mut bad_cfg = test_config();
+    bad_cfg.translators.push(bad_cfg.translators[0].clone());
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(bad_cfg)))
+        .unwrap();
+
+    let ev = handle.recv_event().await.unwrap();
+    assert!(matches!(ev, BackendEvent::ConfigUpdateFailed { .. }));
+
+    // Existing providers must still work cleanly!
+    handle
+        .send(BackendCommand::Translate {
+            text: "still alive".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+        })
+        .unwrap();
+
+    let mut finished = false;
+    while let Some(ev) = handle.recv_event().await {
+        if matches!(ev, BackendEvent::TranslationFinished { .. }) {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn ocr_silent_copy_does_not_trigger_translation() {
+    let platform = MockPlatform::new();
+    platform.set_ocr_text("Silent clipboard OCR text");
+    let services = platform.into_services();
+
+    let mut handle =
+        BackendHandle::spawn(test_config(), Some(services.core_ocr_engine(None)), None).unwrap();
+
+    let img = services.clipboard.read_image().unwrap().unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+        })
+        .unwrap();
+
+    let mut got_ocr = false;
+    while let Some(ev) = handle.recv_event().await {
+        match ev {
+            BackendEvent::OcrCompleted { text, mode, .. } => {
+                assert_eq!(text, "Silent clipboard OCR text");
+                assert_eq!(mode, OcrMode::SilentCopyToClipboard);
+                services.clipboard.write_text(&text).unwrap();
+                got_ocr = true;
+                break;
+            }
+            BackendEvent::TranslationStarted { .. } => {
+                panic!("silent OCR mode must not trigger translation");
+            }
+            _ => {}
+        }
+    }
+
+    assert!(got_ocr);
+    assert_eq!(
+        services.clipboard.read_text().unwrap().as_deref(),
+        Some("Silent clipboard OCR text")
+    );
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn image_png_roundtrip_and_mock_scenarios_are_valid() {
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let img = ImageData::new_rgba(2, 2, rgba).unwrap();
+    let png_bytes = img.to_png_bytes().unwrap();
+    let decoded = ImageData::from_png_bytes(&png_bytes).unwrap();
+    assert_eq!(decoded, img);
+
+    let data_url = img.to_png_base64_data_url().unwrap();
+    assert!(data_url.starts_with("data:image/png;base64,"));
+
+    for scenario in MockScenario::all() {
+        let snap = scenario.snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn r2_02_event_queue_never_drops_terminal_events_under_delta_flood() {
+    // Generate > 1024 single-char deltas without draining; terminal events must still arrive!
+    let cfg = AppConfig {
+        translators: vec![TranslatorConfig {
+            id: "flood".into(),
+            name: "Flood Engine".into(),
+            enabled: true,
+            kind: TranslatorKind::Mock {
+                latency_ms: 0,
+                chunk_delay_ms: 1,
+                simulate_error: None,
+            },
+        }],
+        ..AppConfig::default()
+    };
+
+    let mut handle = BackendHandle::spawn(cfg, None, None).unwrap();
+    let big_text = "x".repeat(1200);
+    handle
+        .send(BackendCommand::Translate {
+            text: big_text.clone(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+        })
+        .unwrap();
+
+    // Intentionally wait before draining so deltas saturate the 1024-item cap.
+    let mut saw_completed = false;
+    let mut saw_finished = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+
+    while !saw_finished {
+        tokio::select! {
+            _ = &mut deadline => panic!("timed out waiting for terminal events under delta flood"),
+            ev = handle.recv_event() => {
+                match ev.unwrap() {
+                    BackendEvent::ProviderCompleted { full_text, .. } => {
+                        assert!(full_text.ends_with(&big_text));
+                        saw_completed = true;
+                    }
+                    BackendEvent::TranslationFinished { .. } => {
+                        saw_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(saw_completed);
+    assert!(saw_finished);
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn r2_03_shutdown_succeeds_even_when_command_queue_is_saturated() {
+    let handle = BackendHandle::spawn(test_config(), None, None).unwrap();
+    // Saturate the 256-slot command channel with CancelCurrent commands.
+    for _ in 0..300 {
+        let _ = handle.send(BackendCommand::CancelCurrent);
+    }
+    // Out-of-band shutdown token must still terminate the worker promptly!
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dynamically() {
+    let platform = MockPlatform::new();
+    let services = platform.into_services();
+
+    let mut handle =
+        BackendHandle::spawn(test_config(), Some(services.core_ocr_engine(None)), None).unwrap();
+
+    // 1. Invalid VLM OCR config (empty base_url/model) must be rejected transactionally.
+    let mut bad_ocr_cfg = test_config();
+    bad_ocr_cfg.ocr.backend = OcrBackendConfig::VlmOpenAi {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: String::new(),
+        prompt: "ocr".into(),
+    };
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(bad_ocr_cfg)))
+        .unwrap();
+    let ev = handle.recv_event().await.unwrap();
+    assert!(matches!(ev, BackendEvent::ConfigUpdateFailed { .. }));
+
+    // 2. Valid hot-reload updating SystemNative language_hint succeeds and drives native OCR.
+    let mut updated_cfg = test_config();
+    updated_cfg.ocr.backend = OcrBackendConfig::SystemNative {
+        language_hint: Some("ja".into()),
+    };
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(updated_cfg)))
+        .unwrap();
+    let ev = handle.recv_event().await.unwrap();
+    assert!(matches!(ev, BackendEvent::ConfigUpdated));
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}

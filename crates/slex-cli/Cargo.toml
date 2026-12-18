@@ -1,0 +1,13 @@
+[package]
+name = "slex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+slex-core = { path = "../slex-core" }
+slex-platform = { path = "../slex-platform" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

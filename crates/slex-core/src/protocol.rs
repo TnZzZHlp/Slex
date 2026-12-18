@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+
+use crate::config::AppConfig;
+use crate::text::TextCleanOptions;
+use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
+
+/// Origin of a translation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerSource {
+    ManualInput,
+    SelectionCapture,
+    OcrCapture,
+    ClipboardImage,
+}
+
+/// Commands sent from the UI / App main thread to the background backend runtime.
+#[derive(Debug, Clone)]
+pub enum BackendCommand {
+    /// Start a new concurrent translation across all enabled engines.
+    /// Automatically cancels any in-flight translation or OCR operation.
+    Translate {
+        text: String,
+        source: Language,
+        target: Language,
+        trigger: TriggerSource,
+        clean_options: Option<TextCleanOptions>,
+    },
+    /// Retry a single provider card for the current active operation without cancelling other cards.
+    /// Cancels any previous attempt of the same provider and increments its `AttemptId`.
+    RetryProvider {
+        request_id: RequestId,
+        provider_id: String,
+    },
+    /// Cancel any currently active translation or OCR operation.
+    CancelCurrent,
+    /// Run OCR on a captured bitmap (optionally cropped to `crop`), then either
+    /// transition the same operation into translation or emit silent-copy completion.
+    RunOcr {
+        image: ImageData,
+        crop: Option<Rect>,
+        mode: OcrMode,
+    },
+    /// Transactionally validate and hot-reload backend configuration.
+    /// On failure, the existing configuration remains active and `ConfigUpdateFailed` is emitted.
+    UpdateConfig(Box<AppConfig>),
+    /// Gracefully stop the background worker thread.
+    Shutdown,
+}
+
+/// Lightweight metadata describing an active translation provider card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDescriptor {
+    pub id: String,
+    pub name: String,
+    pub supports_streaming: bool,
+}
+
+/// Events pushed from the background backend runtime back to the UI / App main thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum BackendEvent {
+    TranslationStarted {
+        request_id: RequestId,
+        raw_text: String,
+        cleaned_text: String,
+        source_lang: Language,
+        target_lang: Language,
+        trigger: TriggerSource,
+        providers: Vec<ProviderDescriptor>,
+    },
+    ProviderStarted {
+        request_id: RequestId,
+        provider_id: String,
+        attempt_id: AttemptId,
+    },
+    ProviderDelta {
+        request_id: RequestId,
+        provider_id: String,
+        attempt_id: AttemptId,
+        delta: String,
+    },
+    ProviderCompleted {
+        request_id: RequestId,
+        provider_id: String,
+        attempt_id: AttemptId,
+        full_text: String,
+        latency_ms: u64,
+    },
+    ProviderFailed {
+        request_id: RequestId,
+        provider_id: String,
+        attempt_id: AttemptId,
+        error: String,
+    },
+    TranslationFinished {
+        request_id: RequestId,
+    },
+    OcrStarted {
+        request_id: RequestId,
+        mode: OcrMode,
+    },
+    OcrCompleted {
+        request_id: RequestId,
+        text: String,
+        latency_ms: u64,
+        mode: OcrMode,
+    },
+    OcrFailed {
+        request_id: RequestId,
+        error: String,
+    },
+    ConfigUpdated,
+    ConfigUpdateFailed {
+        error: String,
+    },
+}

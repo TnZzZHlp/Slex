@@ -1,0 +1,61 @@
+use slex_core::{ImageData, OcrResult};
+
+use crate::error::{PlatformError, PlatformResult};
+use crate::traits::{
+    ClipboardAndSelection, NativeOcr, PlatformServices, ScreenCapture, ScreenFrame,
+};
+use std::sync::Arc;
+
+/// Fallback stub implementation for platforms without native glue (e.g. Linux CI).
+pub struct StubPlatform;
+
+impl ScreenCapture for StubPlatform {
+    fn capture_primary_screen(&self) -> PlatformResult<ScreenFrame> {
+        Err(PlatformError::Unsupported("screen capture"))
+    }
+
+    fn capture_virtual_desktop(&self) -> PlatformResult<ScreenFrame> {
+        Err(PlatformError::Unsupported("screen capture"))
+    }
+}
+
+impl NativeOcr for StubPlatform {
+    fn engine_name(&self) -> &'static str {
+        "Stub Native OCR (Unsupported)"
+    }
+
+    fn recognize_sync(
+        &self,
+        _image: &ImageData,
+        _language_hint: Option<&str>,
+    ) -> PlatformResult<OcrResult> {
+        Err(PlatformError::Unsupported("native OCR"))
+    }
+}
+
+impl ClipboardAndSelection for StubPlatform {
+    fn read_text(&self) -> PlatformResult<Option<String>> {
+        Err(PlatformError::Unsupported("clipboard read"))
+    }
+
+    fn write_text(&self, _text: &str) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("clipboard write"))
+    }
+
+    fn read_image(&self) -> PlatformResult<Option<ImageData>> {
+        Err(PlatformError::Unsupported("clipboard image read"))
+    }
+
+    fn capture_selection(&self) -> PlatformResult<Option<String>> {
+        Err(PlatformError::Unsupported("selection capture"))
+    }
+}
+
+pub fn stub_services() -> PlatformServices {
+    let stub = Arc::new(StubPlatform);
+    PlatformServices {
+        capture: Arc::clone(&stub) as Arc<dyn ScreenCapture>,
+        ocr: Arc::clone(&stub) as Arc<dyn NativeOcr>,
+        clipboard: stub as Arc<dyn ClipboardAndSelection>,
+    }
+}

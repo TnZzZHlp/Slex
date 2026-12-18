@@ -1,0 +1,82 @@
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::{Client, Response};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::NetworkConfig;
+use crate::error::{CoreError, CoreResult};
+
+/// Maximum error response body bytes read for diagnostics (prevents OOM from misbehaving proxies).
+pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// Builds a shared `reqwest::Client` honoring connect timeout, idle read timeout, and proxy settings.
+/// Uses `read_timeout` instead of a hard total timeout so long streaming LLM responses are not aborted
+/// while actively producing tokens.
+pub fn build_http_client(cfg: &NetworkConfig) -> CoreResult<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(1)))
+        .read_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .user_agent("Slex/0.1");
+
+    if let Some(proxy_url) = cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+            // Avoid leaking proxy credentials in error messages.
+            let sanitized = sanitize_url_for_log(proxy_url);
+            CoreError::Config(format!("invalid proxy url '{sanitized}': {e}"))
+        })?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| CoreError::Network(format!("failed to build http client: {e}")))
+}
+
+/// Reads an HTTP error body with cancellation support and a strict byte cap.
+pub async fn read_error_body_bounded(response: Response, cancel: &CancellationToken) -> String {
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    loop {
+        let maybe_chunk = tokio::select! {
+            _ = cancel.cancelled() => break,
+            chunk = stream.next() => chunk,
+        };
+        let Some(Ok(chunk)) = maybe_chunk else {
+            break;
+        };
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    match raw.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &raw[scheme_end + 3..];
+            if let Some(at_pos) = after_scheme.find('@') {
+                format!(
+                    "{}***@{}",
+                    &raw[..scheme_end + 3],
+                    &after_scheme[at_pos + 1..]
+                )
+            } else {
+                raw.to_string()
+            }
+        }
+        None => raw.to_string(),
+    }
+}
