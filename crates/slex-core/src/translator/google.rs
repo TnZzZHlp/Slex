@@ -32,8 +32,7 @@ struct GoogleAttempt<'a> {
 impl GoogleTranslator {
     fn attempts(&self) -> Vec<GoogleAttempt<'_>> {
         let trimmed = self.endpoint.trim();
-        let is_default = trimmed.eq_ignore_ascii_case(DEFAULT_GOOGLE_ENDPOINT)
-            || trimmed.starts_with("https://translate.googleapis.com/translate_a/single");
+        let is_default = trimmed.eq_ignore_ascii_case(DEFAULT_GOOGLE_ENDPOINT);
 
         if is_default {
             vec![
@@ -147,7 +146,7 @@ impl Translator for GoogleTranslator {
                     tracing::warn!(
                         provider = %self.id,
                         status,
-                        url = attempt.url,
+                        url = %sanitize_url_for_log(attempt.url),
                         client = attempt.client,
                         "google translate rate-limited, falling back to next client pool"
                     );
@@ -175,6 +174,21 @@ impl Translator for GoogleTranslator {
             }),
         }
     }
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    if let Some(scheme_end) = without_query.find("://") {
+        let after_scheme = &without_query[scheme_end + 3..];
+        if let Some(at_pos) = after_scheme.find('@') {
+            return format!(
+                "{}***@{}",
+                &without_query[..scheme_end + 3],
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    }
+    without_query.to_string()
 }
 
 pub(crate) fn parse_google_response(val: &Value) -> Option<String> {

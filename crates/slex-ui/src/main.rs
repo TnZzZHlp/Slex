@@ -28,7 +28,7 @@ fn setup_backend(s: &mut SlexAppState, waker: Waker) {
     }
 }
 
-fn poll(s: &mut SlexAppState, now: f64, _tx: &mut Tx) -> bool {
+pub(crate) fn poll(s: &mut SlexAppState, now: f64, _tx: &mut Tx) -> bool {
     s.poll_tick(now)
 }
 
@@ -58,6 +58,7 @@ fn on_mini_close_request(s: &mut SlexAppState, tx: &mut Tx) -> CloseResponse {
 }
 
 fn on_app_quit(s: &mut SlexAppState, _tx: &mut Tx) {
+    s.flush_pending_auto_save_on_quit();
     s.shutdown_desktop_shell();
 }
 
@@ -1148,7 +1149,24 @@ mod tests {
         };
         let mut rt = Runtime::new(st, windows::view_ocr_window, (840.0, 460.0), env);
         rt.frame(0.0);
-        assert!(rt.find("ocr-preview-fit").is_some());
+        let left_pane = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ocr-left-pane"))
+            .expect("ocr-left-pane should exist");
+        let preview_fit = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ocr-preview-fit"))
+            .expect("ocr-preview-fit should exist");
+        // Image fills left pane edge-to-edge (only 1px right divider border subtracted from width)
+        assert!(
+            (preview_fit.rect[2] - (left_pane.rect[2] - 1.0)).abs() < 1.5
+                && (preview_fit.rect[3] - left_pane.rect[3]).abs() < 1.5,
+            "ocr-preview-fit should fill ocr-left-pane edge-to-edge: fit={:?}, pane={:?}",
+            preview_fit.rect,
+            left_pane.rect
+        );
         tap_key(&mut rt, "ocr-zoom");
         assert!(rt.state.ocr_session.preview_zoomed);
         assert!(rt.find("ocr-preview-zoom-scroll").is_some());
@@ -1490,5 +1508,162 @@ mod tests {
         tap_key(&mut rt, "mini-source-lang-backdrop");
         assert_eq!(rt.state.mini_dropdown, None);
         assert!(rt.find("mini-source-lang-menu").is_none());
+    }
+
+    #[test]
+    fn settings_auto_save_debounces_flushes_and_handles_concurrent_edits() {
+        let (mut st, _mock) = mock_platform_state("settings-auto-save");
+        st.backend = Some(BackendHandle::spawn(st.config.clone(), None, None).unwrap());
+
+        // 1. Production settings view displays live auto-save status without manual Save button
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, windows::view_settings_window, (920.0, 620.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("settings-autosave-status").is_some());
+        assert!(rt.find("settings-save").is_none());
+
+        // 2. Edit auto_copy_result + log_level -> debounced auto-save fires after 0.40s
+        let mut st = rt.state;
+        st.auto_copy_result = true;
+        st.log_level_idx = 3; // Debug
+        assert!(st.poll_tick(1.0));
+        assert!(st.auto_save_due_at.is_some());
+        assert_eq!(st.config_save_state, ConfigSaveState::Idle);
+
+        // Before debounce expires, still Idle
+        assert!(st.poll_tick(1.2));
+        assert_eq!(st.config_save_state, ConfigSaveState::Idle);
+
+        // At 1.5s (>= 1.4s), auto-save triggers automatically
+        st.poll_tick(1.5);
+        assert_eq!(st.config_save_state, ConfigSaveState::Applying);
+        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+
+        let disk = ConfigStore::load_or_default(&st.config_path).unwrap();
+        assert!(disk.ui.auto_copy_result);
+        assert_eq!(disk.ui.log_level, LogLevel::Debug);
+
+        // 3. Invalid edit fails once and does NOT loop-retry on subsequent ticks
+        st.proxy_mode_idx = 2;
+        st.proxy_url_edit = TextEdit::new("://bad-proxy");
+        st.poll_tick(2.0);
+        st.poll_tick(2.5);
+        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Failed);
+        assert!(st.auto_save_due_at.is_none());
+        // Additional idle ticks and quit-flush must NOT re-enter Applying or write the rejected config
+        st.poll_tick(3.0);
+        st.poll_tick(4.0);
+        assert_eq!(st.config_save_state, ConfigSaveState::Failed);
+        st.flush_pending_auto_save_on_quit();
+        let disk_after_bad_quit = ConfigStore::load_or_default(&st.config_path).unwrap();
+        assert_ne!(
+            disk_after_bad_quit.network.proxy_url.as_deref(),
+            Some("://bad-proxy"),
+            "flush_pending_auto_save_on_quit must never persist a rejected/invalid config"
+        );
+
+        // Fixing the invalid proxy URL automatically triggers a new save and succeeds
+        st.proxy_url_edit = TextEdit::new("http://127.0.0.1:7890");
+        st.poll_tick(5.0);
+        assert!(st.auto_save_due_at.is_some());
+        st.poll_tick(5.5);
+        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+        let disk_fixed = ConfigStore::load_or_default(&st.config_path).unwrap();
+        assert_eq!(
+            disk_fixed.network.proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 4. Flush on close persists immediately without waiting for debounce
+        st.auto_hide_on_blur = false;
+        st.poll_tick(6.0);
+        assert!(st.auto_save_due_at.is_some());
+        st.flush_pending_auto_save();
+        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+        let disk_flushed = ConfigStore::load_or_default(&st.config_path).unwrap();
+        assert!(!disk_flushed.ui.auto_hide_on_blur);
+
+        // 5. Reset to defaults auto-saves automatically via poll_tick debounce
+        st.reset_settings_defaults();
+        assert!(st.auto_save_due_at.is_some());
+        st.poll_tick(7.5);
+        pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+        let disk_reset = ConfigStore::load_or_default(&st.config_path).unwrap();
+        assert_eq!(disk_reset.ui.log_level, LogLevel::Info);
+        assert!(!disk_reset.ui.auto_copy_result);
+
+        // 6. Corrupt config fallback + reset_settings_defaults still schedules auto-save
+        let corrupt_path = temp_config_path("corrupt-reset-autosave");
+        std::fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_path, "not valid toml = [[[").unwrap();
+        let mock2 = MockPlatform::new();
+        let mut st_corrupt =
+            SlexAppState::from_config_and_platform(corrupt_path.clone(), mock2.into_services());
+        st_corrupt.backend =
+            Some(BackendHandle::spawn(st_corrupt.config.clone(), None, None).unwrap());
+        assert!(st_corrupt.config_load_error.is_some());
+        st_corrupt.reset_settings_defaults();
+        assert!(st_corrupt.config_load_error.is_none());
+        assert!(st_corrupt.auto_save_due_at.is_some());
+        st_corrupt.poll_tick(1.0);
+        pump_until(&mut st_corrupt, |s| {
+            s.config_save_state == ConfigSaveState::Saved
+        });
+        assert!(ConfigStore::load_or_default(&corrupt_path).is_ok());
+
+        // 7. In-flight save completing while reset_settings_defaults is pending must preserve
+        // reset_to_default_pending and still reset non-UI fields (like network.timeout_secs).
+        let inflight_path = temp_config_path("inflight-reset-autosave");
+        let mut custom_timeout_cfg = AppConfig::default();
+        custom_timeout_cfg.network.timeout_secs = 99;
+        ConfigStore::save_atomic(&inflight_path, &custom_timeout_cfg).unwrap();
+        let mock3 = MockPlatform::new();
+        let mut st_inf =
+            SlexAppState::from_config_and_platform(inflight_path.clone(), mock3.into_services());
+        st_inf.backend = Some(BackendHandle::spawn(st_inf.config.clone(), None, None).unwrap());
+        // Quit flush without any user edits must NOT overwrite untouched normalized config.
+        st_inf.flush_pending_auto_save_on_quit();
+        assert_eq!(
+            ConfigStore::load_or_default(&inflight_path)
+                .unwrap()
+                .network
+                .timeout_secs,
+            99
+        );
+        // Start an in-flight save, then trigger reset_settings_defaults before it commits.
+        st_inf.auto_copy_result = true;
+        st_inf.save_config();
+        assert_eq!(st_inf.config_save_state, ConfigSaveState::Applying);
+        st_inf.reset_settings_defaults();
+        assert!(st_inf.reset_to_default_pending);
+        // Wait for first commit + queued reset auto-save to finish.
+        pump_until(&mut st_inf, |s| {
+            s.config_save_state == ConfigSaveState::Saved
+                && !s.reset_to_default_pending
+                && s.auto_save_due_at.is_none()
+        });
+        assert_eq!(
+            ConfigStore::load_or_default(&inflight_path)
+                .unwrap()
+                .network
+                .timeout_secs,
+            AppConfig::default().network.timeout_secs
+        );
+
+        // 8. Quitting while a valid save is in flight (PendingConfigOp::Save) still persists it.
+        st_inf.auto_copy_result = true;
+        st_inf.save_config();
+        assert_eq!(st_inf.config_save_state, ConfigSaveState::Applying);
+        st_inf.flush_pending_auto_save_on_quit();
+        assert!(
+            ConfigStore::load_or_default(&inflight_path)
+                .unwrap()
+                .ui
+                .auto_copy_result,
+            "quit flush must persist an in-flight valid PendingConfigOp::Save"
+        );
     }
 }

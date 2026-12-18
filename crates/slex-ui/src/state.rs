@@ -12,6 +12,8 @@ use slex_platform::{PlatformServices, ScreenFrame};
 use crate::shell::{self, RegisteredHotkeys, ShellLifecycle};
 use crate::windows;
 
+const AUTO_SAVE_DEBOUNCE_SECS: f64 = 0.40;
+
 pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
     (Language::Auto, "自动检测"),
     (Language::En, "英语"),
@@ -544,6 +546,11 @@ pub struct SlexAppState {
 
     // Backend, platform & persistence
     pub config: AppConfig,
+    pub last_observed_candidate: AppConfig,
+    pub last_failed_candidate: Option<AppConfig>,
+    pub config_rollback_failed: bool,
+    pub auto_save_due_at: Option<f64>,
+    pub auto_save_pending_after_apply: bool,
     pub pending_config_op: Option<PendingConfigOp>,
     pub reset_to_default_pending: bool,
     pub config_path: PathBuf,
@@ -624,7 +631,7 @@ impl SlexAppState {
         let hk_ocr_edit = TextEdit::new(&config.hotkeys.ocr_translate);
         let hk_ocr_silent_edit = TextEdit::new(&config.hotkeys.ocr_silent_copy);
 
-        Self {
+        let mut st = Self {
             screen: ActiveScreen::TranslatorMini,
             settings_tab: SettingsTab::General,
             theme_mode,
@@ -711,6 +718,11 @@ impl SlexAppState {
             ui_width_dirty: false,
             ui_opacity_dirty: false,
 
+            last_observed_candidate: config.clone(),
+            last_failed_candidate: None,
+            config_rollback_failed: false,
+            auto_save_due_at: None,
+            auto_save_pending_after_apply: false,
             config,
             pending_config_op: None,
             reset_to_default_pending: false,
@@ -724,7 +736,9 @@ impl SlexAppState {
             ocr_notice: None,
             settings_notice: None,
             clock_now: 0.0,
-        }
+        };
+        st.last_observed_candidate = st.build_candidate_config();
+        st
     }
 
     /// Populates Stitch design-system fixture data strictly for headless visual `--scene` snapshots.
@@ -1615,11 +1629,17 @@ impl SlexAppState {
             return;
         }
         if self.config_save_state == ConfigSaveState::Applying {
+            self.auto_save_pending_after_apply = true;
             return;
         }
 
+        self.auto_save_due_at = None;
+        self.auto_save_pending_after_apply = false;
+
         let candidate = self.build_candidate_config();
+        self.last_observed_candidate = candidate.clone();
         if let Err(e) = candidate.validate() {
+            self.last_failed_candidate = Some(candidate);
             self.config_save_state = ConfigSaveState::Failed;
             self.settings_notice = Some(format!("配置校验失败：{e}"));
             return;
@@ -1695,6 +1715,7 @@ impl SlexAppState {
         }
 
         let hotkeys_changed = candidate.hotkeys != self.config.hotkeys;
+        let log_level_changed = candidate.ui.log_level != self.config.ui.log_level;
         // Only resync draft_translators and clear dirty flags if the user did not make newer edits
         // while `Applying` was in flight.
         if self.draft_revision == self.saving_draft_revision {
@@ -1712,10 +1733,26 @@ impl SlexAppState {
             self.ui_font_dirty = false;
             self.ui_width_dirty = false;
             self.ui_opacity_dirty = false;
+            self.reset_to_default_pending = false;
         }
         self.config = candidate;
-        self.reset_to_default_pending = false;
-        crate::logging::set_log_level(self.config.ui.log_level);
+        self.last_failed_candidate = None;
+        self.config_rollback_failed = false;
+        if log_level_changed {
+            crate::logging::set_log_level(self.config.ui.log_level);
+        }
+
+        if self.auto_save_pending_after_apply
+            || self.reset_to_default_pending
+            || self.build_candidate_config() != self.config
+        {
+            self.auto_save_pending_after_apply = false;
+            if self.auto_save_due_at.is_none() {
+                self.auto_save_due_at = Some(self.clock_now + 0.10);
+            }
+        } else {
+            self.last_observed_candidate = self.build_candidate_config();
+        }
 
         if hotkeys_changed && let Some(app) = self.app_handle.clone() {
             self.shortcut_errors = shell::sync_runtime_hotkeys(
@@ -1728,16 +1765,12 @@ impl SlexAppState {
     }
 
     pub fn reset_settings_defaults(&mut self) {
-        // Do not clobber an in-flight transactional config update.
-        if self.config_save_state == ConfigSaveState::Applying {
-            self.settings_notice = Some("配置正在应用中，请稍后再恢复默认".into());
-            return;
-        }
         let defaults = AppConfig::default();
         self.reset_to_default_pending = true;
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.config_load_error = None;
         self.global_notice = None;
-        self.settings_notice = Some("已重置表单草稿，点击「保存配置」以应用并生效".into());
+        self.settings_notice = Some("已恢复默认配置，正在自动保存并生效...".into());
         self.general_source_lang = defaults.language.default_source.clone();
         self.general_target_lang = defaults.language.default_target;
         self.source_lang = self.general_source_lang.clone();
@@ -1781,7 +1814,82 @@ impl SlexAppState {
         self.ui_opacity_dirty = true;
         // NOTE: Do NOT mutate `self.config` or `self.ocr_engines` yet — they must continue
         // reflecting the live backend engine until `ConfigUpdated` confirms the new config.
-        self.config_save_state = ConfigSaveState::Idle;
+        // Explicitly schedule auto-save even if `last_observed_candidate` already matched defaults
+        // (e.g. after falling back from a corrupt `config.toml`).
+        self.last_failed_candidate = None;
+        self.last_observed_candidate = self.build_candidate_config();
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.auto_save_pending_after_apply = true;
+        } else {
+            self.config_save_state = ConfigSaveState::Idle;
+            if !self.is_demo_scene {
+                self.auto_save_due_at = Some(self.clock_now + 0.15);
+            }
+        }
+    }
+
+    /// Flushes any pending debounced settings change immediately (e.g. when closing Settings).
+    pub fn flush_pending_auto_save(&mut self) {
+        if self.is_demo_scene || self.config_load_error.is_some() {
+            return;
+        }
+        let candidate = self.build_candidate_config();
+        if self.config_save_state == ConfigSaveState::Applying {
+            let differs_from_in_flight = match &self.pending_config_op {
+                Some(PendingConfigOp::Save(in_flight)) => candidate != **in_flight,
+                _ => self.auto_save_due_at.is_some(),
+            };
+            if differs_from_in_flight {
+                self.auto_save_pending_after_apply = true;
+            }
+            return;
+        }
+        if self.last_failed_candidate.as_ref() == Some(&candidate)
+            && self.auto_save_due_at.is_none()
+        {
+            return;
+        }
+        if self.auto_save_due_at.is_some()
+            || candidate != self.last_observed_candidate
+            || self.reset_to_default_pending
+        {
+            self.save_config();
+        }
+    }
+
+    /// Synchronous best-effort persistence on app quit so valid debounced edits are never lost,
+    /// while strictly refusing to persist candidates that failed backend validation, fail
+    /// network/proxy preflight checks, or were never edited by the user.
+    pub fn flush_pending_auto_save_on_quit(&mut self) {
+        if self.is_demo_scene || self.config_load_error.is_some() {
+            return;
+        }
+        let candidate = self.build_candidate_config();
+        if self.last_failed_candidate.as_ref() == Some(&candidate) {
+            return;
+        }
+        if self.config_save_state == ConfigSaveState::Failed
+            && self.auto_save_due_at.is_none()
+            && candidate == self.last_observed_candidate
+        {
+            return;
+        }
+        let has_in_flight_save = matches!(self.pending_config_op, Some(PendingConfigOp::Save(_)));
+        let needs_save = has_in_flight_save
+            || self.auto_save_due_at.is_some()
+            || candidate != self.last_observed_candidate
+            || self.reset_to_default_pending;
+        if needs_save
+            && candidate.validate().is_ok()
+            && slex_core::http::build_http_client(&candidate.network).is_ok()
+            && ConfigStore::save_atomic(&self.config_path, &candidate).is_ok()
+        {
+            self.config = candidate.clone();
+            self.last_observed_candidate = candidate;
+            self.auto_save_due_at = None;
+            self.auto_save_pending_after_apply = false;
+            self.reset_to_default_pending = false;
+        }
     }
 
     pub fn apply_appearance_theme_idx(&mut self, idx: usize) {
@@ -1899,8 +2007,7 @@ impl SlexAppState {
         });
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.editing_translator_id = Some(id);
-        self.settings_notice =
-            Some("已添加 OpenAI 兼容来源草稿，填写密钥后点击「保存配置」生效".into());
+        self.settings_notice = Some("已添加 OpenAI 兼容来源，填写密钥后将自动保存并生效".into());
     }
 
     pub fn add_deepl_provider(&mut self) {
@@ -1928,7 +2035,7 @@ impl SlexAppState {
         });
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.editing_translator_id = Some(id);
-        self.settings_notice = Some("已添加 DeepL 来源草稿，填写密钥后点击「保存配置」生效".into());
+        self.settings_notice = Some("已添加 DeepL 来源，填写密钥后将自动保存并生效".into());
     }
 
     pub fn delete_draft_provider(&mut self, provider_id: &str) {
@@ -2376,6 +2483,7 @@ impl SlexAppState {
                                 } else {
                                     self.pending_config_op = None;
                                     self.config_save_state = ConfigSaveState::Failed;
+                                    self.mark_config_rollback_failed();
                                     self.settings_notice = Some(format!(
                                         "写入磁盘失败且回滚命令发送失败：{disk_error}"
                                     ));
@@ -2384,23 +2492,66 @@ impl SlexAppState {
                         }
                     }
                     PendingConfigOp::Rollback { disk_error } => {
-                        self.config_save_state = ConfigSaveState::Failed;
-                        self.settings_notice = Some(format!(
-                            "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
-                        ));
+                        self.config_rollback_failed = false;
+                        if !self.reset_to_default_pending
+                            && self.build_candidate_config() == self.config
+                        {
+                            self.config_save_state = ConfigSaveState::Idle;
+                            self.settings_notice = None;
+                            self.last_failed_candidate = None;
+                            self.auto_save_pending_after_apply = false;
+                            self.auto_save_due_at = None;
+                        } else {
+                            self.config_save_state = ConfigSaveState::Failed;
+                            self.settings_notice = Some(format!(
+                                "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
+                            ));
+                            if self.auto_save_pending_after_apply
+                                || self.draft_revision != self.saving_draft_revision
+                            {
+                                self.auto_save_pending_after_apply = false;
+                                if self.auto_save_due_at.is_none() {
+                                    self.auto_save_due_at = Some(self.clock_now + 0.10);
+                                }
+                            }
+                        }
                     }
                 }
                 true
             }
             BackendEvent::ConfigUpdateFailed { error } => {
                 let op = self.pending_config_op.take();
+                let is_rollback = matches!(op, Some(PendingConfigOp::Rollback { .. }));
+                if !is_rollback
+                    && !self.config_rollback_failed
+                    && !self.reset_to_default_pending
+                    && self.build_candidate_config() == self.config
+                {
+                    // User already reverted the draft back to the active config while the failed
+                    // save was in flight: recover cleanly to Idle instead of leaving stale errors.
+                    self.config_save_state = ConfigSaveState::Idle;
+                    self.settings_notice = None;
+                    self.last_failed_candidate = None;
+                    self.auto_save_pending_after_apply = false;
+                    return true;
+                }
                 self.config_save_state = ConfigSaveState::Failed;
+                if is_rollback {
+                    self.mark_config_rollback_failed();
+                }
+                if let Some(PendingConfigOp::Save(failed_cfg)) = &op {
+                    self.last_failed_candidate = Some((**failed_cfg).clone());
+                }
                 self.settings_notice = match op {
                     Some(PendingConfigOp::Rollback { disk_error }) => Some(format!(
                         "写入磁盘失败（{disk_error}），且后端回滚失败：{error}"
                     )),
                     _ => Some(format!("后端配置应用失败，未覆盖磁盘：{error}")),
                 };
+                if self.auto_save_pending_after_apply {
+                    self.auto_save_pending_after_apply = false;
+                    self.auto_save_due_at = Some(self.clock_now + 0.10);
+                }
                 true
             }
         }
@@ -2411,6 +2562,19 @@ impl SlexAppState {
         crate::logging::default_log_dir(&self.config_path)
             .display()
             .to_string()
+    }
+
+    fn mark_config_rollback_failed(&mut self) {
+        self.config_rollback_failed = true;
+        if self.auto_save_pending_after_apply
+            || (self.draft_revision != self.saving_draft_revision
+                && self.build_candidate_config() == self.config)
+        {
+            self.auto_save_pending_after_apply = false;
+            if self.auto_save_due_at.is_none() {
+                self.auto_save_due_at = Some(self.clock_now + 0.10);
+            }
+        }
     }
 
     pub fn poll_tick(&mut self, now: f64) -> bool {
@@ -2450,6 +2614,61 @@ impl SlexAppState {
                 dirty = true;
             }
         }
+
+        // Automatic debounced settings persistence: detects any edit across toggles, dropdowns,
+        // and TextEdit fields without requiring a manual "Save" click.
+        if !self.is_demo_scene && self.config_load_error.is_none() {
+            let candidate = self.build_candidate_config();
+            if candidate != self.last_observed_candidate {
+                self.last_observed_candidate = candidate.clone();
+                self.draft_revision = self.draft_revision.wrapping_add(1);
+                let rollback_in_flight = matches!(
+                    self.pending_config_op,
+                    Some(PendingConfigOp::Rollback { .. })
+                );
+                if candidate == self.config
+                    && !self.reset_to_default_pending
+                    && !self.config_rollback_failed
+                    && !rollback_in_flight
+                {
+                    self.auto_save_due_at = None;
+                    self.auto_save_pending_after_apply = false;
+                    if self.config_save_state == ConfigSaveState::Failed
+                        && self.pending_config_op.is_none()
+                    {
+                        self.config_save_state = ConfigSaveState::Idle;
+                        self.settings_notice = None;
+                        self.last_failed_candidate = None;
+                    }
+                } else {
+                    self.auto_save_due_at = Some(now + AUTO_SAVE_DEBOUNCE_SECS);
+                    if self.config_save_state == ConfigSaveState::Applying {
+                        self.auto_save_pending_after_apply = true;
+                    }
+                }
+                dirty = true;
+            }
+
+            if let Some(due) = self.auto_save_due_at {
+                if self.config_save_state == ConfigSaveState::Applying {
+                    self.auto_save_pending_after_apply = true;
+                } else if now >= due {
+                    self.auto_save_due_at = None;
+                    self.auto_save_pending_after_apply = false;
+                    if self.build_candidate_config() != self.config
+                        || self.reset_to_default_pending
+                        || self.config_rollback_failed
+                    {
+                        self.save_config();
+                    }
+                    dirty = true;
+                } else {
+                    // Keep polling until the short debounce timer expires.
+                    dirty = true;
+                }
+            }
+        }
+
         dirty
     }
 }

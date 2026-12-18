@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use slex_core::LogLevel;
@@ -12,8 +13,11 @@ use tracing_subscriber::{EnvFilter, Registry, reload};
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Number of rotated backup files retained (`slex.log.1` .. `slex.log.5`).
 pub const MAX_ROTATED_FILES: usize = 5;
+/// Backoff size added before retrying rotation if the active log file is temporarily locked.
+const ROTATE_RETRY_BACKOFF_BYTES: u64 = 64 * 1024;
 
 static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+static RUST_LOG_ENV_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Resolves `<data_dir>/logs` from the active `config.toml` path.
 #[must_use]
@@ -29,11 +33,12 @@ pub fn default_log_dir(config_path: &Path) -> PathBuf {
 /// and runtime-reloadable log levels.
 pub fn init_logging(config_path: &Path, initial_level: LogLevel) {
     let log_dir = default_log_dir(config_path);
-    let filter = std::env::var("RUST_LOG")
+    let env_filter = std::env::var("RUST_LOG")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .and_then(|s| EnvFilter::try_new(s).ok())
-        .unwrap_or_else(|| build_env_filter(initial_level));
+        .and_then(|s| EnvFilter::try_new(s).ok());
+    RUST_LOG_ENV_ACTIVE.store(env_filter.is_some(), Ordering::Relaxed);
+    let filter = env_filter.unwrap_or_else(|| build_env_filter(initial_level));
 
     let (filter_layer, handle) = reload::Layer::new(filter);
     let _ = RELOAD_HANDLE.set(handle);
@@ -62,7 +67,11 @@ pub fn init_logging(config_path: &Path, initial_level: LogLevel) {
 }
 
 /// Dynamically updates the active log level at runtime without restarting the app.
+/// Respects an explicit `RUST_LOG` environment override when present.
 pub fn set_log_level(level: LogLevel) {
+    if RUST_LOG_ENV_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(handle) = RELOAD_HANDLE.get() {
         let _ = handle.reload(build_env_filter(level));
     }
@@ -77,6 +86,7 @@ struct RotatingState {
     dir: PathBuf,
     base_name: String,
     max_bytes: u64,
+    next_rotate_threshold: u64,
     max_files: usize,
     current_size: u64,
     file: Option<File>,
@@ -85,6 +95,10 @@ struct RotatingState {
 impl RotatingState {
     fn active_path(&self) -> PathBuf {
         self.dir.join(&self.base_name)
+    }
+
+    fn staging_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.rotating", self.base_name))
     }
 
     fn rotated_path(&self, index: usize) -> PathBuf {
@@ -104,38 +118,76 @@ impl RotatingState {
             .ok_or_else(|| io::Error::other("log file handle missing"))
     }
 
-    fn rotate(&mut self) {
-        if let Some(mut f) = self.file.take() {
-            let _ = f.flush();
-        }
-        if self.max_files == 0 {
-            let _ = fs::remove_file(self.active_path());
-            self.current_size = 0;
-            return;
-        }
-
-        let oldest = self.rotated_path(self.max_files);
-        if oldest.exists() {
-            let _ = fs::remove_file(&oldest);
-        }
-        for idx in (1..self.max_files).rev() {
+    /// Idempotently frees slot `.1` by shifting only up to the first unoccupied archive slot
+    /// (deleting `.max_files` ONLY when every slot `1..=max_files` is occupied), then promotes
+    /// `staging -> .1`. If an intermediate rename fails and is retried later, the already-created
+    /// gap is reused without deleting `.max_files` again.
+    fn promote_staging_to_archives(&self, staging: &Path) -> io::Result<()> {
+        let free_slot = (1..=self.max_files).find(|&idx| !self.rotated_path(idx).exists());
+        let target_limit = if let Some(gap) = free_slot {
+            gap
+        } else {
+            fs::remove_file(self.rotated_path(self.max_files))?;
+            self.max_files
+        };
+        for idx in (1..target_limit).rev() {
             let src = self.rotated_path(idx);
             let dst = self.rotated_path(idx + 1);
             if src.exists() {
-                let _ = fs::rename(&src, &dst);
+                fs::rename(&src, &dst)?;
             }
         }
-        let active = self.active_path();
-        if active.exists() {
-            let _ = fs::rename(&active, self.rotated_path(1));
+        fs::rename(staging, self.rotated_path(1))
+    }
+
+    /// Safely rotates `slex.log` by moving the active file to a staging path FIRST.
+    /// Any leftover staging file from a previously interrupted rotation is promoted first rather
+    /// than deleted; if renaming fails (e.g. locked on Windows), existing archives stay intact.
+    fn rotate(&mut self) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
         }
+        let active = self.active_path();
+        if !active.exists() {
+            self.current_size = 0;
+            self.next_rotate_threshold = self.max_bytes;
+            return Ok(());
+        }
+
+        if self.max_files == 0 {
+            fs::remove_file(&active)?;
+            self.current_size = 0;
+            self.next_rotate_threshold = self.max_bytes;
+            return Ok(());
+        }
+
+        let staging = self.staging_path();
+        // Recover any leftover staging file from a previously failed rotation before starting a new one.
+        if staging.exists() {
+            self.promote_staging_to_archives(&staging)?;
+        }
+
+        // Step 1: Move active log to staging FIRST; if locked, abort before touching archives.
+        fs::rename(&active, &staging)?;
+
+        // Step 2: Shift archives and promote staging -> .1.
+        self.promote_staging_to_archives(&staging)?;
         self.current_size = 0;
+        self.next_rotate_threshold = self.max_bytes;
+        Ok(())
     }
 
     fn write_bytes(&mut self, buf: &[u8]) -> io::Result<usize> {
         let incoming = buf.len() as u64;
-        if self.current_size > 0 && self.current_size.saturating_add(incoming) > self.max_bytes {
-            self.rotate();
+        if self.current_size > 0
+            && self.current_size.saturating_add(incoming) > self.next_rotate_threshold
+            && self.rotate().is_err()
+        {
+            // Back off rotation retries if the active file is temporarily locked externally.
+            self.next_rotate_threshold = self
+                .current_size
+                .saturating_add(incoming)
+                .saturating_add(ROTATE_RETRY_BACKOFF_BYTES);
         }
         let file = self.ensure_open()?;
         let written = file.write(buf)?;
@@ -165,10 +217,12 @@ impl RotatingFileWriter {
         max_files: usize,
     ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        let max_bytes = max_bytes.max(1024);
         let mut st = RotatingState {
             dir,
             base_name: base_name.into(),
-            max_bytes: max_bytes.max(1024),
+            max_bytes,
+            next_rotate_threshold: max_bytes,
             max_files,
             current_size: 0,
             file: None,

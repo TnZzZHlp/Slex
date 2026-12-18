@@ -18,7 +18,8 @@ use crate::windows;
 pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let body_font = typo::body_lg(s.mini_body_font_size());
 
-    // Left Pane — Captured Image Preview (demo fixture in headless scene; real capture state in production)
+    // Left Pane — Captured Image Preview (demo fixture in headless scene; full-bleed image in production)
+    let has_live_preview = !s.is_demo_scene && s.ocr_session.preview_pixels.is_some();
     let preview_card = if s.is_demo_scene {
         col()
             .w_full()
@@ -72,7 +73,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             )
     } else if let Some(pixels) = &s.ocr_session.preview_pixels {
         let (w, h) = s.ocr_session.image_size.unwrap_or((0, 0));
-        let img_el = if s.ocr_session.preview_zoomed {
+        if s.ocr_session.preview_zoomed {
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             let scale = s
                 .ocr_window
@@ -88,6 +89,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                 .key("ocr-preview-zoom-scroll")
                 .w_full()
                 .h_full()
+                .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_xy()
                 .child(
@@ -102,41 +104,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                 .w_full()
                 .h_full()
                 .pixels_fit(pixels, SurfaceFit::Fit)
-        };
-        col()
-            .w_full()
-            .h_full()
-            .radius(8.0)
-            .fill(t.toolbar_bg)
-            .border(1.0, t.border)
-            .clip_rounded(8.0)
-            .child(img_el.grow(1.0).min_h(0.0))
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px(10.0)
-                    .py(5.0)
-                    .fill(t.surface_container)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-                    .child(
-                        text(if s.ocr_session.running {
-                            "正在识别..."
-                        } else if s.ocr_session.preview_zoomed {
-                            "1:1 原图查看"
-                        } else {
-                            "自适应预览"
-                        })
-                        .font(typo::LABEL_SM)
-                        .color(t.text_secondary),
-                    )
-                    .child(
-                        text(format!("{w} × {h}"))
-                            .font(typo::LABEL_SM)
-                            .color(t.text_secondary),
-                    ),
-            )
+        }
     } else if let Some((w, h)) = s.ocr_session.image_size {
         col()
             .w_full()
@@ -144,9 +112,6 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             .py(24.0)
             .center()
             .gap(8.0)
-            .radius(8.0)
-            .fill(t.toolbar_bg)
-            .border(1.0, t.border)
             .child(icon(&icons::IMAGE, 28.0).color(t.text_primary))
             .child(
                 text(format!("已捕获图像 ({w} × {h})"))
@@ -170,9 +135,6 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             .py(24.0)
             .center()
             .gap(8.0)
-            .radius(8.0)
-            .fill(t.toolbar_bg)
-            .border(1.0, t.border)
             .child(icon(&icons::CROP_FREE, 28.0).color(t.text_secondary))
             .child(
                 text("尚未捕获截图")
@@ -188,14 +150,19 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     };
 
     let mut left_pane = col()
+        .key("ocr-left-pane")
         .grow(1.0)
         .min_w(0.0)
-        .px(24.0)
-        .py(24.0)
-        .center()
-        .fill(t.window_bg)
+        .fill(if has_live_preview {
+            t.toolbar_bg
+        } else {
+            t.window_bg
+        })
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
         .child(preview_card);
+    if !has_live_preview {
+        left_pane = left_pane.px(24.0).py(24.0).center();
+    }
     left_pane = if s.is_demo_scene {
         left_pane.min_h(260.0)
     } else {

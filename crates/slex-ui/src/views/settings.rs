@@ -154,28 +154,72 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
         .child(sidebar_footer);
 
     // Right Content Area
-    let save_label = match s.config_save_state {
-        ConfigSaveState::Applying => "应用中...",
-        ConfigSaveState::Saved => "已保存",
-        ConfigSaveState::Idle | ConfigSaveState::Failed => "保存配置",
-    };
-    let save_btn = row()
-        .key("settings-save")
-        .role("button")
-        .label(save_label)
-        .focusable(true)
-        .items_center()
-        .gap(5.0)
-        .px(12.0)
-        .py(6.0)
-        .radius(4.0)
-        .fill(t.primary)
-        .hover_fill(t.primary_hover)
-        .motion(motion::SNAPPY)
-        .on_press(SlexAppState::save_config)
-        .child(text(save_label).font(typo::LABEL_LG).color(t.on_primary));
-
-    let mut header_actions = row().items_center().gap(8.0).child(save_btn);
+    let mut header_actions = row().items_center().gap(8.0);
+    if s.is_demo_scene {
+        let save_label = match s.config_save_state {
+            ConfigSaveState::Applying => "应用中...",
+            ConfigSaveState::Saved => "已保存",
+            ConfigSaveState::Idle | ConfigSaveState::Failed => "保存配置",
+        };
+        let save_btn = row()
+            .key("settings-save")
+            .role("button")
+            .label(save_label)
+            .focusable(true)
+            .items_center()
+            .gap(5.0)
+            .px(12.0)
+            .py(6.0)
+            .radius(4.0)
+            .fill(t.primary)
+            .hover_fill(t.primary_hover)
+            .motion(motion::SNAPPY)
+            .on_press(SlexAppState::save_config)
+            .child(text(save_label).font(typo::LABEL_LG).color(t.on_primary));
+        header_actions = header_actions.child(save_btn);
+    } else if s.config_save_state == ConfigSaveState::Failed {
+        header_actions = header_actions.child(
+            row()
+                .key("settings-save")
+                .role("button")
+                .label("重试保存")
+                .focusable(true)
+                .items_center()
+                .gap(5.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(4.0)
+                .fill(t.error_bg)
+                .border(1.0, t.error.alpha(0.4))
+                .motion(motion::SNAPPY)
+                .on_press(SlexAppState::save_config)
+                .child(text("重试保存").font(typo::LABEL_LG).color(t.error)),
+        );
+    } else {
+        let status_label = if s.config_save_state == ConfigSaveState::Applying {
+            "正在保存..."
+        } else if s.auto_save_due_at.is_some() {
+            "自动保存中..."
+        } else if s.config_save_state == ConfigSaveState::Saved {
+            "已自动保存"
+        } else {
+            "更改自动保存"
+        };
+        header_actions = header_actions.child(
+            row()
+                .key("settings-autosave-status")
+                .items_center()
+                .px(8.0)
+                .py(4.0)
+                .radius(4.0)
+                .fill(t.toolbar_bg)
+                .child(
+                    text(status_label)
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
     if !s.is_demo_scene {
         header_actions = header_actions.child(icon_button_tx(
             "settings-close",
@@ -480,7 +524,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
         .gap(12.0)
         .child(
             text(format!(
-                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可编辑密钥、调整顺序或添加新接口，点击右上角「保存配置」生效。"
+                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可编辑密钥、调整顺序或添加新接口，更改将自动保存并生效。"
             ))
             .font(typo::BODY_MD)
             .color(t.text_secondary)
@@ -1013,7 +1057,7 @@ fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
     let hk_input_preview = shell::format_hotkey_display(&s.hk_input_edit.text);
 
     let global_group = settings_group(
-        "全局热键（修改后点击右上角「保存配置」立即生效）",
+        "全局热键（修改后自动保存并立即生效）",
         vec![
             setting_row(
                 "呼出 / 隐藏翻译小窗",

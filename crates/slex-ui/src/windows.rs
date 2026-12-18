@@ -490,6 +490,7 @@ pub fn build_ocr_window_spec(always_on_top: bool) -> SharedWindowSpec<SlexAppSta
     .min_size(OCR_MIN_SIZE)
     .options(borderless_window_options(always_on_top, OCR_MIN_SIZE))
     .window_backdrop(platform_window_backdrop())
+    .poll(crate::poll)
     .on_key(on_key_ocr)
     .on_close(|s, _| {
         // Guard against a stale close callback clobbering a newly reopened OCR window handle.
@@ -523,8 +524,10 @@ pub fn build_settings_window_spec() -> SharedWindowSpec<SlexAppState> {
     .min_size(SETTINGS_MIN_SIZE)
     .options(borderless_window_options(false, SETTINGS_MIN_SIZE))
     .window_backdrop(platform_window_backdrop())
+    .poll(crate::poll)
     .on_key(on_key_settings)
     .on_close(|s, _| {
+        s.flush_pending_auto_save();
         if s.settings_window
             .as_ref()
             .is_some_and(rune::WindowHandle::is_closed)
