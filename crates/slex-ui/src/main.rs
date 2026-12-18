@@ -59,6 +59,7 @@ fn on_mini_close_request(s: &mut SlexAppState, tx: &mut Tx) -> CloseResponse {
 
 fn on_app_quit(s: &mut SlexAppState, _tx: &mut Tx) {
     s.flush_pending_auto_save_on_quit();
+    s.flush_window_placements_to_disk();
     s.shutdown_desktop_shell();
 }
 
@@ -129,8 +130,11 @@ fn main() {
     rune::ensure_el_hooks();
 
     let config_path = state::default_config_path();
-    let initial_log_level =
-        ConfigStore::load_or_default(&config_path).map_or(LogLevel::Info, |cfg| cfg.ui.log_level);
+    let initial_cfg = ConfigStore::load_or_default(&config_path).ok();
+    let initial_log_level = initial_cfg
+        .as_ref()
+        .map_or(LogLevel::Info, |cfg| cfg.ui.log_level);
+    let saved_mini_placement = initial_cfg.as_ref().and_then(|cfg| cfg.ui.mini_window);
     logging::init_logging(&config_path, initial_log_level);
 
     let is_scene_mode = std::env::args().any(|a| a == "--scene");
@@ -167,12 +171,16 @@ fn main() {
         ))
         .window_backdrop(windows::platform_window_backdrop())
         .on_focus(on_mini_focus)
+        .on_placement(windows::on_placement_mini)
         .on_close_request(on_mini_close_request)
         .on_quit(on_app_quit)
         .on_reopen(on_app_reopen);
 
     // Production launch starts directly in the system tray without popping up a window.
     if !is_scene_mode {
+        if let Some(saved) = saved_mini_placement {
+            app = app.window_placement(windows::to_rune_placement(&saved, windows::MINI_MIN_SIZE));
+        }
         app = app.windowless();
     }
 
@@ -1142,13 +1150,17 @@ mod tests {
             "FRESH_JA_TEXT"
         );
 
-        // OCR view renders real preview element & 1:1 HiDPI zoom renders 16x32 @ 2.0x as 8x16 logical px
+        // OCR view renders real preview element, removes bottom-left image action buttons,
+        // and supports Ctrl+wheel/magnify zoom + left-button drag pan.
         let env = Env {
             system_dark: false,
             scale: 2.0,
         };
         let mut rt = Runtime::new(st, windows::view_ocr_window, (840.0, 460.0), env);
         rt.frame(0.0);
+        assert!(rt.find("ocr-recapture").is_none());
+        assert!(rt.find("ocr-import-image").is_none());
+        assert!(rt.find("ocr-zoom").is_none());
         let left_pane = rt
             .elements()
             .into_iter()
@@ -1167,24 +1179,87 @@ mod tests {
             preview_fit.rect,
             left_pane.rect
         );
-        tap_key(&mut rt, "ocr-zoom");
-        assert!(rt.state.ocr_session.preview_zoomed);
-        assert!(rt.find("ocr-preview-zoom-scroll").is_some());
-        let zoom_img = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("ocr-preview-zoom-img"))
-            .expect("1:1 zoom image node should exist");
+
+        let cx = preview_fit.rect[2].mul_add(0.5, preview_fit.rect[0]);
+        let cy = preview_fit.rect[3].mul_add(0.5, preview_fit.rect[1]);
+        let local_cx = cx - preview_fit.rect[0];
+        let local_cy = cy - preview_fit.rect[1];
+
+        // Plain wheel without Ctrl does not zoom
+        rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).ticks(Some(1.0)).at(cx, cy));
+        rt.frame(1.0 / 60.0);
         assert!(
-            (zoom_img.rect[2] - 8.0).abs() < 0.5,
-            "expected 8.0 logical w, got {}",
-            zoom_img.rect[2]
+            (rt.state.ocr_session.preview_zoom.get() - 1.0).abs() < 1e-4,
+            "plain wheel without Ctrl must not zoom"
+        );
+
+        // Ctrl + wheel / magnify zooms in around cursor in viewport-local coordinates
+        rt.magnify_event(rune::MagnifyEvent::new(0.5).at(cx, cy).wheel(true));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            (rt.state.ocr_session.preview_zoom.get() - 1.5).abs() < 1e-3,
+            "expected zoom 1.5, got {}",
+            rt.state.ocr_session.preview_zoom.get()
+        );
+        let pan_after_zoom = rt.state.ocr_session.preview_pan.get();
+        // Verify anchor invariance: pan + local_anchor * zoom == local_anchor
+        assert!(
+            (local_cx.mul_add(1.5, pan_after_zoom[0]) - local_cx).abs() < 1.0
+                && (local_cy.mul_add(1.5, pan_after_zoom[1]) - local_cy).abs() < 1.0,
+            "zoom must keep cursor anchor fixed: pan={pan_after_zoom:?}, local=({local_cx}, {local_cy})"
+        );
+
+        // Left-button drag pans the image; zooming mid-drag does not cause a jump on next move
+        rt.pointer_down(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(cx + 20.0, cy - 10.0);
+        rt.frame(1.0 / 60.0);
+        let pan_mid_drag = rt.state.ocr_session.preview_pan.get();
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, 120.0)
+                .ticks(Some(1.0))
+                .mods(rune::Mods::CTRL)
+                .at(cx + 20.0, cy - 10.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let pan_after_mid_zoom = rt.state.ocr_session.preview_pan.get();
+        assert!(
+            rt.state.ocr_session.preview_zoom.get() > 1.5,
+            "Ctrl+wheel should zoom further"
+        );
+        rt.pointer_move(cx + 30.0, cy - 20.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(cx + 30.0, cy - 20.0);
+        rt.frame(1.0 / 60.0);
+        let pan_after_drag = rt.state.ocr_session.preview_pan.get();
+        assert!(
+            (pan_mid_drag[0] - (pan_after_zoom[0] + 20.0)).abs() < 1.0
+                && (pan_mid_drag[1] - (pan_after_zoom[1] - 10.0)).abs() < 1.0,
+            "expected initial pan delta (+20, -10), got before={pan_after_zoom:?} mid={pan_mid_drag:?}"
         );
         assert!(
-            (zoom_img.rect[3] - 16.0).abs() < 0.5,
-            "expected 16.0 logical h, got {}",
-            zoom_img.rect[3]
+            (pan_after_drag[0] - (pan_after_mid_zoom[0] + 10.0)).abs() < 1.0
+                && (pan_after_drag[1] - (pan_after_mid_zoom[1] - 10.0)).abs() < 1.0,
+            "drag after mid-drag zoom must continue smoothly (+10, -10), got mid_zoom={pan_after_mid_zoom:?} after={pan_after_drag:?}"
         );
+
+        // Double-click resets zoom and pan
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.05);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.ocr_session.preview_zoom.get() - 1.0).abs() < 1e-4);
+        assert!(rt.state.ocr_session.preview_pan.get()[0].abs() < 1e-4);
+        assert!(rt.state.ocr_session.preview_pan.get()[1].abs() < 1e-4);
+
+        // Popover backdrop closes OCR engines popover on outside click
+        tap_key(&mut rt, "ocr-more-engines");
+        assert!(rt.state.ocr_popover_open);
+        assert!(rt.find("ocr-engines-popover-backdrop").is_some());
+        tap_key(&mut rt, "ocr-engines-popover-backdrop");
+        assert!(!rt.state.ocr_popover_open);
     }
 
     #[test]
@@ -1665,5 +1740,221 @@ mod tests {
                 .auto_copy_result,
             "quit flush must persist an in-flight valid PendingConfigOp::Save"
         );
+    }
+
+    #[test]
+    fn ocr_footer_houses_result_controls_and_lang_dropdown_opens_upward() {
+        let env = rune::Env {
+            scale: 1.0,
+            system_dark: true,
+        };
+        for size in [windows::OCR_DEFAULT_SIZE, windows::OCR_MIN_SIZE] {
+            let (st, _mock) = mock_platform_state("ocr-footer-layout");
+            let mut rt = Runtime::new(st, windows::view_ocr_window, size, env);
+            rt.frame(0.0);
+
+            let right_pane = rt.find("ocr-right-pane").expect("right pane");
+            let engine_tabs = rt.find("ocr-engine-tabs").expect("engine tabs");
+            let lang = rt.find("ocr-lang-select").expect("lang select");
+            let orig = rt.find("ocr-mode-original").expect("original tab");
+            let trans = rt.find("ocr-mode-translated").expect("translated tab");
+            let send = rt
+                .find("ocr-send-to-translator")
+                .expect("send to translator");
+            let copy = rt.find("ocr-copy").expect("copy button");
+            let more = rt.find("ocr-more-engines").expect("more engines");
+
+            // All moved controls sit in the bottom footer row, well below the right pane center
+            // and aligned on the same horizontal centerline as the engine tabs.
+            for pt in [lang, orig, trans, send, copy, more] {
+                assert!(
+                    pt.1 > right_pane.1 && (pt.1 - engine_tabs.1).abs() <= 4.0,
+                    "control should align in bottom footer (size={size:?}): {pt:?} vs engine_tabs={engine_tabs:?}"
+                );
+                assert!(
+                    pt.0 > 0.0 && pt.0 < size.0,
+                    "control should stay inside window width (size={size:?}): {pt:?}"
+                );
+            }
+
+            // Left-to-right monotonic ordering across the footer bar.
+            assert!(engine_tabs.0 < lang.0);
+            assert!(lang.0 < orig.0);
+            assert!(orig.0 < trans.0);
+            assert!(trans.0 < send.0);
+            assert!(send.0 < copy.0);
+            assert!(copy.0 < more.0);
+
+            // Opening language dropdown anchors upward above the footer trigger.
+            tap_key(&mut rt, "ocr-lang-select");
+            let menu = rt
+                .find("ocr-lang-select-menu")
+                .expect("lang dropdown menu");
+            assert!(
+                menu.1 < lang.1,
+                "lang menu must open upward above footer trigger: menu={menu:?}, trigger={lang:?}"
+            );
+            assert!(
+                menu.1 > 0.0 && menu.1 < size.1,
+                "lang menu must remain inside window: {menu:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn borderless_windows_expose_all_eight_drag_resize_edges() {
+        use rune::ResizeEdge;
+
+        type WindowViewFn = fn(&SlexAppState, &mut rune::Cx<SlexAppState>) -> rune::El;
+
+        let env = rune::Env {
+            scale: 1.0,
+            system_dark: true,
+        };
+        let cases: &[(&str, WindowViewFn, (f32, f32))] = &[
+            ("mini", windows::view_mini_window, windows::MINI_DEFAULT_SIZE),
+            ("ocr", windows::view_ocr_window, windows::OCR_DEFAULT_SIZE),
+            (
+                "settings",
+                windows::view_settings_window,
+                windows::SETTINGS_DEFAULT_SIZE,
+            ),
+        ];
+
+        for &(name, view_fn, (w, h)) in cases {
+            let (st, _mock) = mock_platform_state(&format!("resize-edges-{name}"));
+            let mut rt = Runtime::new(st, view_fn, (w, h), env);
+            rt.frame(0.0);
+
+            let probes = [
+                (w * 0.5, 1.0, ResizeEdge::North),
+                (w * 0.5, h - 1.0, ResizeEdge::South),
+                (1.0, h * 0.5, ResizeEdge::West),
+                (w - 1.0, h * 0.5, ResizeEdge::East),
+                (1.0, 1.0, ResizeEdge::NorthWest),
+                (w - 1.0, 1.0, ResizeEdge::NorthEast),
+                (1.0, h - 1.0, ResizeEdge::SouthWest),
+                (w - 1.0, h - 1.0, ResizeEdge::SouthEast),
+            ];
+            for (x, y, expected) in probes {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                assert_eq!(
+                    rt.take_resize_action(),
+                    Some(expected),
+                    "{name} window at ({x}, {y}) should trigger {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn window_placement_persists_roundtrip_and_respects_min_size_and_minimized_guard() {
+        use rune::WindowPlacement;
+        use slex_core::SavedWindowPlacement;
+
+        // 1. Minimized without restore frame must not overwrite saved position.
+        let minimized = WindowPlacement {
+            position: (-32000, -32000),
+            content_size: (0, 0),
+            scale: 1.0,
+            minimized: true,
+            ..Default::default()
+        };
+        assert!(windows::from_rune_placement(&minimized).is_none());
+
+        // 2. Normal placement converts cleanly and clamps to min_size on restore.
+        let normal = WindowPlacement {
+            position: (240, 160),
+            content_position: (240, 160),
+            content_size: (500, 300),
+            scale: 1.5,
+            ..Default::default()
+        };
+        let saved = windows::from_rune_placement(&normal).expect("valid saved placement");
+        assert_eq!(
+            saved,
+            SavedWindowPlacement {
+                x: 240,
+                y: 160,
+                width: 500,
+                height: 300,
+                scale: 1.5,
+                maximized: false,
+            }
+        );
+        let restored = windows::to_rune_placement(&saved, windows::OCR_MIN_SIZE);
+        assert_eq!(restored.position, (240, 160));
+        assert_eq!(restored.content_size, (1050, 540)); // 700*1.5, 360*1.5
+
+        // 3. Debounced placement save writes config.toml without triggering settings auto-save.
+        let (mut st, _mock) = mock_platform_state("placement-persist");
+        let path = st.config_path.clone();
+        let mut tx = rune::Tx::default();
+        assert!(!windows::on_placement_ocr(&mut st, normal, &mut tx));
+        assert!(st.auto_save_due_at.is_none());
+        assert!(st.placement_save_due_at.is_some());
+
+        st.poll_tick(1.0);
+        assert!(st.placement_save_due_at.is_none());
+
+        let reloaded = ConfigStore::load_or_default(&path).expect("reload saved config");
+        assert_eq!(reloaded.ui.ocr_window, Some(saved));
+    }
+
+    #[test]
+    fn global_hotkeys_suppressed_when_foreground_is_fullscreen() {
+        let (mut st, mock) = mock_platform_state("fullscreen-hotkey-guard");
+        mock.set_selection_text(Some("Selected in fullscreen".into()));
+        assert!(st.config.hotkeys.disable_in_fullscreen);
+        assert!(st.disable_hotkeys_in_fullscreen);
+
+        let mut tx = rune::Tx::default();
+
+        // 1. Foreground fullscreen + setting enabled -> all global hotkeys are suppressed.
+        mock.set_foreground_fullscreen(true);
+        st.screen = ActiveScreen::Settings(state::SettingsTab::Shortcuts);
+        st.source_input = TextEdit::new("Initial");
+
+        shell::on_hotkey_toggle_mini(&mut st, &mut tx);
+        assert_eq!(st.screen, ActiveScreen::Settings(state::SettingsTab::Shortcuts));
+
+        shell::on_hotkey_translate_selection(&mut st, &mut tx);
+        assert_eq!(st.source_input.text, "Initial");
+
+        shell::on_hotkey_ocr_translate(&mut st, &mut tx);
+        assert!(matches!(
+            st.capture_lifecycle,
+            state::CaptureLifecycle::Idle
+        ));
+
+        shell::on_hotkey_ocr_silent(&mut st, &mut tx);
+        assert!(matches!(
+            st.capture_lifecycle,
+            state::CaptureLifecycle::Idle
+        ));
+
+        // 2. Setting disabled while still fullscreen -> hotkeys fire immediately without waiting for save.
+        st.disable_hotkeys_in_fullscreen = false;
+
+        shell::on_hotkey_translate_selection(&mut st, &mut tx);
+        assert_eq!(st.source_input.text, "Selected in fullscreen");
+
+        shell::on_hotkey_ocr_translate(&mut st, &mut tx);
+        assert!(st.active_region_capture().is_some());
+        st.cancel_region_capture(&mut tx);
+
+        // 3. Re-enable setting & leave fullscreen -> hotkeys fire normally.
+        st.reset_settings_defaults();
+        assert!(st.disable_hotkeys_in_fullscreen);
+        mock.set_foreground_fullscreen(false);
+        st.source_input = TextEdit::new("Before non-fullscreen");
+
+        shell::on_hotkey_translate_selection(&mut st, &mut tx);
+        assert_eq!(st.source_input.text, "Selected in fullscreen");
+
+        shell::on_hotkey_ocr_silent(&mut st, &mut tx);
+        assert!(st.active_region_capture().is_some());
+        st.cancel_region_capture(&mut tx);
     }
 }

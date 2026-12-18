@@ -4,7 +4,8 @@ use slex_core::{ImageData, OcrBlock, OcrResult};
 
 use crate::error::PlatformResult;
 use crate::traits::{
-    ClipboardAndSelection, NativeOcr, PlatformServices, ScreenCapture, ScreenFrame,
+    ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices, ScreenCapture,
+    ScreenFrame,
 };
 
 #[derive(Debug, Default)]
@@ -14,6 +15,7 @@ struct MockPlatformState {
     selection_text: Option<String>,
     ocr_text: String,
     screen_frame: Option<ScreenFrame>,
+    foreground_fullscreen: bool,
 }
 
 /// Cross-platform in-memory mock implementation of all three OS capabilities.
@@ -38,6 +40,7 @@ impl MockPlatform {
                     origin_y: 0,
                     scale_factor: 1.0,
                 }),
+                foreground_fullscreen: false,
             })),
         }
     }
@@ -58,12 +61,17 @@ impl MockPlatform {
         self.state.lock().unwrap().clipboard_image = img;
     }
 
+    pub fn set_foreground_fullscreen(&self, fullscreen: bool) {
+        self.state.lock().unwrap().foreground_fullscreen = fullscreen;
+    }
+
     pub fn into_services(self) -> PlatformServices {
         let shared = Arc::new(self);
         PlatformServices {
             capture: Arc::clone(&shared) as Arc<dyn ScreenCapture>,
             ocr: Arc::clone(&shared) as Arc<dyn NativeOcr>,
-            clipboard: shared as Arc<dyn ClipboardAndSelection>,
+            clipboard: Arc::clone(&shared) as Arc<dyn ClipboardAndSelection>,
+            fullscreen: shared as Arc<dyn FullscreenDetector>,
         }
     }
 }
@@ -124,5 +132,11 @@ impl ClipboardAndSelection for MockPlatform {
 
     fn capture_selection(&self) -> PlatformResult<Option<String>> {
         Ok(self.state.lock().unwrap().selection_text.clone())
+    }
+}
+
+impl FullscreenDetector for MockPlatform {
+    fn is_foreground_fullscreen(&self) -> bool {
+        self.state.lock().unwrap().foreground_fullscreen
     }
 }

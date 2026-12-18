@@ -299,19 +299,45 @@ fn finish_selection_capture(
     }
 }
 
+fn should_suppress_hotkey(s: &SlexAppState, action: &str) -> bool {
+    if !s.disable_hotkeys_in_fullscreen {
+        return false;
+    }
+    if s.platform.fullscreen.is_foreground_fullscreen() {
+        tracing::debug!(
+            action,
+            "suppressed global hotkey because foreground window is fullscreen"
+        );
+        return true;
+    }
+    false
+}
+
 pub fn on_hotkey_toggle_mini(s: &mut SlexAppState, tx: &mut Tx) {
+    if should_suppress_hotkey(s, "toggle_mini") {
+        return;
+    }
     toggle_or_show_mini_with_token(s, tx, None);
 }
 
 pub fn on_hotkey_translate_selection(s: &mut SlexAppState, tx: &mut Tx) {
+    if should_suppress_hotkey(s, "translate_selection") {
+        return;
+    }
     trigger_selection_capture_async(s, tx);
 }
 
 pub fn on_hotkey_ocr_translate(s: &mut SlexAppState, tx: &mut Tx) {
+    if should_suppress_hotkey(s, "ocr_translate") {
+        return;
+    }
     s.start_region_capture(OcrMode::TranslateAndShow, tx);
 }
 
 pub fn on_hotkey_ocr_silent(s: &mut SlexAppState, tx: &mut Tx) {
+    if should_suppress_hotkey(s, "ocr_silent") {
+        return;
+    }
     s.start_region_capture(OcrMode::SilentCopyToClipboard, tx);
 }
 

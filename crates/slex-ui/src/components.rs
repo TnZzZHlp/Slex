@@ -86,29 +86,58 @@ pub fn copy_button<F>(key: &'static str, copied: bool, t: &SlexTheme, on_press: 
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
+    copy_button_styled(key, copied, false, t, on_press)
+}
+
+/// Elevated copy button for `toolbar_bg` surfaces so it stands out cleanly as the primary action.
+pub fn toolbar_copy_button<F>(key: &'static str, copied: bool, t: &SlexTheme, on_press: F) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
+    copy_button_styled(key, copied, true, t, on_press)
+}
+
+fn copy_button_styled<F>(
+    key: &'static str,
+    copied: bool,
+    on_toolbar: bool,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
     let ic = if copied {
         &icons::CHECK
     } else {
         &icons::CONTENT_COPY
     };
     let label_str = if copied { "已复制" } else { "复制" };
-    row()
+    let mut btn = row()
         .key(key)
         .role("button")
         .label(label_str)
         .focusable(true)
         .items_center()
         .gap(5.0)
-        .px(8.0)
+        .px(if on_toolbar { 10.0 } else { 8.0 })
         .py(4.0)
-        .radius(4.0)
-        .fill(t.toolbar_bg)
+        .radius(if on_toolbar { 6.0 } else { 4.0 })
+        .fill(if on_toolbar {
+            t.active_tab_bg
+        } else {
+            t.toolbar_bg
+        })
         .hover_fill(t.hover_bg)
         .border(1.0, t.border)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_press(s))
         .child(icon(ic, 14.0).color(t.text_primary))
-        .child(text(label_str).font(typo::LABEL_LG).color(t.text_primary))
+        .child(text(label_str).font(typo::LABEL_LG).color(t.text_primary));
+    if on_toolbar {
+        btn = btn.shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2);
+    }
+    btn
 }
 
 /// 40×24 pill toggle switch matching Stitch settings screens.
@@ -181,15 +210,16 @@ where
         )
 }
 
-/// Compact inline select dropdown with explicit trigger label override.
+/// Compact inline select dropdown with explicit trigger label override and menu side.
 #[allow(clippy::too_many_arguments)]
-pub fn select_dropdown_labeled<FT, FC, FS>(
+pub fn select_dropdown_labeled_with_side<FT, FC, FS>(
     key: &'static str,
     trigger_label: &str,
     options: &[&str],
     selected_idx: usize,
     bordered: bool,
     open: bool,
+    side: Side,
     t: &SlexTheme,
     layer: &mut Vec<El>,
     on_toggle: FT,
@@ -243,6 +273,7 @@ where
                 .on_press(move |s: &mut SlexAppState| on_close_backdrop(s)),
         );
 
+        let anchor_offset = if matches!(side, Side::Top) { 8.0 } else { 4.0 };
         let mut menu = col()
             .key(format!("{key}-menu"))
             .min_w(160.0)
@@ -250,10 +281,10 @@ where
             .py(4.0)
             .gap(2.0)
             .radius(8.0)
-            .fill(t.window_bg.alpha(0.96))
+            .fill(t.window_bg.alpha(1.0))
             .border(1.0, t.border)
             .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
-            .anchored(key, Side::Bottom, Align::Start, 4.0)
+            .anchored(key, side, Align::Start, anchor_offset)
             .on_escape(move |s: &mut SlexAppState, _tx: &mut rune::Tx| on_close(s));
 
         for (idx, opt) in options.iter().enumerate() {
@@ -294,6 +325,79 @@ where
     trigger
 }
 
+/// Compact inline select dropdown with explicit trigger label override.
+#[allow(clippy::too_many_arguments)]
+pub fn select_dropdown_labeled<FT, FC, FS>(
+    key: &'static str,
+    trigger_label: &str,
+    options: &[&str],
+    selected_idx: usize,
+    bordered: bool,
+    open: bool,
+    t: &SlexTheme,
+    layer: &mut Vec<El>,
+    on_toggle: FT,
+    on_close: FC,
+    on_select: FS,
+) -> El
+where
+    FT: Fn(&mut SlexAppState) + 'static,
+    FC: Fn(&mut SlexAppState) + Clone + 'static,
+    FS: Fn(&mut SlexAppState, usize) + Clone + 'static,
+{
+    select_dropdown_labeled_with_side(
+        key,
+        trigger_label,
+        options,
+        selected_idx,
+        bordered,
+        open,
+        Side::Bottom,
+        t,
+        layer,
+        on_toggle,
+        on_close,
+        on_select,
+    )
+}
+
+/// Compact inline select dropdown opening on a specific `Side` (e.g. `Side::Top` in bottom footers).
+#[allow(clippy::too_many_arguments)]
+pub fn select_dropdown_with_side<FT, FC, FS>(
+    key: &'static str,
+    options: &'static [&'static str],
+    selected_idx: usize,
+    bordered: bool,
+    open: bool,
+    side: Side,
+    t: &SlexTheme,
+    layer: &mut Vec<El>,
+    on_toggle: FT,
+    on_close: FC,
+    on_select: FS,
+) -> El
+where
+    FT: Fn(&mut SlexAppState) + 'static,
+    FC: Fn(&mut SlexAppState) + Clone + 'static,
+    FS: Fn(&mut SlexAppState, usize) + Clone + 'static,
+{
+    let current = options.get(selected_idx).copied().unwrap_or("");
+    select_dropdown_labeled_with_side(
+        key,
+        current,
+        options,
+        selected_idx,
+        bordered,
+        open,
+        side,
+        t,
+        layer,
+        on_toggle,
+        on_close,
+        on_select,
+    )
+}
+
 /// Compact inline select dropdown (transparent in toolbars, bordered surface in settings).
 #[allow(clippy::too_many_arguments)]
 pub fn select_dropdown<FT, FC, FS>(
@@ -313,14 +417,13 @@ where
     FC: Fn(&mut SlexAppState) + Clone + 'static,
     FS: Fn(&mut SlexAppState, usize) + Clone + 'static,
 {
-    let current = options.get(selected_idx).copied().unwrap_or("");
-    select_dropdown_labeled(
+    select_dropdown_with_side(
         key,
-        current,
         options,
         selected_idx,
         bordered,
         open,
+        Side::Bottom,
         t,
         layer,
         on_toggle,

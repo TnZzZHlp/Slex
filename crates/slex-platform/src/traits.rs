@@ -53,6 +53,14 @@ pub trait ClipboardAndSelection: Send + Sync {
     fn capture_selection(&self) -> PlatformResult<Option<String>>;
 }
 
+/// Capability 4: Foreground fullscreen application detection.
+pub trait FullscreenDetector: Send + Sync {
+    /// Returns `true` when another application currently occupies the foreground in fullscreen
+    /// (e.g. exclusive fullscreen game, borderless fullscreen video/game, or presentation mode).
+    /// Implementations should return `false` for the desktop shell itself and for Slex's own windows.
+    fn is_foreground_fullscreen(&self) -> bool;
+}
+
 /// Bridges a synchronous `NativeOcr` implementation into `slex_core::OcrEngine`
 /// by offloading recognition onto Tokio's blocking thread pool with bounded concurrency (1).
 pub struct NativeOcrAdapter {
@@ -126,6 +134,7 @@ pub struct PlatformServices {
     pub capture: Arc<dyn ScreenCapture>,
     pub ocr: Arc<dyn NativeOcr>,
     pub clipboard: Arc<dyn ClipboardAndSelection>,
+    pub fullscreen: Arc<dyn FullscreenDetector>,
 }
 
 impl PlatformServices {

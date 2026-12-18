@@ -1,13 +1,12 @@
 use rune::tok::motion;
 use rune::{
-    Align, Color, El, ScrollSpec, Side, SurfaceFit, SystemMaterial, Tx, col, el, icon, row, text,
-    text_input,
+    Align, Color, Cursor, Drag, El, MagnifyEvent, Phase, ScrollSpec, Side, SurfaceFit,
+    SystemMaterial, Tx, WheelEvent, col, el, icon, row, text, text_input,
 };
-use slex_core::OcrMode;
 
 use crate::components::{
-    copy_button, icon_button, icon_button_tx, select_dropdown, source_tab_pill, status_banner,
-    v_divider,
+    icon_button, icon_button_tx, select_dropdown_with_side, source_tab_pill, status_banner,
+    toolbar_copy_button, v_divider,
 };
 use crate::icons;
 use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState};
@@ -72,39 +71,62 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                     ),
             )
     } else if let Some(pixels) = &s.ocr_session.preview_pixels {
-        let (w, h) = s.ocr_session.image_size.unwrap_or((0, 0));
-        if s.ocr_session.preview_zoomed {
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let scale = s
-                .ocr_window
-                .as_ref()
-                .and_then(rune::WindowHandle::scale)
-                .map_or(s.ocr_session.preview_scale, |sc| sc as f32)
-                .max(1.0);
-            #[allow(clippy::cast_precision_loss)]
-            let logical_w = ((w as f32) / scale).max(1.0);
-            #[allow(clippy::cast_precision_loss)]
-            let logical_h = ((h as f32) / scale).max(1.0);
-            col()
-                .key("ocr-preview-zoom-scroll")
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .scroll_xy()
-                .child(
-                    el().key("ocr-preview-zoom-img")
-                        .size(logical_w, logical_h)
-                        .min_w(logical_w)
-                        .min_h(logical_h)
-                        .pixels(pixels),
-                )
-        } else {
-            el().key("ocr-preview-fit")
-                .w_full()
-                .h_full()
-                .pixels_fit(pixels, SurfaceFit::Fit)
-        }
+        el().key("ocr-preview-viewport")
+            .w_full()
+            .h_full()
+            .clip_soft(0.0)
+            .cursor(if s.ocr_session.preview_dragging {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            })
+            .on_magnify(|st: &mut SlexAppState, ev: MagnifyEvent, tx: &mut Tx| {
+                if st.ocr_session.zoom_preview_at(1.0 + ev.delta, ev.x, ev.y) {
+                    tx.live_only();
+                }
+                true
+            })
+            .on_wheel(|st: &mut SlexAppState, ev: WheelEvent, tx: &mut Tx| {
+                if !ev.mods.ctrl {
+                    return false;
+                }
+                let factor = ev.ticks.map_or_else(
+                    || 1.0 + (ev.dy / 200.0).clamp(-0.5, 0.5),
+                    |ticks| 1.2_f32.powf(ticks),
+                );
+                if st.ocr_session.zoom_preview_at(factor, ev.x, ev.y) {
+                    tx.live_only();
+                }
+                true
+            })
+            .on_drag(
+                |st: &mut SlexAppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        st.ocr_session.preview_drag_start_pan = st.ocr_session.preview_pan.get();
+                        st.ocr_session.preview_dragging = true;
+                    }
+                    Phase::Move => {
+                        let [sx, sy] = st.ocr_session.preview_drag_start_pan;
+                        st.ocr_session.preview_pan.set([sx + d.dx, sy + d.dy]);
+                        tx.live_only();
+                    }
+                    Phase::Up => {
+                        st.ocr_session.preview_dragging = false;
+                    }
+                },
+            )
+            .on_double_press(|st: &mut SlexAppState| {
+                st.ocr_session.reset_preview_transform();
+            })
+            .child(
+                el().key("ocr-preview-fit")
+                    .w_full()
+                    .h_full()
+                    .origin(0.0, 0.0)
+                    .pixels_fit(pixels, SurfaceFit::Fit)
+                    .live_offset(&s.ocr_session.preview_pan)
+                    .live_scale(&s.ocr_session.preview_zoom),
+            )
     } else if let Some((w, h)) = s.ocr_session.image_size {
         col()
             .w_full()
@@ -122,7 +144,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                 text(if s.ocr_session.running {
                     "正在调用 OCR 引擎识别..."
                 } else {
-                    "可点击左下角按钮重新截图或从剪贴板导入图片"
+                    "使用快捷键截图以重新识别"
                 })
                 .font(typo::BODY_MD)
                 .color(t.text_secondary)
@@ -142,7 +164,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                     .color(t.text_primary),
             )
             .child(
-                text("点击下方「重新截图」或「导入剪贴板图片」开始 OCR 识别")
+                text("使用快捷键截图开始 OCR 识别")
                     .font(typo::BODY_MD)
                     .color(t.text_secondary)
                     .wrap(),
@@ -169,114 +191,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         left_pane.h_full().min_h(0.0)
     };
 
-    // Right Pane — Top Control Bar + Result Area
-    let lang_select = select_dropdown(
-        "ocr-lang-select",
-        OCR_LANG_OPTIONS,
-        s.ocr_lang_idx,
-        false,
-        s.ocr_dropdown == Some("ocr-lang-select"),
-        t,
-        layer,
-        |st| {
-            st.ocr_dropdown = if st.ocr_dropdown == Some("ocr-lang-select") {
-                None
-            } else {
-                Some("ocr-lang-select")
-            };
-        },
-        |st| st.ocr_dropdown = None,
-        |st, idx| {
-            st.select_ocr_lang_and_rerun(idx);
-        },
-    );
-
-    let seg_btn = |key: &'static str, label: &'static str, mode: OcrOutputMode| {
-        let active = s.ocr_mode == mode;
-        let mut b = row()
-            .key(key)
-            .role("tab")
-            .label(label)
-            .focusable(true)
-            .px(8.0)
-            .py(3.0)
-            .radius(4.0)
-            .motion(motion::SNAPPY)
-            .on_press(move |st: &mut SlexAppState| st.ocr_mode = mode);
-        if active {
-            b = b
-                .fill(t.active_tab_bg)
-                .border(1.0, t.border)
-                .child(text(label).font(typo::LABEL_SM).color(t.text_primary));
-        } else {
-            b = b
-                .fill(Color::TRANSPARENT)
-                .hover_fill(t.hover_bg)
-                .child(text(label).font(typo::LABEL_SM).color(t.text_secondary));
-        }
-        b
-    };
-
-    let pin_icon = if s.ocr_pinned {
-        &icons::PUSH_PIN_FILLED
-    } else {
-        &icons::PUSH_PIN
-    };
-
-    let mut right_top_actions = row().items_center().gap(4.0).child(icon_button_tx(
-        "ocr-send-to-translator",
-        &icons::TRANSLATE,
-        16.0,
-        "发送到翻译窗口",
-        false,
-        t,
-        SlexAppState::send_ocr_to_translator,
-    ));
-
-    if s.is_demo_scene {
-        right_top_actions = right_top_actions.child(icon_button(
-            "ocr-pin",
-            pin_icon,
-            16.0,
-            "窗口置顶",
-            s.ocr_pinned,
-            t,
-            SlexAppState::toggle_ocr_pinned,
-        ));
-    }
-
-    let right_top_bar = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .px(16.0)
-        .py(8.0)
-        .fill(t.toolbar_bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(lang_select)
-                .child(v_divider(16.0, t))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(4.0)
-                        .child(seg_btn(
-                            "ocr-mode-original",
-                            "原文",
-                            OcrOutputMode::Original,
-                        ))
-                        .child(seg_btn(
-                            "ocr-mode-translated",
-                            "译文",
-                            OcrOutputMode::Translated,
-                        )),
-                ),
-        )
-        .child(right_top_actions);
-
+    // Right Pane — Clean full-height OCR / Translation Result Area
     let result_content = s.ocr_session.error.as_deref().map_or_else(
         || {
             let raw = s.current_ocr_display_text();
@@ -331,50 +246,19 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         },
     );
 
-    let mut ocr_actions = row().w_full().items_center().justify_end().gap(4.0);
-    if s.is_demo_scene {
-        ocr_actions = ocr_actions.child(icon_button(
-            "ocr-speak",
-            &icons::VOLUME_UP,
-            16.0,
-            "朗读",
-            false,
-            t,
-            |_| {},
-        ));
-    }
-    ocr_actions = ocr_actions.child(copy_button(
-        "ocr-copy",
-        s.ocr_copied_feedback,
-        t,
-        SlexAppState::trigger_copy_ocr,
-    ));
-
-    let mut right_body = col()
-        .w_full()
-        .grow(1.0)
-        .px(16.0)
-        .py(16.0)
-        .justify_between()
-        .gap(12.0)
-        .fill(t.window_bg)
-        .child(result_content)
-        .child(ocr_actions);
-    right_body = if s.is_demo_scene {
-        right_body.min_h(210.0)
-    } else {
-        right_body.min_h(0.0)
-    };
-
     let mut right_pane = col()
+        .key("ocr-right-pane")
         .grow(1.0)
         .min_w(0.0)
+        .px(18.0)
+        .py(16.0)
         .fill(t.window_bg)
-        .child(right_top_bar)
-        .child(right_body);
-    if !s.is_demo_scene {
-        right_pane = right_pane.h_full().min_h(0.0);
-    }
+        .child(result_content);
+    right_pane = if s.is_demo_scene {
+        right_pane.min_h(260.0)
+    } else {
+        right_pane.h_full().min_h(0.0)
+    };
 
     let split_body = row().w_full().child(left_pane).child(right_pane);
 
@@ -383,62 +267,20 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .image_size
         .map_or_else(|| "-- × --".into(), |(w, h)| format!("{w} × {h}"));
 
-    // Bottom Footer Bar
-    let image_tools = row()
-        .items_center()
-        .gap(4.0)
-        .child(icon_button_tx(
-            "ocr-recapture",
-            &icons::CROP_FREE,
-            16.0,
-            "框选截图",
-            false,
-            t,
-            |st, tx| {
-                let mode = if st.ocr_auto_translate {
-                    OcrMode::TranslateAndShow
-                } else {
-                    OcrMode::SilentCopyToClipboard
-                };
-                st.start_region_capture(mode, tx);
-            },
-        ))
-        .child(icon_button(
-            "ocr-import-image",
-            &icons::IMAGE,
-            16.0,
-            "导入剪贴板图片",
-            false,
-            t,
-            SlexAppState::import_clipboard_image_for_ocr,
-        ))
-        .child(icon_button(
-            "ocr-zoom",
-            &icons::ZOOM_IN,
-            16.0,
-            if s.ocr_session.preview_zoomed {
-                "退出 1:1 放大"
-            } else {
-                "1:1 放大查看"
-            },
-            s.ocr_session.preview_zoomed,
-            t,
-            |st| {
-                if st.ocr_session.preview_pixels.is_some() {
-                    st.ocr_session.preview_zoomed = !st.ocr_session.preview_zoomed;
-                } else {
-                    st.ocr_notice = Some("请先截图或导入图片后再放大查看".into());
-                }
-            },
-        ))
-        .child(el().px(4.0).child(v_divider(14.0, t)))
-        .child(
-            text(dims_label)
-                .font(typo::LABEL_SM)
-                .color(t.text_secondary),
-        );
+    let pin_icon = if s.ocr_pinned {
+        &icons::PUSH_PIN_FILLED
+    } else {
+        &icons::PUSH_PIN
+    };
 
-    let mut engine_tabs = row().items_center().gap(4.0).pr(16.0);
+    // Bottom Footer Bar — Left: image dimensions & OCR engines; Right: lang, output mode, & actions
+    let image_tools = row().items_center().child(
+        text(dims_label)
+            .font(typo::LABEL_SM)
+            .color(t.text_secondary),
+    );
+
+    let mut engine_tabs = row().items_center().gap(4.0).pr(8.0);
     let mut prev_group: Option<OcrGroup> = None;
     for (idx, eng) in s.ocr_engines.iter().enumerate() {
         if prev_group == Some(OcrGroup::Local) && eng.group == OcrGroup::Vlm {
@@ -463,6 +305,125 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .clip_soft(0.0)
         .child(engine_tabs);
 
+    let lang_select = select_dropdown_with_side(
+        "ocr-lang-select",
+        OCR_LANG_OPTIONS,
+        s.ocr_lang_idx,
+        false,
+        s.ocr_dropdown == Some("ocr-lang-select"),
+        Side::Top,
+        t,
+        layer,
+        |st| {
+            st.ocr_dropdown = if st.ocr_dropdown == Some("ocr-lang-select") {
+                None
+            } else {
+                Some("ocr-lang-select")
+            };
+        },
+        |st| st.ocr_dropdown = None,
+        |st, idx| {
+            st.select_ocr_lang_and_rerun(idx);
+        },
+    );
+
+    let seg_btn = |key: &'static str, label: &'static str, mode: OcrOutputMode| {
+        let active = s.ocr_mode == mode;
+        let mut b = row()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .focusable(true)
+            .px(8.0)
+            .py(3.0)
+            .radius(4.0)
+            .motion(motion::SNAPPY)
+            .on_press(move |st: &mut SlexAppState| st.ocr_mode = mode);
+        if active {
+            b = b
+                .fill(t.active_tab_bg)
+                .shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2)
+                .child(text(label).font(typo::LABEL_SM).color(t.text_primary));
+        } else {
+            b = b
+                .fill(Color::TRANSPARENT)
+                .hover_fill(t.hover_bg)
+                .child(text(label).font(typo::LABEL_SM).color(t.text_secondary));
+        }
+        b
+    };
+
+    let mode_segmented = row()
+        .items_center()
+        .gap(2.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(6.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .child(seg_btn(
+            "ocr-mode-original",
+            "原文",
+            OcrOutputMode::Original,
+        ))
+        .child(seg_btn(
+            "ocr-mode-translated",
+            "译文",
+            OcrOutputMode::Translated,
+        ));
+
+    let mut output_actions = row().items_center().gap(4.0).child(icon_button_tx(
+        "ocr-send-to-translator",
+        &icons::TRANSLATE,
+        16.0,
+        "发送到翻译窗口",
+        false,
+        t,
+        SlexAppState::send_ocr_to_translator,
+    ));
+
+    if s.is_demo_scene {
+        output_actions = output_actions
+            .child(icon_button(
+                "ocr-speak",
+                &icons::VOLUME_UP,
+                16.0,
+                "朗读",
+                false,
+                t,
+                |_| {},
+            ))
+            .child(icon_button(
+                "ocr-pin",
+                pin_icon,
+                16.0,
+                "窗口置顶",
+                s.ocr_pinned,
+                t,
+                SlexAppState::toggle_ocr_pinned,
+            ));
+    }
+
+    output_actions = output_actions.child(toolbar_copy_button(
+        "ocr-copy",
+        s.ocr_copied_feedback,
+        t,
+        SlexAppState::trigger_copy_ocr,
+    ));
+
+    let result_controls = row()
+        .items_center()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(lang_select)
+                .child(mode_segmented),
+        )
+        .child(v_divider(14.0, t))
+        .child(output_actions);
+
     let more_btn = icon_button(
         "ocr-more-engines",
         &icons::MORE_HORIZ,
@@ -474,20 +435,29 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     );
 
     if s.ocr_popover_open {
+        layer.push(
+            el().key("ocr-engines-popover-backdrop")
+                .w_full()
+                .h_full()
+                .anchored_backdrop("ocr-more-engines")
+                .on_press(|st: &mut SlexAppState| st.ocr_popover_open = false),
+        );
         layer.push(build_ocr_engines_popover(s, t));
     }
 
     let footer = row()
         .w_full()
         .items_center()
-        .gap(12.0)
-        .px(16.0)
+        .gap(8.0)
+        .px(12.0)
         .py(8.0)
         .fill(t.toolbar_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
         .child(image_tools)
         .child(v_divider(16.0, t))
         .child(engine_scroll)
+        .child(v_divider(16.0, t))
+        .child(result_controls)
         .child(v_divider(16.0, t))
         .child(more_btn);
 
@@ -723,7 +693,7 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .py(8.0)
         .gap(8.0)
         .radius(12.0)
-        .fill(t.window_bg)
+        .fill(t.window_bg.alpha(1.0))
         .border(1.0, t.border)
         .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
         .anchored("ocr-more-engines", Side::Top, Align::End, 8.0)

@@ -2183,6 +2183,7 @@ name = "slex-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "core-foundation",
  "core-graphics",
  "objc2",
  "objc2-app-kit",

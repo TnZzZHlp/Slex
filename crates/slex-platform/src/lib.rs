@@ -11,8 +11,8 @@ mod windows;
 pub use error::{PlatformError, PlatformResult};
 pub use mock::MockPlatform;
 pub use traits::{
-    ClipboardAndSelection, NativeOcr, NativeOcrAdapter, PlatformServices, ScreenCapture,
-    ScreenFrame,
+    ClipboardAndSelection, FullscreenDetector, NativeOcr, NativeOcrAdapter, PlatformServices,
+    ScreenCapture, ScreenFrame,
 };
 
 /// Returns the native `PlatformServices` for the current operating system,

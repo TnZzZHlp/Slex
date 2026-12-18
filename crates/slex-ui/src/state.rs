@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rune::{AppHandle, ColorScheme, Pixels, TextEdit, Tray, Tx, WindowHandle};
+use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    LogLevel, OcrMode, OperationSlot, ProxyMode, Rect, RequestId, ThemePreference, TriggerSource,
+    LogLevel, OcrMode, OperationSlot, ProxyMode, Rect, RequestId, SavedWindowPlacement,
+    ThemePreference, TriggerSource,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -13,6 +14,14 @@ use crate::shell::{self, RegisteredHotkeys, ShellLifecycle};
 use crate::windows;
 
 const AUTO_SAVE_DEBOUNCE_SECS: f64 = 0.40;
+const PLACEMENT_SAVE_DEBOUNCE_SECS: f64 = 0.50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSlot {
+    Mini,
+    Ocr,
+    Settings,
+}
 
 pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
     (Language::Auto, "自动检测"),
@@ -435,7 +444,7 @@ pub enum CaptureLifecycle {
     Selecting(RegionCaptureState),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct OcrSession {
     pub request_id: Option<RequestId>,
     pub target_engine_idx: usize,
@@ -444,9 +453,69 @@ pub struct OcrSession {
     pub last_image: Option<ImageData>,
     pub preview_pixels: Option<Pixels>,
     pub preview_scale: f32,
-    pub preview_zoomed: bool,
+    pub preview_zoom: Live<f32>,
+    pub preview_pan: Live<[f32; 2]>,
+    pub preview_dragging: bool,
+    pub preview_drag_start_pan: [f32; 2],
     pub running: bool,
     pub error: Option<String>,
+}
+
+impl Default for OcrSession {
+    fn default() -> Self {
+        Self {
+            request_id: None,
+            target_engine_idx: 0,
+            translation_provider_id: None,
+            image_size: None,
+            last_image: None,
+            preview_pixels: None,
+            preview_scale: 1.0,
+            preview_zoom: Live::new(1.0),
+            preview_pan: Live::new([0.0, 0.0]),
+            preview_dragging: false,
+            preview_drag_start_pan: [0.0, 0.0],
+            running: false,
+            error: None,
+        }
+    }
+}
+
+impl OcrSession {
+    pub const PREVIEW_MIN_ZOOM: f32 = 0.5;
+    pub const PREVIEW_MAX_ZOOM: f32 = 8.0;
+
+    pub fn reset_preview_transform(&mut self) {
+        self.preview_zoom.set(1.0);
+        self.preview_pan.set([0.0, 0.0]);
+        self.preview_dragging = false;
+        self.preview_drag_start_pan = [0.0, 0.0];
+    }
+
+    /// Scales the OCR preview by `factor` around viewport point `(anchor_x, anchor_y)`.
+    /// Also shifts `preview_drag_start_pan` if a drag is currently active so panning stays smooth.
+    /// Returns `true` if the zoom level changed.
+    pub fn zoom_preview_at(&mut self, factor: f32, anchor_x: f32, anchor_y: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let old_zoom = self.preview_zoom.get();
+        let new_zoom = (old_zoom * factor).clamp(Self::PREVIEW_MIN_ZOOM, Self::PREVIEW_MAX_ZOOM);
+        if (new_zoom - old_zoom).abs() <= f32::EPSILON {
+            return false;
+        }
+        let ratio = new_zoom / old_zoom;
+        let [old_x, old_y] = self.preview_pan.get();
+        let new_x = (anchor_x - old_x).mul_add(-ratio, anchor_x);
+        let new_y = (anchor_y - old_y).mul_add(-ratio, anchor_y);
+        self.preview_zoom.set(new_zoom);
+        self.preview_pan.set([new_x, new_y]);
+        if self.preview_dragging {
+            self.preview_drag_start_pan[0] += new_x - old_x;
+            self.preview_drag_start_pan[1] += new_y - old_y;
+        }
+        true
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -534,6 +603,7 @@ pub struct SlexAppState {
     pub hk_selection_edit: TextEdit,
     pub hk_ocr_edit: TextEdit,
     pub hk_ocr_silent_edit: TextEdit,
+    pub disable_hotkeys_in_fullscreen: bool,
     pub appearance_theme_idx: usize,
     pub default_window_pinned: bool,
     pub font_size_idx: usize,
@@ -543,6 +613,12 @@ pub struct SlexAppState {
     pub ui_font_dirty: bool,
     pub ui_width_dirty: bool,
     pub ui_opacity_dirty: bool,
+
+    // Persisted window placements (position & size per window)
+    pub saved_mini_placement: Option<SavedWindowPlacement>,
+    pub saved_ocr_placement: Option<SavedWindowPlacement>,
+    pub saved_settings_placement: Option<SavedWindowPlacement>,
+    pub placement_save_due_at: Option<f64>,
 
     // Backend, platform & persistence
     pub config: AppConfig,
@@ -630,6 +706,7 @@ impl SlexAppState {
         let hk_selection_edit = TextEdit::new(&config.hotkeys.translate_selection);
         let hk_ocr_edit = TextEdit::new(&config.hotkeys.ocr_translate);
         let hk_ocr_silent_edit = TextEdit::new(&config.hotkeys.ocr_silent_copy);
+        let disable_hotkeys_in_fullscreen = config.hotkeys.disable_in_fullscreen;
 
         let mut st = Self {
             screen: ActiveScreen::TranslatorMini,
@@ -708,6 +785,7 @@ impl SlexAppState {
             hk_selection_edit,
             hk_ocr_edit,
             hk_ocr_silent_edit,
+            disable_hotkeys_in_fullscreen,
             appearance_theme_idx,
             default_window_pinned,
             font_size_idx,
@@ -717,6 +795,11 @@ impl SlexAppState {
             ui_font_dirty: false,
             ui_width_dirty: false,
             ui_opacity_dirty: false,
+
+            saved_mini_placement: config.ui.mini_window,
+            saved_ocr_placement: config.ui.ocr_window,
+            saved_settings_placement: config.ui.settings_window,
+            placement_save_due_at: None,
 
             last_observed_candidate: config.clone(),
             last_failed_candidate: None,
@@ -760,16 +843,8 @@ impl SlexAppState {
         self.ocr_engines = demo_ocr_engines();
         self.active_ocr_engine_idx = 0;
         self.ocr_session = OcrSession {
-            request_id: None,
-            target_engine_idx: 0,
-            translation_provider_id: None,
             image_size: Some((842, 236)),
-            last_image: None,
-            preview_pixels: None,
-            preview_scale: 1.0,
-            preview_zoomed: false,
-            running: false,
-            error: None,
+            ..OcrSession::default()
         };
     }
 
@@ -1459,9 +1534,11 @@ impl SlexAppState {
             };
             let existing_preview = self.ocr_session.preview_pixels.clone();
             let existing_scale = self.ocr_session.preview_scale.max(1.0);
-            let existing_zoomed = self.ocr_session.preview_zoomed;
+            let existing_zoom = self.ocr_session.preview_zoom.get();
+            let existing_pan = self.ocr_session.preview_pan.get();
             self.run_ocr_with_image_and_scale(img, mode, existing_scale, existing_preview);
-            self.ocr_session.preview_zoomed = existing_zoomed;
+            self.ocr_session.preview_zoom.set(existing_zoom);
+            self.ocr_session.preview_pan.set(existing_pan);
         }
     }
 
@@ -1471,6 +1548,7 @@ impl SlexAppState {
             .and_then(|opt| opt.map(str::to_string))
     }
 
+    #[cfg(test)]
     pub fn import_clipboard_image_for_ocr(&mut self) {
         match self.platform.clipboard.read_image() {
             Ok(Some(img)) => {
@@ -1489,6 +1567,7 @@ impl SlexAppState {
         }
     }
 
+    #[cfg(test)]
     pub fn run_ocr_with_image(&mut self, image: ImageData) {
         let mode = if self.ocr_auto_translate {
             OcrMode::TranslateAndShow
@@ -1498,6 +1577,7 @@ impl SlexAppState {
         self.run_ocr_with_image_mode(image, mode);
     }
 
+    #[cfg(test)]
     pub fn run_ocr_with_image_mode(&mut self, image: ImageData, mode: OcrMode) {
         self.run_ocr_with_image_and_scale(image, mode, 1.0, None);
     }
@@ -1516,16 +1596,13 @@ impl SlexAppState {
             .unwrap_or_else(|| Pixels::from_rgba(dims.0, dims.1, image.rgba().to_vec()));
         let lang_hint = self.current_ocr_language_hint();
         self.ocr_session = OcrSession {
-            request_id: None,
             target_engine_idx: self.active_ocr_engine_idx,
-            translation_provider_id: None,
             image_size: Some(dims),
             last_image: Some(image.clone()),
             preview_pixels: Some(preview_pixels),
             preview_scale: preview_scale.max(1.0),
-            preview_zoomed: false,
             running: true,
-            error: None,
+            ..OcrSession::default()
         };
         if let Some(eng) = self.ocr_engines.get_mut(self.active_ocr_engine_idx) {
             eng.recognized_text.clear();
@@ -1714,7 +1791,10 @@ impl SlexAppState {
             self.active_ocr_engine_idx = 0;
         }
 
-        let hotkeys_changed = candidate.hotkeys != self.config.hotkeys;
+        let hotkeys_changed = candidate.hotkeys.translate_input != self.config.hotkeys.translate_input
+            || candidate.hotkeys.translate_selection != self.config.hotkeys.translate_selection
+            || candidate.hotkeys.ocr_translate != self.config.hotkeys.ocr_translate
+            || candidate.hotkeys.ocr_silent_copy != self.config.hotkeys.ocr_silent_copy;
         let log_level_changed = candidate.ui.log_level != self.config.ui.log_level;
         // Only resync draft_translators and clear dirty flags if the user did not make newer edits
         // while `Applying` was in flight.
@@ -1801,6 +1881,7 @@ impl SlexAppState {
         self.hk_selection_edit = TextEdit::new(&defaults.hotkeys.translate_selection);
         self.hk_ocr_edit = TextEdit::new(&defaults.hotkeys.ocr_translate);
         self.hk_ocr_silent_edit = TextEdit::new(&defaults.hotkeys.ocr_silent_copy);
+        self.disable_hotkeys_in_fullscreen = defaults.hotkeys.disable_in_fullscreen;
         self.appearance_theme_idx = 0;
         self.theme_mode = ThemeMode::System;
         self.sync_color_scheme();
@@ -2130,6 +2211,7 @@ impl SlexAppState {
         cfg.hotkeys.translate_selection = self.hk_selection_edit.text.trim().to_string();
         cfg.hotkeys.ocr_translate = self.hk_ocr_edit.text.trim().to_string();
         cfg.hotkeys.ocr_silent_copy = self.hk_ocr_silent_edit.text.trim().to_string();
+        cfg.hotkeys.disable_in_fullscreen = self.disable_hotkeys_in_fullscreen;
 
         cfg.ui.theme = match self.appearance_theme_idx {
             1 => ThemePreference::Light,
@@ -2149,7 +2231,73 @@ impl SlexAppState {
         cfg.ui.auto_copy_result = self.auto_copy_result;
         cfg.ui.auto_hide_on_blur = self.auto_hide_on_blur;
         cfg.ui.log_level = idx_to_log_level(self.log_level_idx);
+        cfg.ui.mini_window = self.saved_mini_placement;
+        cfg.ui.ocr_window = self.saved_ocr_placement;
+        cfg.ui.settings_window = self.saved_settings_placement;
         cfg
+    }
+
+    /// Records a window's latest desktop position/size in memory and schedules a debounced
+    /// disk write without triggering a backend config reload or UI redraw.
+    pub fn record_window_placement(
+        &mut self,
+        slot: WindowSlot,
+        saved: SavedWindowPlacement,
+        tx: &mut Tx,
+    ) {
+        if self.is_demo_scene {
+            return;
+        }
+        let target = match slot {
+            WindowSlot::Mini => &mut self.saved_mini_placement,
+            WindowSlot::Ocr => &mut self.saved_ocr_placement,
+            WindowSlot::Settings => &mut self.saved_settings_placement,
+        };
+        if *target == Some(saved) {
+            return;
+        }
+        *target = Some(saved);
+        match slot {
+            WindowSlot::Mini => {
+                self.config.ui.mini_window = Some(saved);
+                self.last_observed_candidate.ui.mini_window = Some(saved);
+            }
+            WindowSlot::Ocr => {
+                self.config.ui.ocr_window = Some(saved);
+                self.last_observed_candidate.ui.ocr_window = Some(saved);
+            }
+            WindowSlot::Settings => {
+                self.config.ui.settings_window = Some(saved);
+                self.last_observed_candidate.ui.settings_window = Some(saved);
+            }
+        }
+        if self.config_load_error.is_none() {
+            self.placement_save_due_at = Some(self.clock_now + PLACEMENT_SAVE_DEBOUNCE_SECS);
+            tx.wake_after(Duration::from_millis(550));
+        }
+    }
+
+    /// Writes pending window placement changes atomically to `config.toml` without disturbing
+    /// unsaved Settings drafts or overwriting a corrupt config file.
+    pub fn flush_window_placements_to_disk(&mut self) {
+        if self.is_demo_scene || self.config_load_error.is_some() {
+            self.placement_save_due_at = None;
+            return;
+        }
+        if self.placement_save_due_at.is_none() {
+            return;
+        }
+        if matches!(self.pending_config_op, Some(PendingConfigOp::Save(_))) {
+            return;
+        }
+        self.config.ui.mini_window = self.saved_mini_placement;
+        self.config.ui.ocr_window = self.saved_ocr_placement;
+        self.config.ui.settings_window = self.saved_settings_placement;
+        if self.config.validate().is_ok()
+            && ConfigStore::save_atomic(&self.config_path, &self.config).is_ok()
+        {
+            self.placement_save_due_at = None;
+        }
     }
 
     pub fn apply_backend_event(&mut self, ev: BackendEvent) -> bool {
@@ -2666,6 +2814,12 @@ impl SlexAppState {
                     // Keep polling until the short debounce timer expires.
                     dirty = true;
                 }
+            }
+
+            if let Some(due) = self.placement_save_due_at
+                && now >= due
+            {
+                self.flush_window_placements_to_disk();
             }
         }
 

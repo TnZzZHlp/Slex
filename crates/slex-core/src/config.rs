@@ -368,6 +368,9 @@ pub struct HotkeyConfig {
     pub ocr_translate: String,
     #[serde(default = "default_hk_ocr_silent")]
     pub ocr_silent_copy: String,
+    /// When enabled, global hotkeys are ignored while another foreground application is fullscreen.
+    #[serde(default = "default_enabled")]
+    pub disable_in_fullscreen: bool,
 }
 
 fn default_hk_input() -> String {
@@ -393,6 +396,7 @@ impl Default for HotkeyConfig {
             translate_selection: default_hk_selection(),
             ocr_translate: default_hk_ocr(),
             ocr_silent_copy: default_hk_ocr_silent(),
+            disable_in_fullscreen: true,
         }
     }
 }
@@ -432,7 +436,25 @@ pub enum ThemePreference {
     Dark,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted desktop window position and size (in native physical pixels + display scale,
+/// matching Rune's `WindowPlacement` coordinate space).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_window_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+const fn default_window_scale() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiConfig {
     #[serde(default)]
     pub theme: ThemePreference,
@@ -450,6 +472,12 @@ pub struct UiConfig {
     pub window_opacity_pct: u8,
     #[serde(default)]
     pub log_level: LogLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_window: Option<SavedWindowPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_window: Option<SavedWindowPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_window: Option<SavedWindowPlacement>,
 }
 
 const fn default_ui_font_size() -> u16 {
@@ -475,6 +503,9 @@ impl Default for UiConfig {
             auto_hide_on_blur: true,
             window_opacity_pct: default_ui_opacity_pct(),
             log_level: LogLevel::Info,
+            mini_window: None,
+            ocr_window: None,
+            settings_window: None,
         }
     }
 }
@@ -575,5 +606,26 @@ mod tests {
         cfg.translators.push(cfg.translators[0].clone());
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate translator id"));
+    }
+
+    #[test]
+    fn hotkey_disable_in_fullscreen_defaults_and_persists() {
+        let legacy: AppConfig = toml::from_str(
+            r#"
+[hotkeys]
+translate_input = "Alt+Q"
+"#,
+        )
+        .unwrap();
+        assert!(legacy.hotkeys.disable_in_fullscreen);
+        assert_eq!(legacy.hotkeys.translate_input, "Alt+Q");
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.hotkeys.disable_in_fullscreen = false;
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+        let loaded = ConfigStore::load_or_default(&path).unwrap();
+        assert!(!loaded.hotkeys.disable_in_fullscreen);
     }
 }

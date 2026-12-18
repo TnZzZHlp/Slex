@@ -1131,6 +1131,18 @@ fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                     .child(kbd_pill(&hk_ocr_silent_preview, t)),
                 t,
             ),
+            setting_row(
+                "全屏时禁用全局热键",
+                Some("检测到前台应用处于全屏状态（如游戏、全屏视频或演示）时不触发全局快捷键"),
+                toggle_switch(
+                    "set-hk-disable-fullscreen",
+                    "全屏时禁用全局热键",
+                    s.disable_hotkeys_in_fullscreen,
+                    t,
+                    |st| st.disable_hotkeys_in_fullscreen = !st.disable_hotkeys_in_fullscreen,
+                ),
+                t,
+            ),
         ],
         t,
     );

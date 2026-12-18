@@ -401,6 +401,13 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
     );
 
     if s.sources_popover_open {
+        layer.push(
+            el().key("mini-sources-popover-backdrop")
+                .w_full()
+                .h_full()
+                .anchored_backdrop("mini-more-sources")
+                .on_press(|st: &mut SlexAppState| st.sources_popover_open = false),
+        );
         layer.push(build_sources_popover(s, t));
     }
 
@@ -672,7 +679,7 @@ fn build_sources_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .py(8.0)
         .gap(8.0)
         .radius(12.0)
-        .fill(t.window_bg)
+        .fill(t.window_bg.alpha(1.0))
         .border(1.0, t.border)
         .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
         .anchored("mini-more-sources", Side::Top, Align::End, 8.0)

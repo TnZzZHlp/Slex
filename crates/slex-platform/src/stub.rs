@@ -2,7 +2,8 @@ use slex_core::{ImageData, OcrResult};
 
 use crate::error::{PlatformError, PlatformResult};
 use crate::traits::{
-    ClipboardAndSelection, NativeOcr, PlatformServices, ScreenCapture, ScreenFrame,
+    ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices, ScreenCapture,
+    ScreenFrame,
 };
 use std::sync::Arc;
 
@@ -51,11 +52,18 @@ impl ClipboardAndSelection for StubPlatform {
     }
 }
 
+impl FullscreenDetector for StubPlatform {
+    fn is_foreground_fullscreen(&self) -> bool {
+        false
+    }
+}
+
 pub fn stub_services() -> PlatformServices {
     let stub = Arc::new(StubPlatform);
     PlatformServices {
         capture: Arc::clone(&stub) as Arc<dyn ScreenCapture>,
         ocr: Arc::clone(&stub) as Arc<dyn NativeOcr>,
-        clipboard: stub as Arc<dyn ClipboardAndSelection>,
+        clipboard: Arc::clone(&stub) as Arc<dyn ClipboardAndSelection>,
+        fullscreen: stub as Arc<dyn FullscreenDetector>,
     }
 }

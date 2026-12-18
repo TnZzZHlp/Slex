@@ -1,10 +1,10 @@
 use rune::{
-    Color, Cx, Drag, El, Key, KeyEvent, Phase, SharedWindowSpec, SurfaceFit, Tx, WindowBackdrop,
-    WindowOptions, col, el, row, text,
+    Color, Cx, Drag, El, Key, KeyEvent, Phase, ResizeEdge, SharedWindowSpec, SurfaceFit, Tx,
+    WindowBackdrop, WindowOptions, WindowPlacement, col, el, row, text,
 };
-use slex_core::Rect;
+use slex_core::{Rect, SavedWindowPlacement};
 
-use crate::state::{ActiveScreen, NoticeTarget, SettingsTab, SlexAppState};
+use crate::state::{ActiveScreen, NoticeTarget, SettingsTab, SlexAppState, WindowSlot};
 use crate::theme::SlexTheme;
 use crate::views::ocr_panel::view_ocr_panel;
 use crate::views::settings::view_settings;
@@ -19,7 +19,7 @@ pub const MINI_DEFAULT_SIZE: (f32, f32) = (600.0, 420.0);
 pub const MINI_MIN_SIZE: (f32, f32) = (460.0, 320.0);
 
 pub const OCR_DEFAULT_SIZE: (f32, f32) = (840.0, 460.0);
-pub const OCR_MIN_SIZE: (f32, f32) = (640.0, 360.0);
+pub const OCR_MIN_SIZE: (f32, f32) = (700.0, 360.0);
 
 pub const SETTINGS_DEFAULT_SIZE: (f32, f32) = (920.0, 620.0);
 pub const SETTINGS_MIN_SIZE: (f32, f32) = (760.0, 520.0);
@@ -56,10 +56,141 @@ pub fn borderless_window_options(always_on_top: bool, min_size: (f32, f32)) -> W
         .macos(|m| m.shadow(true))
 }
 
+/// Converts a live Rune `WindowPlacement` into a persisted `SavedWindowPlacement`.
+/// Returns `None` when the window is minimized without a valid restore frame or has zero size.
+pub fn from_rune_placement(p: &WindowPlacement) -> Option<SavedWindowPlacement> {
+    let (pos, size) = if p.maximized || p.minimized {
+        p.restore?
+    } else {
+        (p.position, p.content_size)
+    };
+    if size.0 == 0 || size.1 == 0 {
+        return None;
+    }
+    let scale = if p.scale.is_finite() && p.scale > 0.0 {
+        p.scale
+    } else {
+        1.0
+    };
+    Some(SavedWindowPlacement {
+        x: pos.0,
+        y: pos.1,
+        width: size.0,
+        height: size.1,
+        scale,
+        maximized: p.maximized,
+    })
+}
+
+/// Converts a persisted `SavedWindowPlacement` back into a Rune `WindowPlacement`,
+/// clamping the restored size to at least `min_logical` at the saved display scale.
+pub fn to_rune_placement(
+    saved: &SavedWindowPlacement,
+    min_logical: (f32, f32),
+) -> WindowPlacement {
+    let scale = if saved.scale.is_finite() && saved.scale > 0.0 {
+        saved.scale
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_w = (f64::from(min_logical.0) * scale).ceil().max(1.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_h = (f64::from(min_logical.1) * scale).ceil().max(1.0) as u32;
+    let width = saved.width.max(min_w);
+    let height = saved.height.max(min_h);
+    WindowPlacement {
+        position: (saved.x, saved.y),
+        content_position: (saved.x, saved.y),
+        content_size: (width, height),
+        scale,
+        maximized: saved.maximized,
+        minimized: false,
+        full_screen: false,
+        restore: saved
+            .maximized
+            .then_some(((saved.x, saved.y), (width, height))),
+        display: None,
+        work_area: None,
+    }
+}
+
+pub fn on_placement_mini(s: &mut SlexAppState, p: WindowPlacement, tx: &mut Tx) -> bool {
+    if let Some(saved) = from_rune_placement(&p) {
+        s.record_window_placement(WindowSlot::Mini, saved, tx);
+    }
+    false
+}
+
+pub fn on_placement_ocr(s: &mut SlexAppState, p: WindowPlacement, tx: &mut Tx) -> bool {
+    if let Some(saved) = from_rune_placement(&p) {
+        s.record_window_placement(WindowSlot::Ocr, saved, tx);
+    }
+    false
+}
+
+pub fn on_placement_settings(s: &mut SlexAppState, p: WindowPlacement, tx: &mut Tx) -> bool {
+    if let Some(saved) = from_rune_placement(&p) {
+        s.record_window_placement(WindowSlot::Settings, saved, tx);
+    }
+    false
+}
+
+/// Invisible perimeter hit bands (4 sides + 4 corner L-arms) enabling OS-native border drag
+/// resizing (width, height, and diagonals) on borderless windows.
+fn window_resize_handles() -> El {
+    const EDGE: f32 = 5.0;
+    const TOP_EDGE: f32 = 4.0;
+    const CORNER: f32 = 12.0;
+
+    let near = Some(0.0);
+    let inset = Some(CORNER);
+
+    let band = |key: &'static str,
+                edge: ResizeEdge,
+                [left, top, right, bottom]: [Option<f32>; 4],
+                (w, h): (Option<f32>, Option<f32>)| {
+        let mut part = el()
+            .key(key)
+            .pin(left, top, right, bottom)
+            .window_resize(edge)
+            .a11y_hidden();
+        if let Some(w) = w {
+            part = part.w(w);
+        }
+        if let Some(h) = h {
+            part = part.h(h);
+        }
+        part
+    };
+
+    el().key("window-resize-edges")
+        .pin(near, near, near, near)
+        .children([
+            // 4 edges
+            band("resize-n", ResizeEdge::North, [inset, near, inset, None], (None, Some(TOP_EDGE))),
+            band("resize-s", ResizeEdge::South, [inset, None, inset, near], (None, Some(EDGE))),
+            band("resize-w", ResizeEdge::West, [near, inset, None, inset], (Some(EDGE), None)),
+            band("resize-e", ResizeEdge::East, [None, inset, near, inset], (Some(EDGE), None)),
+            // 4 corners (two thin L-arms each so inner controls stay unobstructed)
+            band("resize-nw-x", ResizeEdge::NorthWest, [near, near, None, None], (Some(CORNER), Some(TOP_EDGE))),
+            band("resize-nw-y", ResizeEdge::NorthWest, [near, near, None, None], (Some(EDGE), Some(CORNER))),
+            band("resize-ne-x", ResizeEdge::NorthEast, [None, near, near, None], (Some(CORNER), Some(TOP_EDGE))),
+            band("resize-ne-y", ResizeEdge::NorthEast, [None, near, near, None], (Some(EDGE), Some(CORNER))),
+            band("resize-sw-x", ResizeEdge::SouthWest, [near, None, None, near], (Some(CORNER), Some(EDGE))),
+            band("resize-sw-y", ResizeEdge::SouthWest, [near, None, None, near], (Some(EDGE), Some(CORNER))),
+            band("resize-se-x", ResizeEdge::SouthEast, [None, None, near, near], (Some(CORNER), Some(EDGE))),
+            band("resize-se-y", ResizeEdge::SouthEast, [None, None, near, near], (Some(EDGE), Some(CORNER))),
+        ])
+}
+
 /// Always wraps `body` in a stable, keyed root container so opening or closing dropdown/popover
 /// overlays never changes the root element identity or remounts the entire window tree.
-fn wrap_layers(body: El, layer: Vec<El>) -> El {
+fn wrap_layers(body: El, layer: Vec<El>, resizable: bool) -> El {
     let mut root = el().key("window-root").w_full().h_full().child(body);
+    if resizable {
+        root = root.child(window_resize_handles());
+    }
     for overlay in layer {
         root = root.child(overlay);
     }
@@ -82,7 +213,7 @@ pub fn view_mini_window(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
         view_translator_mini(s, &t, &mut layer)
     };
 
-    wrap_layers(body, layer)
+    wrap_layers(body, layer, !s.is_demo_scene)
 }
 
 /// Secondary independent window view: OCR Panel.
@@ -91,7 +222,7 @@ pub fn view_ocr_window(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
     let t = SlexTheme::for_mode_alpha(dark, true, s.window_opacity_alpha());
     let mut layer = Vec::new();
     let body = view_ocr_panel(s, &t, &mut layer);
-    wrap_layers(body, layer)
+    wrap_layers(body, layer, true)
 }
 
 /// Secondary independent window view: Settings Center.
@@ -100,7 +231,7 @@ pub fn view_settings_window(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
     let t = SlexTheme::for_mode_alpha(dark, true, s.window_opacity_alpha());
     let mut layer = Vec::new();
     let body = view_settings(s, s.settings_tab, &t, &mut layer);
-    wrap_layers(body, layer)
+    wrap_layers(body, layer, true)
 }
 
 /// Opens the independent OCR window, or focuses it if already open.
@@ -116,7 +247,10 @@ pub fn open_ocr_window(s: &mut SlexAppState, tx: &mut Tx) {
         return;
     }
 
-    let handle = tx.open_shared_window(build_ocr_window_spec(s.ocr_pinned));
+    let handle = tx.open_shared_window(build_ocr_window_spec(
+        s.ocr_pinned,
+        s.saved_ocr_placement.as_ref(),
+    ));
     s.ocr_window = Some(handle);
 }
 
@@ -133,7 +267,9 @@ pub fn open_settings_window(s: &mut SlexAppState, tab: SettingsTab, tx: &mut Tx)
         return;
     }
 
-    let handle = tx.open_shared_window(build_settings_window_spec());
+    let handle = tx.open_shared_window(build_settings_window_spec(
+        s.saved_settings_placement.as_ref(),
+    ));
     s.settings_window = Some(handle);
 }
 
@@ -480,8 +616,11 @@ pub fn on_key_settings(s: &mut SlexAppState, ev: &KeyEvent, tx: &mut Tx) -> bool
     false
 }
 
-pub fn build_ocr_window_spec(always_on_top: bool) -> SharedWindowSpec<SlexAppState> {
-    SharedWindowSpec::new(
+pub fn build_ocr_window_spec(
+    always_on_top: bool,
+    saved_placement: Option<&SavedWindowPlacement>,
+) -> SharedWindowSpec<SlexAppState> {
+    let mut spec = SharedWindowSpec::new(
         WINDOW_KEY_OCR,
         "Slex OCR",
         OCR_DEFAULT_SIZE,
@@ -492,7 +631,9 @@ pub fn build_ocr_window_spec(always_on_top: bool) -> SharedWindowSpec<SlexAppSta
     .window_backdrop(platform_window_backdrop())
     .poll(crate::poll)
     .on_key(on_key_ocr)
+    .on_placement(on_placement_ocr)
     .on_close(|s, _| {
+        s.flush_window_placements_to_disk();
         // Guard against a stale close callback clobbering a newly reopened OCR window handle.
         if s.ocr_window
             .as_ref()
@@ -504,18 +645,24 @@ pub fn build_ocr_window_spec(always_on_top: bool) -> SharedWindowSpec<SlexAppSta
             s.ocr_session.preview_pixels = None;
             s.ocr_session.last_image = None;
             s.ocr_session.image_size = None;
-            s.ocr_session.preview_zoomed = false;
+            s.ocr_session.reset_preview_transform();
             if s.ocr_session.running {
                 s.cancel_pending_ocr();
                 let _ =
                     s.send_backend_cmd_to(slex_core::BackendCommand::CancelOcr, NoticeTarget::Ocr);
             }
         }
-    })
+    });
+    if let Some(saved) = saved_placement {
+        spec = spec.window_placement(to_rune_placement(saved, OCR_MIN_SIZE));
+    }
+    spec
 }
 
-pub fn build_settings_window_spec() -> SharedWindowSpec<SlexAppState> {
-    SharedWindowSpec::new(
+pub fn build_settings_window_spec(
+    saved_placement: Option<&SavedWindowPlacement>,
+) -> SharedWindowSpec<SlexAppState> {
+    let mut spec = SharedWindowSpec::new(
         WINDOW_KEY_SETTINGS,
         "Slex 设置",
         SETTINGS_DEFAULT_SIZE,
@@ -526,8 +673,10 @@ pub fn build_settings_window_spec() -> SharedWindowSpec<SlexAppState> {
     .window_backdrop(platform_window_backdrop())
     .poll(crate::poll)
     .on_key(on_key_settings)
+    .on_placement(on_placement_settings)
     .on_close(|s, _| {
         s.flush_pending_auto_save();
+        s.flush_window_placements_to_disk();
         if s.settings_window
             .as_ref()
             .is_some_and(rune::WindowHandle::is_closed)
@@ -535,5 +684,9 @@ pub fn build_settings_window_spec() -> SharedWindowSpec<SlexAppState> {
             s.settings_window = None;
             s.settings_dropdown = None;
         }
-    })
+    });
+    if let Some(saved) = saved_placement {
+        spec = spec.window_placement(to_rune_placement(saved, SETTINGS_MIN_SIZE));
+    }
+    spec
 }
