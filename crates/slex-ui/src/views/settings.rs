@@ -253,7 +253,7 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
     content_pane = content_pane.child(body_scroll);
 
     if !s.is_demo_scene {
-        return row()
+        let mut surface = row()
             .key("settings-window-card")
             .w_full()
             .h_full()
@@ -261,9 +261,12 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
             .fill(t.window_bg)
             .border(1.0, t.border)
             .clip_rounded(12.0)
-            .system_material(SystemMaterial::Popover)
             .child(sidebar)
             .child(content_pane);
+        if crate::windows::uses_element_system_material() {
+            surface = surface.system_material(SystemMaterial::Popover);
+        }
+        return surface;
     }
 
     let shell = row()

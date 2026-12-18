@@ -502,8 +502,10 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             .fill(t.window_bg)
             .border(1.0, t.border)
             .clip_rounded(12.0)
-            .system_material(SystemMaterial::Popover)
             .child(drag_header);
+        if windows::uses_element_system_material() {
+            surface = surface.system_material(SystemMaterial::Popover);
+        }
 
         if let Some(notice) = s.mini_banner_notice() {
             surface = surface.child(status_banner(notice, t, SlexAppState::dismiss_mini_notice));

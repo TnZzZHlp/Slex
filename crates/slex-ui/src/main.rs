@@ -1152,6 +1152,14 @@ mod tests {
     #[test]
     fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
         let (mut st, _mock) = mock_platform_state("step5-polish");
+        // Use deterministic Mock translators so this unit test never depends on live network.
+        for t in &mut st.config.translators {
+            t.kind = slex_core::config::TranslatorKind::Mock {
+                latency_ms: 5,
+                chunk_delay_ms: 2,
+                simulate_error: None,
+            };
+        }
         st.backend = Some(BackendHandle::spawn(st.config.clone(), None, None).unwrap());
         // 50-line long source text to stress height allocation
         st.source_input = rune::TextEdit::new("Long source paragraph line\n".repeat(50));
@@ -1407,5 +1415,60 @@ mod tests {
             got_reloaded,
             "single-provider retry after config reload must use updated translator config"
         );
+    }
+
+    #[test]
+    fn dropdown_open_close_keeps_root_tree_stable_and_stops_repainting() {
+        let (st, _mock) = mock_platform_state("dropdown-no-flicker");
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(st, windows::view_mini_window, (600.0, 420.0), env);
+        rt.frame(0.0);
+
+        let path_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-window-card"))
+            .expect("mini-window-card should exist before dropdown open")
+            .path;
+
+        // Open source language dropdown
+        tap_key(&mut rt, "mini-source-lang");
+        assert_eq!(rt.state.mini_dropdown, Some("mini-source-lang"));
+        assert!(rt.find("mini-source-lang-menu").is_some());
+        assert!(rt.find("mini-source-lang-backdrop").is_some());
+
+        let path_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-window-card"))
+            .expect("mini-window-card should stay mounted when dropdown opens")
+            .path;
+        assert_eq!(
+            path_before, path_open,
+            "opening dropdown must NOT change window root path or remount mini-window-card"
+        );
+
+        // Settle transitions and verify idle frames do not continuously repaint the window or dropdown
+        // (ignoring the blinking text caret inside mini-source-input).
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let idle_damage = rt.frame_damage();
+        assert!(
+            !idle_damage
+                .repainted
+                .iter()
+                .any(|p| p == "window-root/mini-window-card" || p.contains("mini-source-lang")),
+            "idle frame with open dropdown should not repaint window card or dropdown, got: {:?}",
+            idle_damage.repainted
+        );
+
+        // Clicking outside backdrop closes the dropdown cleanly
+        tap_key(&mut rt, "mini-source-lang-backdrop");
+        assert_eq!(rt.state.mini_dropdown, None);
+        assert!(rt.find("mini-source-lang-menu").is_none());
     }
 }

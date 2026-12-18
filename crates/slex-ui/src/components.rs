@@ -198,7 +198,7 @@ pub fn select_dropdown_labeled<FT, FC, FS>(
 ) -> El
 where
     FT: Fn(&mut SlexAppState) + 'static,
-    FC: Fn(&mut SlexAppState) + 'static,
+    FC: Fn(&mut SlexAppState) + Clone + 'static,
     FS: Fn(&mut SlexAppState, usize) + Clone + 'static,
 {
     let trigger_bg = if bordered {
@@ -234,6 +234,15 @@ where
     }
 
     if open {
+        let on_close_backdrop = on_close.clone();
+        layer.push(
+            el().key(format!("{key}-backdrop"))
+                .w_full()
+                .h_full()
+                .anchored_backdrop(key)
+                .on_press(move |s: &mut SlexAppState| on_close_backdrop(s)),
+        );
+
         let mut menu = col()
             .key(format!("{key}-menu"))
             .min_w(160.0)
@@ -241,7 +250,7 @@ where
             .py(4.0)
             .gap(2.0)
             .radius(8.0)
-            .fill(t.window_bg)
+            .fill(t.window_bg.alpha(0.96))
             .border(1.0, t.border)
             .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
             .anchored(key, Side::Bottom, Align::Start, 4.0)
@@ -301,7 +310,7 @@ pub fn select_dropdown<FT, FC, FS>(
 ) -> El
 where
     FT: Fn(&mut SlexAppState) + 'static,
-    FC: Fn(&mut SlexAppState) + 'static,
+    FC: Fn(&mut SlexAppState) + Clone + 'static,
     FS: Fn(&mut SlexAppState, usize) + Clone + 'static,
 {
     let current = options.get(selected_idx).copied().unwrap_or("");

@@ -36,6 +36,14 @@ pub const fn platform_window_backdrop() -> WindowBackdrop {
     }
 }
 
+/// Whether per-element `El::system_material` should be attached on the window card.
+/// On Windows/Linux the window-level `WindowBackdrop` (Acrylic/Blur) already provides native
+/// translucency; stacking a second `WinRT` `SystemMaterial` layer on top of DWM Acrylic causes
+/// composition flicker when overlays mount or animate.
+pub const fn uses_element_system_material() -> bool {
+    matches!(platform_window_backdrop(), WindowBackdrop::None)
+}
+
 /// Shared borderless, transparent window options used across Translator, OCR, and Settings windows.
 pub fn borderless_window_options(always_on_top: bool, min_size: (f32, f32)) -> WindowOptions {
     WindowOptions::default()
@@ -48,11 +56,10 @@ pub fn borderless_window_options(always_on_top: bool, min_size: (f32, f32)) -> W
         .macos(|m| m.shadow(true))
 }
 
+/// Always wraps `body` in a stable, keyed root container so opening or closing dropdown/popover
+/// overlays never changes the root element identity or remounts the entire window tree.
 fn wrap_layers(body: El, layer: Vec<El>) -> El {
-    if layer.is_empty() {
-        return body;
-    }
-    let mut root = el().w_full().h_full().child(body);
+    let mut root = el().key("window-root").w_full().h_full().child(body);
     for overlay in layer {
         root = root.child(overlay);
     }
