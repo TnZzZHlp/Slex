@@ -5,7 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use slex_core::ImageData;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
@@ -13,8 +16,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -157,39 +165,203 @@ impl Drop for OwnedHGlobal {
     }
 }
 
+/// RAII guard for COM initialization on the selection-capture worker thread.
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Some(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in another apartment (e.g. STA); usable without uninit.
+            Some(Self {
+                should_uninit: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 impl WindowsClipboard {
-    fn send_ctrl_c() -> PlatformResult<()> {
-        let make_key = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+    fn is_key_down(vk: VIRTUAL_KEY) -> bool {
+        (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+    }
+
+    fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if matches!(vk, VK_RMENU | VK_LWIN | VK_RWIN) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: if key_up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        Default::default()
-                    },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
-        };
+        }
+    }
 
-        let inputs = [
-            make_key(VK_CONTROL, false),
-            make_key(VK_C, false),
-            make_key(VK_C, true),
-            make_key(VK_CONTROL, true),
-        ];
-
-        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    fn send_inputs(inputs: &[INPUT]) -> PlatformResult<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
         if sent != inputs.len() as u32 {
             return Err(PlatformError::SelectionFailed(
                 "SendInput(Ctrl+C) did not inject all events".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Best-effort read of the currently selected text via Windows UI Automation (`TextPattern`).
+    /// Works even while hotkey modifiers (e.g. `Alt+D`) are still physically held and does not
+    /// touch the system clipboard. Returns `None` when the focused control does not expose a
+    /// non-empty UIA text selection (so the caller falls back to `Ctrl+C`).
+    fn try_read_selection_uia() -> Option<String> {
+        let _com = ComInitGuard::init()?;
+        unsafe {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let focused = automation.GetFocusedElement().ok()?;
+            if focused.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+                return None;
+            }
+            let pattern: IUIAutomationTextPattern =
+                focused.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let ranges = pattern.GetSelection().ok()?;
+            let len = ranges.Length().ok()?;
+            if len <= 0 {
+                return None;
+            }
+
+            let mut parts = Vec::with_capacity(len as usize);
+            for idx in 0..len {
+                if let Ok(range) = ranges.GetElement(idx)
+                    && let Ok(bstr) = range.GetText(-1)
+                {
+                    let s = bstr.to_string();
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                }
+            }
+            let joined = parts.join("\n");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        }
+    }
+
+    /// Injects a clean `Ctrl+C` even when the triggering global hotkey's modifier keys (such as
+    /// `Alt` in `Alt+D`, `Shift`, or `Win`) are still physically held down.
+    fn send_ctrl_c() -> PlatformResult<()> {
+        // Press Left Ctrl *before* releasing any held Alt/Shift/Win modifiers so releasing Alt
+        // cannot trigger a lone-Alt menu-bar activation (`SC_KEYMENU`) in Win32 apps like Notepad.
+        let mut setup = Vec::with_capacity(7);
+        setup.push(Self::make_key_input(VK_LCONTROL, false));
+        for vk in [
+            VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+        ] {
+            if Self::is_key_down(vk) {
+                setup.push(Self::make_key_input(vk, true));
+            }
+        }
+        Self::send_inputs(&setup)?;
+
+        // Ensure Left Ctrl is always released even if an intermediate SendInput fails.
+        struct CtrlReleaseGuard;
+        impl Drop for CtrlReleaseGuard {
+            fn drop(&mut self) {
+                let _ = WindowsClipboard::send_inputs(&[WindowsClipboard::make_key_input(
+                    VK_LCONTROL,
+                    true,
+                )]);
+            }
+        }
+        let _release_ctrl = CtrlReleaseGuard;
+
+        thread::sleep(Duration::from_millis(15));
+
+        Self::send_inputs(&[Self::make_key_input(VK_C, false)])?;
+        thread::sleep(Duration::from_millis(15));
+
+        Self::send_inputs(&[Self::make_key_input(VK_C, true)])?;
+        thread::sleep(Duration::from_millis(10));
+        Ok(())
+    }
+
+    fn capture_selection_via_ctrl_c(&self) -> PlatformResult<Option<String>> {
+        let previous = self.read_text().ok().flatten();
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+        Self::send_ctrl_c()?;
+
+        // Some apps bump the clipboard sequence twice (`EmptyClipboard` then `SetClipboardData`),
+        // so keep polling until `CF_UNICODETEXT` is actually readable or the deadline elapses.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut captured: Option<String> = None;
+        let mut seq_after_copy = seq_before;
+
+        while Instant::now() < deadline {
+            let now_seq = unsafe { GetClipboardSequenceNumber() };
+            if now_seq != seq_before
+                && let Ok(Some(text)) = self.read_text()
+                && !text.is_empty()
+            {
+                seq_after_copy = unsafe { GetClipboardSequenceNumber() };
+                captured = Some(text);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let Some(captured_text) = captured else {
+            tracing::debug!(
+                seq_before,
+                seq_now = unsafe { GetClipboardSequenceNumber() },
+                "Windows Ctrl+C selection capture timed out with no text"
+            );
+            return Ok(None);
+        };
+
+        tracing::debug!(
+            chars = captured_text.chars().count(),
+            "captured Windows selection via Ctrl+C fallback"
+        );
+
+        // Only restore previous clipboard if no external app/user modified it since our Ctrl+C.
+        if let Some(prev) = previous
+            && unsafe { GetClipboardSequenceNumber() } == seq_after_copy
+        {
+            let _ = self.write_text(&prev);
+        }
+        Ok(Some(captured_text))
     }
 }
 
@@ -256,34 +428,53 @@ impl ClipboardAndSelection for WindowsClipboard {
     }
 
     fn capture_selection(&self) -> PlatformResult<Option<String>> {
-        let previous = self.read_text().ok().flatten();
-        let seq_before = unsafe { GetClipboardSequenceNumber() };
-
-        Self::send_ctrl_c()?;
-
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let mut seq_after_copy = seq_before;
-        while Instant::now() < deadline {
-            let now_seq = unsafe { GetClipboardSequenceNumber() };
-            if now_seq != seq_before {
-                seq_after_copy = now_seq;
-                break;
-            }
-            thread::sleep(Duration::from_millis(12));
+        if let Some(uia_text) = Self::try_read_selection_uia() {
+            tracing::debug!(
+                chars = uia_text.chars().count(),
+                "captured Windows selection via UI Automation"
+            );
+            return Ok(Some(uia_text));
         }
 
-        if seq_after_copy == seq_before {
-            return Ok(None);
-        }
+        self.capture_selection_via_ctrl_c()
+    }
+}
 
-        let captured = self.read_text()?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // Only restore previous clipboard if no external app/user modified it since our Ctrl+C.
-        if let Some(prev) = previous
-            && unsafe { GetClipboardSequenceNumber() } == seq_after_copy
-        {
-            let _ = self.write_text(&prev);
-        }
-        Ok(captured)
+    /// Live interactive Session 1 smoke test: requires a focused window with selected text
+    /// (e.g. Notepad) and simulates `Alt` still being held down from the `Alt+D` global hotkey.
+    #[test]
+    #[ignore = "requires interactive Windows desktop session with focused text selection"]
+    fn live_windows_selection_capture_while_alt_held() {
+        let cb = WindowsClipboard;
+        let sentinel = "SLEX_ORIGINAL_CLIPBOARD_SENTINEL";
+        cb.write_text(sentinel).expect("seed clipboard");
+
+        // Simulate user still holding Left Alt (as when Alt+D WM_HOTKEY fires).
+        WindowsClipboard::send_inputs(&[WindowsClipboard::make_key_input(VK_LMENU, false)])
+            .expect("press Alt");
+        thread::sleep(Duration::from_millis(20));
+
+        let uia = WindowsClipboard::try_read_selection_uia();
+        println!("UIA_RESULT={uia:?}");
+
+        let ctrl_c = cb.capture_selection_via_ctrl_c().expect("ctrl+c capture");
+        println!("CTRL_C_RESULT={ctrl_c:?}");
+
+        // Release Alt in case the test harness needs a clean keyboard state.
+        let _ = WindowsClipboard::send_inputs(&[WindowsClipboard::make_key_input(VK_LMENU, true)]);
+
+        let after_cb = cb.read_text().expect("read restored clipboard");
+        println!("RESTORED_CLIPBOARD={after_cb:?}");
+
+        assert!(
+            uia.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || ctrl_c.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "expected non-empty selection from UIA or Ctrl+C"
+        );
+        assert_eq!(after_cb.as_deref(), Some(sentinel));
     }
 }
