@@ -3,7 +3,8 @@ use std::mem::size_of;
 use slex_core::ImageData;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetDeviceCaps, LOGPIXELSX, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -30,6 +31,13 @@ impl WindowsScreenCapture {
             if screen_dc.is_invalid() {
                 return Err(PlatformError::CaptureFailed("GetDC(NULL) failed".into()));
             }
+
+            let dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
+            let scale_factor = if dpi_x > 0 {
+                (dpi_x as f32 / 96.0).max(1.0)
+            } else {
+                1.0
+            };
 
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_invalid() {
@@ -111,7 +119,7 @@ impl WindowsScreenCapture {
                 image,
                 origin_x: x,
                 origin_y: y,
-                scale_factor: 1.0,
+                scale_factor,
             })
         }
     }

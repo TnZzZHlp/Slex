@@ -1,7 +1,9 @@
 use rune::tok::motion;
 use rune::{
-    Align, Color, El, ScrollSpec, Side, SystemMaterial, Tx, col, el, icon, row, text, text_input,
+    Align, Color, El, ScrollSpec, Side, SurfaceFit, SystemMaterial, Tx, col, el, icon, row, text,
+    text_input,
 };
+use slex_core::OcrMode;
 
 use crate::components::{
     copy_button, icon_button, icon_button_tx, select_dropdown, source_tab_pill, status_banner,
@@ -66,6 +68,73 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
                             .font(typo::BODY_MD)
                             .color(t.text_secondary)
                             .wrap(),
+                    ),
+            )
+    } else if let Some(pixels) = &s.ocr_session.preview_pixels {
+        let (w, h) = s.ocr_session.image_size.unwrap_or((0, 0));
+        let img_el = if s.ocr_session.preview_zoomed {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let scale = s
+                .ocr_window
+                .as_ref()
+                .and_then(rune::WindowHandle::scale)
+                .map_or(s.ocr_session.preview_scale, |sc| sc as f32)
+                .max(1.0);
+            #[allow(clippy::cast_precision_loss)]
+            let logical_w = ((w as f32) / scale).max(1.0);
+            #[allow(clippy::cast_precision_loss)]
+            let logical_h = ((h as f32) / scale).max(1.0);
+            col()
+                .key("ocr-preview-zoom-scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec::default())
+                .scroll_xy()
+                .child(
+                    el().key("ocr-preview-zoom-img")
+                        .size(logical_w, logical_h)
+                        .min_w(logical_w)
+                        .min_h(logical_h)
+                        .pixels(pixels),
+                )
+        } else {
+            el().key("ocr-preview-fit")
+                .w_full()
+                .h_full()
+                .pixels_fit(pixels, SurfaceFit::Fit)
+        };
+        col()
+            .w_full()
+            .h_full()
+            .radius(8.0)
+            .fill(t.toolbar_bg)
+            .border(1.0, t.border)
+            .clip_rounded(8.0)
+            .child(img_el.grow(1.0).min_h(0.0))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px(10.0)
+                    .py(5.0)
+                    .fill(t.surface_container)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                    .child(
+                        text(if s.ocr_session.running {
+                            "正在识别..."
+                        } else if s.ocr_session.preview_zoomed {
+                            "1:1 原图查看"
+                        } else {
+                            "自适应预览"
+                        })
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                    )
+                    .child(
+                        text(format!("{w} × {h}"))
+                            .font(typo::LABEL_SM)
+                            .color(t.text_secondary),
                     ),
             )
     } else if let Some((w, h)) = s.ocr_session.image_size {
@@ -147,8 +216,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         },
         |st| st.ocr_dropdown = None,
         |st, idx| {
-            st.ocr_lang_idx = idx;
-            st.ocr_dropdown = None;
+            st.select_ocr_lang_and_rerun(idx);
         },
     );
 
@@ -322,14 +390,21 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     let image_tools = row()
         .items_center()
         .gap(4.0)
-        .child(icon_button(
+        .child(icon_button_tx(
             "ocr-recapture",
             &icons::CROP_FREE,
             16.0,
-            "重新截图",
+            "框选截图",
             false,
             t,
-            SlexAppState::capture_screen_for_ocr,
+            |st, tx| {
+                let mode = if st.ocr_auto_translate {
+                    OcrMode::TranslateAndShow
+                } else {
+                    OcrMode::SilentCopyToClipboard
+                };
+                st.start_region_capture(mode, tx);
+            },
         ))
         .child(icon_button(
             "ocr-import-image",
@@ -344,10 +419,20 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             "ocr-zoom",
             &icons::ZOOM_IN,
             16.0,
-            "放大查看",
-            false,
+            if s.ocr_session.preview_zoomed {
+                "退出 1:1 放大"
+            } else {
+                "1:1 放大查看"
+            },
+            s.ocr_session.preview_zoomed,
             t,
-            |st| st.ocr_notice = Some("当前版本暂未启用图像缩放查看".into()),
+            |st| {
+                if st.ocr_session.preview_pixels.is_some() {
+                    st.ocr_session.preview_zoomed = !st.ocr_session.preview_zoomed;
+                } else {
+                    st.ocr_notice = Some("请先截图或导入图片后再放大查看".into());
+                }
+            },
         ))
         .child(el().px(4.0).child(v_divider(14.0, t)))
         .child(

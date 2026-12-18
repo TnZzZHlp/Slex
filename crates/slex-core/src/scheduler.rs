@@ -470,6 +470,7 @@ impl Scheduler {
         image: ImageData,
         crop: Option<Rect>,
         mode: OcrMode,
+        language_hint_override: Option<String>,
         client_seq: u64,
     ) -> RequestId {
         self.cancel_ocr();
@@ -480,7 +481,7 @@ impl Scheduler {
             mode,
         });
 
-        let Some((engine, lang_hint)) = self.active_ocr.clone() else {
+        let Some((engine, default_lang_hint)) = self.active_ocr.clone() else {
             self.commit(BackendEvent::OcrFailed {
                 request_id: op_id,
                 client_seq,
@@ -488,6 +489,7 @@ impl Scheduler {
             });
             return op_id;
         };
+        let lang_hint = language_hint_override.or(default_lang_hint);
 
         let cancel = CancellationToken::new();
         self.active_ocr_op = Some(ActiveOperation {

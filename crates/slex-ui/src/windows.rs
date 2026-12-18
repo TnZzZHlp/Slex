@@ -1,4 +1,8 @@
-use rune::{Cx, El, Key, KeyEvent, SharedWindowSpec, Tx, WindowBackdrop, WindowOptions, el};
+use rune::{
+    Color, Cx, Drag, El, Key, KeyEvent, Phase, SharedWindowSpec, SurfaceFit, Tx, WindowBackdrop,
+    WindowOptions, col, el, row, text,
+};
+use slex_core::Rect;
 
 use crate::state::{ActiveScreen, NoticeTarget, SettingsTab, SlexAppState};
 use crate::theme::SlexTheme;
@@ -9,6 +13,7 @@ use crate::views::translator_mini::view_translator_mini;
 pub const WINDOW_KEY_MINI: &str = "main";
 pub const WINDOW_KEY_OCR: &str = "ocr";
 pub const WINDOW_KEY_SETTINGS: &str = "settings";
+pub const WINDOW_KEY_CAPTURE: &str = "capture";
 
 pub const MINI_DEFAULT_SIZE: (f32, f32) = (600.0, 420.0);
 pub const MINI_MIN_SIZE: (f32, f32) = (460.0, 320.0);
@@ -123,6 +128,218 @@ pub fn open_settings_window(s: &mut SlexAppState, tab: SettingsTab, tx: &mut Tx)
 
     let handle = tx.open_shared_window(build_settings_window_spec());
     s.settings_window = Some(handle);
+}
+
+/// Opens the fullscreen borderless region-capture overlay window.
+pub fn open_capture_window(
+    s: &mut SlexAppState,
+    logical_origin: (i32, i32),
+    logical_size: (f32, f32),
+    tx: &mut Tx,
+) {
+    if let Some(handle) = &s.capture_window
+        && !handle.is_closed()
+    {
+        handle.open();
+        tx.focus_window(WINDOW_KEY_CAPTURE);
+        return;
+    }
+
+    let size = (logical_size.0.max(320.0), logical_size.1.max(200.0));
+    let opts = WindowOptions::default()
+        .borderless(true)
+        .transparent(true)
+        .always_on_top(true)
+        .resizable(false)
+        .position(logical_origin)
+        .min_size((0.0, 0.0));
+
+    let spec = SharedWindowSpec::new(
+        WINDOW_KEY_CAPTURE,
+        "Slex 框选截图",
+        size,
+        view_capture_window,
+    )
+    .options(opts)
+    .on_key(on_key_capture)
+    .on_close(|s, tx| {
+        if s.capture_window
+            .as_ref()
+            .is_some_and(rune::WindowHandle::is_closed)
+        {
+            s.handle_capture_window_closed(tx);
+        }
+    });
+
+    let handle = tx.open_shared_window(spec);
+    s.capture_window = Some(handle);
+}
+
+/// Computes a clamped image-pixel `Rect` from logical drag start/end coordinates.
+/// Returns `None` if the selection is smaller than 8×8 physical pixels.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub fn compute_crop_rect(
+    start: (f32, f32),
+    end: (f32, f32),
+    surface_size: (f32, f32),
+    image_size: (u32, u32),
+) -> Option<Rect> {
+    if surface_size.0 <= 0.0 || surface_size.1 <= 0.0 || image_size.0 == 0 || image_size.1 == 0 {
+        return None;
+    }
+    let scale_x = (image_size.0 as f32) / surface_size.0;
+    let scale_y = (image_size.1 as f32) / surface_size.1;
+
+    let min_x = start.0.min(end.0).clamp(0.0, surface_size.0);
+    let min_y = start.1.min(end.1).clamp(0.0, surface_size.1);
+    let max_x = start.0.max(end.0).clamp(0.0, surface_size.0);
+    let max_y = start.1.max(end.1).clamp(0.0, surface_size.1);
+
+    let px_x = (min_x * scale_x)
+        .round()
+        .clamp(0.0, (image_size.0 - 1) as f32) as u32;
+    let px_y = (min_y * scale_y)
+        .round()
+        .clamp(0.0, (image_size.1 - 1) as f32) as u32;
+    let px_right = (max_x * scale_x).round().clamp(0.0, image_size.0 as f32) as u32;
+    let px_bottom = (max_y * scale_y).round().clamp(0.0, image_size.1 as f32) as u32;
+
+    let width = px_right.saturating_sub(px_x);
+    let height = px_bottom.saturating_sub(px_y);
+    if width < 8 || height < 8 {
+        return None;
+    }
+    Some(Rect {
+        x: px_x,
+        y: px_y,
+        width,
+        height,
+    })
+}
+
+pub fn on_key_capture(s: &mut SlexAppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        s.cancel_region_capture(tx);
+        return true;
+    }
+    false
+}
+
+pub fn view_capture_window(s: &SlexAppState, _cx: &mut Cx<SlexAppState>) -> El {
+    let Some(cap) = s.active_region_capture() else {
+        return el().w_full().h_full().fill(Color::BLACK.alpha(0.35));
+    };
+
+    let bg_img = el()
+        .w_full()
+        .h_full()
+        .pixels_fit(&cap.frame_pixels, SurfaceFit::Fill);
+
+    let mut overlay = el()
+        .key("capture-drag-surface")
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK.alpha(0.35))
+        .on_drag(
+            |st: &mut SlexAppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                Phase::Down => {
+                    if let Some(c) = st.active_region_capture_mut() {
+                        c.drag_start = Some((d.x, d.y));
+                        c.drag_current = Some((d.x, d.y));
+                        c.surface_size = (d.w.max(1.0), d.h.max(1.0));
+                    }
+                }
+                Phase::Move => {
+                    if let Some(c) = st.active_region_capture_mut() {
+                        c.drag_current = Some((d.x, d.y));
+                        c.surface_size = (d.w.max(1.0), d.h.max(1.0));
+                    }
+                }
+                Phase::Up => {
+                    if d.escaped {
+                        st.cancel_region_capture(tx);
+                        return;
+                    }
+                    let maybe_rect = st.active_region_capture().and_then(|c| {
+                        let start = c.drag_start?;
+                        let end = (d.x, d.y);
+                        compute_crop_rect(
+                            start,
+                            end,
+                            (d.w.max(1.0), d.h.max(1.0)),
+                            (c.frame_image.width(), c.frame_image.height()),
+                        )
+                    });
+                    if let Some(rect) = maybe_rect {
+                        st.finish_region_capture_crop(rect, tx);
+                    } else {
+                        st.cancel_region_capture(tx);
+                    }
+                }
+            },
+        )
+        .child(
+            row()
+                .absolute(16.0, 16.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(Color::BLACK.alpha(0.72))
+                .child(
+                    text("拖动鼠标框选 OCR 识别区域 · 按 Esc 取消")
+                        .font(crate::theme::typo::LABEL_LG)
+                        .color(Color::WHITE),
+                ),
+        );
+
+    if let (Some(start), Some(cur)) = (cap.drag_start, cap.drag_current) {
+        let rx = start.0.min(cur.0);
+        let ry = start.1.min(cur.1);
+        let rw = (cur.0 - start.0).abs().max(2.0);
+        let rh = (cur.1 - start.1).abs().max(2.0);
+
+        let dim_badge = compute_crop_rect(
+            start,
+            cur,
+            cap.surface_size,
+            (cap.frame_image.width(), cap.frame_image.height()),
+        )
+        .map_or_else(
+            || "框选区域过小".to_string(),
+            |r| format!("{} × {} px", r.width, r.height),
+        );
+
+        overlay = overlay.child(
+            col()
+                .key("capture-selection-box")
+                .absolute(rx, ry)
+                .size(rw, rh)
+                .fill(Color::WHITE.alpha(0.10))
+                .border(2.0, Color::WHITE)
+                .child(
+                    row()
+                        .absolute(0.0, -28.0)
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(Color::BLACK.alpha(0.80))
+                        .child(
+                            text(dim_badge)
+                                .font(crate::theme::typo::LABEL_SM)
+                                .color(Color::WHITE),
+                        ),
+                ),
+        );
+    }
+
+    el().w_full()
+        .h_full()
+        .child(bg_img)
+        .child(overlay.absolute(0.0, 0.0))
 }
 
 /// Brings the primary Translator Mini window to front (opening/showing if hidden).
@@ -276,6 +493,10 @@ pub fn build_ocr_window_spec(always_on_top: bool) -> SharedWindowSpec<SlexAppSta
             s.ocr_window = None;
             s.ocr_popover_open = false;
             s.ocr_dropdown = None;
+            s.ocr_session.preview_pixels = None;
+            s.ocr_session.last_image = None;
+            s.ocr_session.image_size = None;
+            s.ocr_session.preview_zoomed = false;
             if s.ocr_session.running {
                 s.cancel_pending_ocr();
                 let _ =

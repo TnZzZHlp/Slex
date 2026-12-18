@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rune::{AppHandle, ColorScheme, TextEdit, Tray, Tx, WindowHandle};
+use rune::{AppHandle, ColorScheme, Pixels, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    OcrMode, OperationSlot, ProxyMode, RequestId, ThemePreference, TriggerSource,
+    OcrMode, OperationSlot, ProxyMode, Rect, RequestId, ThemePreference, TriggerSource,
 };
-use slex_platform::PlatformServices;
+use slex_platform::{PlatformServices, ScreenFrame};
 
 use crate::shell::{self, RegisteredHotkeys, ShellLifecycle};
 use crate::windows;
@@ -26,7 +27,9 @@ pub const TARGET_LANG_CHOICES: &[(Language, &str)] = &[
     (Language::ZhTw, "繁體中文"),
 ];
 
-pub const OCR_LANG_OPTIONS: &[&str] = &["自动 · 英语", "中英混排", "英语", "日语", "韩语"];
+pub const OCR_LANG_OPTIONS: &[&str] = &["跟随设置", "简体中文", "英语", "日语", "韩语"];
+pub const OCR_LANG_HINTS: &[Option<&str>] =
+    &[None, Some("zh-Hans"), Some("en"), Some("ja"), Some("ko")];
 
 pub const SETTINGS_DEFAULT_SOURCE_CHOICES: &[(Language, &str)] = &[
     (Language::Auto, "自动检测"),
@@ -392,12 +395,47 @@ impl TranslatorDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureWindowSnapshot {
+    pub mini_was_visible: bool,
+    pub ocr_was_open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RegionCaptureState {
+    pub generation: u64,
+    pub frame_image: ImageData,
+    pub frame_pixels: Pixels,
+    pub mode: OcrMode,
+    pub snapshot: CaptureWindowSnapshot,
+    pub drag_start: Option<(f32, f32)>,
+    pub drag_current: Option<(f32, f32)>,
+    pub surface_size: (f32, f32),
+    pub scale_factor: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum CaptureLifecycle {
+    #[default]
+    Idle,
+    Capturing {
+        generation: u64,
+        mode: OcrMode,
+        snapshot: CaptureWindowSnapshot,
+    },
+    Selecting(RegionCaptureState),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OcrSession {
     pub request_id: Option<RequestId>,
     pub target_engine_idx: usize,
     pub translation_provider_id: Option<String>,
     pub image_size: Option<(u32, u32)>,
+    pub last_image: Option<ImageData>,
+    pub preview_pixels: Option<Pixels>,
+    pub preview_scale: f32,
+    pub preview_zoomed: bool,
     pub running: bool,
     pub error: Option<String>,
 }
@@ -418,6 +456,9 @@ pub struct SlexAppState {
     pub mini_window: Option<WindowHandle>,
     pub ocr_window: Option<WindowHandle>,
     pub settings_window: Option<WindowHandle>,
+    pub capture_window: Option<WindowHandle>,
+    pub capture_lifecycle: CaptureLifecycle,
+    pub capture_generation: u64,
     pub mini_focused: bool,
     pub shell_lifecycle: ShellLifecycle,
     pub tray: Option<Tray>,
@@ -586,6 +627,9 @@ impl SlexAppState {
             mini_window: None,
             ocr_window: None,
             settings_window: None,
+            capture_window: None,
+            capture_lifecycle: CaptureLifecycle::Idle,
+            capture_generation: 0,
             mini_focused: true,
             shell_lifecycle: ShellLifecycle::Uninitialized,
             tray: None,
@@ -696,6 +740,10 @@ impl SlexAppState {
             target_engine_idx: 0,
             translation_provider_id: None,
             image_size: Some((842, 236)),
+            last_image: None,
+            preview_pixels: None,
+            preview_scale: 1.0,
+            preview_zoomed: false,
             running: false,
             error: None,
         };
@@ -1084,26 +1132,265 @@ impl SlexAppState {
         }
     }
 
-    pub fn capture_screen_for_ocr(&mut self) {
-        let mode = if self.ocr_auto_translate {
-            OcrMode::TranslateAndShow
-        } else {
-            OcrMode::SilentCopyToClipboard
-        };
-        self.capture_screen_for_ocr_mode(mode);
+    #[must_use]
+    pub const fn active_region_capture(&self) -> Option<&RegionCaptureState> {
+        match &self.capture_lifecycle {
+            CaptureLifecycle::Selecting(cap) => Some(cap),
+            CaptureLifecycle::Idle | CaptureLifecycle::Capturing { .. } => None,
+        }
     }
 
-    pub fn capture_screen_for_ocr_mode(&mut self, mode: OcrMode) {
-        match self.platform.capture.capture_primary_screen() {
+    #[must_use]
+    pub const fn active_region_capture_mut(&mut self) -> Option<&mut RegionCaptureState> {
+        match &mut self.capture_lifecycle {
+            CaptureLifecycle::Selecting(cap) => Some(cap),
+            CaptureLifecycle::Idle | CaptureLifecycle::Capturing { .. } => None,
+        }
+    }
+
+    pub fn restore_windows_after_capture(
+        &mut self,
+        snapshot: CaptureWindowSnapshot,
+        force_show_ocr: bool,
+        tx: &mut Tx,
+    ) {
+        if snapshot.mini_was_visible
+            && let Some(app) = &self.app_handle
+        {
+            app.show();
+        }
+        if force_show_ocr {
+            windows::open_ocr_window(self, tx);
+        } else if snapshot.ocr_was_open
+            && let Some(w) = &self.ocr_window
+            && !w.is_closed()
+        {
+            w.show();
+        }
+    }
+
+    pub fn start_region_capture(&mut self, mode: OcrMode, tx: &mut Tx) {
+        match &self.capture_lifecycle {
+            CaptureLifecycle::Capturing { .. } => {
+                // Already capturing in the background; ignore re-entrant hotkey/button trigger.
+                return;
+            }
+            CaptureLifecycle::Selecting(_) => {
+                // Overlay is already active; focus it instead of overwriting the active session.
+                if let Some(w) = &self.capture_window
+                    && !w.is_closed()
+                {
+                    w.open();
+                    tx.focus_window(windows::WINDOW_KEY_CAPTURE);
+                }
+                return;
+            }
+            CaptureLifecycle::Idle => {}
+        }
+
+        self.capture_generation = self.capture_generation.wrapping_add(1);
+        let generation = self.capture_generation;
+
+        let snapshot = CaptureWindowSnapshot {
+            mini_was_visible: self.app_handle.as_ref().is_some_and(AppHandle::is_visible),
+            ocr_was_open: self.ocr_window.as_ref().is_some_and(|w| !w.is_closed()),
+        };
+
+        if snapshot.mini_was_visible
+            && let Some(app) = &self.app_handle
+        {
+            app.hide();
+        }
+        if snapshot.ocr_was_open
+            && let Some(w) = &self.ocr_window
+            && !w.is_closed()
+        {
+            w.hide_now();
+        }
+
+        self.capture_lifecycle = CaptureLifecycle::Capturing {
+            generation,
+            mode,
+            snapshot,
+        };
+
+        let capture = std::sync::Arc::clone(&self.platform.capture);
+        if let Some(app_handle) = self.app_handle.clone() {
+            let need_compositor_settle = snapshot.mini_was_visible || snapshot.ocr_was_open;
+            let spawn_res = std::thread::Builder::new()
+                .name("slex-screen-capture".into())
+                .spawn(move || {
+                    if need_compositor_settle {
+                        // Give DWM / window compositor a brief frame to hide Mini/OCR before capture.
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        capture.capture_primary_screen()
+                    }))
+                    .map_or_else(
+                        |_| Err("屏幕采集线程发生异常".to_string()),
+                        |r| r.map_err(|e| e.to_string()),
+                    );
+                    app_handle.update(move |s, tx| {
+                        s.finish_async_screen_capture(generation, result, tx);
+                    });
+                });
+            if let Err(e) = spawn_res {
+                self.finish_async_screen_capture(
+                    generation,
+                    Err(format!("无法启动截图采集线程：{e}")),
+                    tx,
+                );
+            }
+        } else {
+            // Headless / test environment without a live AppHandle runs synchronously.
+            let result = capture.capture_primary_screen().map_err(|e| e.to_string());
+            self.finish_async_screen_capture(generation, result, tx);
+        }
+    }
+
+    pub fn finish_async_screen_capture(
+        &mut self,
+        generation: u64,
+        result: Result<ScreenFrame, String>,
+        tx: &mut Tx,
+    ) {
+        let CaptureLifecycle::Capturing {
+            generation: active_gen,
+            mode,
+            snapshot,
+        } = self.capture_lifecycle
+        else {
+            return;
+        };
+        if active_gen != generation {
+            return;
+        }
+
+        match result {
             Ok(frame) => {
-                self.run_ocr_with_image_mode(frame.image, mode);
+                let w = frame.image.width();
+                let h = frame.image.height();
+                let pixels = Pixels::from_rgba(w, h, frame.image.rgba().to_vec());
+                let scale = if frame.scale_factor.is_finite() && frame.scale_factor > 0.0 {
+                    frame.scale_factor
+                } else {
+                    1.0
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let logical_size = ((w as f32) / scale, (h as f32) / scale);
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let logical_origin = (
+                    ((frame.origin_x as f32) / scale).round() as i32,
+                    ((frame.origin_y as f32) / scale).round() as i32,
+                );
+                self.capture_lifecycle = CaptureLifecycle::Selecting(RegionCaptureState {
+                    generation,
+                    frame_image: frame.image,
+                    frame_pixels: pixels,
+                    mode,
+                    snapshot,
+                    drag_start: None,
+                    drag_current: None,
+                    surface_size: logical_size,
+                    scale_factor: scale,
+                });
+                windows::open_capture_window(self, logical_origin, logical_size, tx);
             }
             Err(e) => {
+                self.capture_lifecycle = CaptureLifecycle::Idle;
+                self.restore_windows_after_capture(snapshot, false, tx);
                 let msg = format!("屏幕截图不可用：{e}");
                 self.ocr_session.error = Some(msg.clone());
                 self.ocr_notice = Some(msg);
             }
         }
+    }
+
+    pub fn finish_region_capture_crop(&mut self, rect: Rect, tx: &mut Tx) {
+        let prev = std::mem::replace(&mut self.capture_lifecycle, CaptureLifecycle::Idle);
+        let CaptureLifecycle::Selecting(cap) = prev else {
+            tx.close_window();
+            return;
+        };
+        if cap.generation != self.capture_generation {
+            tx.close_window();
+            return;
+        }
+        if let Some(w) = self.capture_window.take()
+            && !w.is_closed()
+        {
+            w.close();
+        }
+        tx.close_window();
+        let show_ocr = cap.mode == OcrMode::TranslateAndShow;
+        match cap.frame_image.crop(rect) {
+            Ok(cropped) => {
+                self.restore_windows_after_capture(cap.snapshot, show_ocr, tx);
+                self.run_ocr_with_image_and_scale(cropped, cap.mode, cap.scale_factor, None);
+            }
+            Err(e) => {
+                self.restore_windows_after_capture(cap.snapshot, show_ocr, tx);
+                let msg = format!("裁剪截图区域失败：{e}");
+                self.ocr_session.error = Some(msg.clone());
+                self.ocr_notice = Some(msg);
+            }
+        }
+    }
+
+    pub fn cancel_region_capture(&mut self, tx: &mut Tx) {
+        let prev = std::mem::replace(&mut self.capture_lifecycle, CaptureLifecycle::Idle);
+        if let Some(w) = self.capture_window.take()
+            && !w.is_closed()
+        {
+            w.close();
+        }
+        tx.close_window();
+        match prev {
+            CaptureLifecycle::Selecting(cap) => {
+                self.restore_windows_after_capture(cap.snapshot, false, tx);
+            }
+            CaptureLifecycle::Capturing { snapshot, .. } => {
+                self.restore_windows_after_capture(snapshot, false, tx);
+            }
+            CaptureLifecycle::Idle => {}
+        }
+    }
+
+    /// Called when the native capture overlay window closes externally (e.g. OS close / Alt+F4).
+    /// Idempotent: if `finish_region_capture_crop` or `cancel_region_capture` already transitioned
+    /// `capture_lifecycle` to `Idle`, this is a no-op.
+    pub fn handle_capture_window_closed(&mut self, tx: &mut Tx) {
+        self.capture_window = None;
+        let prev = std::mem::replace(&mut self.capture_lifecycle, CaptureLifecycle::Idle);
+        if let CaptureLifecycle::Selecting(cap) = prev {
+            self.restore_windows_after_capture(cap.snapshot, false, tx);
+        } else if let CaptureLifecycle::Capturing { snapshot, .. } = prev {
+            self.restore_windows_after_capture(snapshot, false, tx);
+        }
+    }
+
+    pub fn select_ocr_lang_and_rerun(&mut self, idx: usize) {
+        self.ocr_lang_idx = idx;
+        self.ocr_dropdown = None;
+        if let Some(img) = self.ocr_session.last_image.clone() {
+            let mode = if self.ocr_auto_translate {
+                OcrMode::TranslateAndShow
+            } else {
+                OcrMode::SilentCopyToClipboard
+            };
+            let existing_preview = self.ocr_session.preview_pixels.clone();
+            let existing_scale = self.ocr_session.preview_scale.max(1.0);
+            let existing_zoomed = self.ocr_session.preview_zoomed;
+            self.run_ocr_with_image_and_scale(img, mode, existing_scale, existing_preview);
+            self.ocr_session.preview_zoomed = existing_zoomed;
+        }
+    }
+
+    pub fn current_ocr_language_hint(&self) -> Option<String> {
+        OCR_LANG_HINTS
+            .get(self.ocr_lang_idx)
+            .and_then(|opt| opt.map(str::to_string))
     }
 
     pub fn import_clipboard_image_for_ocr(&mut self) {
@@ -1134,14 +1421,31 @@ impl SlexAppState {
     }
 
     pub fn run_ocr_with_image_mode(&mut self, image: ImageData, mode: OcrMode) {
+        self.run_ocr_with_image_and_scale(image, mode, 1.0, None);
+    }
+
+    fn run_ocr_with_image_and_scale(
+        &mut self,
+        image: ImageData,
+        mode: OcrMode,
+        preview_scale: f32,
+        reused_preview: Option<Pixels>,
+    ) {
         self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
         let client_seq = self.ocr_submit_seq;
         let dims = (image.width(), image.height());
+        let preview_pixels = reused_preview
+            .unwrap_or_else(|| Pixels::from_rgba(dims.0, dims.1, image.rgba().to_vec()));
+        let lang_hint = self.current_ocr_language_hint();
         self.ocr_session = OcrSession {
             request_id: None,
             target_engine_idx: self.active_ocr_engine_idx,
             translation_provider_id: None,
             image_size: Some(dims),
+            last_image: Some(image.clone()),
+            preview_pixels: Some(preview_pixels),
+            preview_scale: preview_scale.max(1.0),
+            preview_zoomed: false,
             running: true,
             error: None,
         };
@@ -1155,6 +1459,7 @@ impl SlexAppState {
                 image,
                 crop: None,
                 mode,
+                language_hint: lang_hint,
                 client_seq,
             },
             NoticeTarget::Ocr,

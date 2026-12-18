@@ -173,8 +173,7 @@ pub fn spawn_tray(app_handle: AppHandle<SlexAppState>) -> Result<Tray, rune::Tra
                 }
                 TRAY_MENU_OCR => {
                     handle.update(|s, tx| {
-                        windows::open_ocr_window(s, tx);
-                        s.capture_screen_for_ocr_mode(OcrMode::TranslateAndShow);
+                        s.start_region_capture(OcrMode::TranslateAndShow, tx);
                     });
                 }
                 TRAY_MENU_SETTINGS => {
@@ -309,12 +308,11 @@ pub fn on_hotkey_translate_selection(s: &mut SlexAppState, tx: &mut Tx) {
 }
 
 pub fn on_hotkey_ocr_translate(s: &mut SlexAppState, tx: &mut Tx) {
-    windows::open_ocr_window(s, tx);
-    s.capture_screen_for_ocr_mode(OcrMode::TranslateAndShow);
+    s.start_region_capture(OcrMode::TranslateAndShow, tx);
 }
 
-pub fn on_hotkey_ocr_silent(s: &mut SlexAppState, _tx: &mut Tx) {
-    s.capture_screen_for_ocr_mode(OcrMode::SilentCopyToClipboard);
+pub fn on_hotkey_ocr_silent(s: &mut SlexAppState, tx: &mut Tx) {
+    s.start_region_capture(OcrMode::SilentCopyToClipboard, tx);
 }
 
 type HotkeyHandler = fn(&mut SlexAppState, &mut Tx);

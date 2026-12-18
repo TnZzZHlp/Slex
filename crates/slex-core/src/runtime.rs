@@ -131,9 +131,16 @@ impl BackendHandle {
                                         image,
                                         crop,
                                         mode,
+                                        language_hint,
                                         client_seq,
                                     } => {
-                                        scheduler.start_ocr(image, crop, mode, client_seq);
+                                        scheduler.start_ocr(
+                                            image,
+                                            crop,
+                                            mode,
+                                            language_hint,
+                                            client_seq,
+                                        );
                                     }
                                     BackendCommand::UpdateConfig(new_cfg) => {
                                         scheduler.update_config(*new_cfg);

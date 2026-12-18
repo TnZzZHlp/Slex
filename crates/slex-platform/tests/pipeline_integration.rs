@@ -101,6 +101,7 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
                 height: 2,
             }),
             mode: OcrMode::TranslateAndShow,
+            language_hint: None,
             client_seq: 1,
         })
         .unwrap();
@@ -171,6 +172,7 @@ async fn p0_01_ocr_and_manual_translation_run_in_independent_concurrent_slots() 
             image: img,
             crop: None,
             mode: OcrMode::TranslateAndShow,
+            language_hint: None,
             client_seq: 1,
         })
         .unwrap();
@@ -255,6 +257,7 @@ async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
             image: img,
             crop: None,
             mode: OcrMode::TranslateAndShow,
+            language_hint: None,
             client_seq: 1,
         })
         .unwrap();
@@ -374,6 +377,7 @@ async fn p0_08_drop_is_non_blocking_even_with_slow_native_ocr() {
             image: img,
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
             client_seq: 1,
         })
         .unwrap();
@@ -441,6 +445,7 @@ async fn ocr_silent_copy_does_not_trigger_translation() {
             image: img,
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
             client_seq: 1,
         })
         .unwrap();
@@ -623,6 +628,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             image: img.clone(),
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
             client_seq: 10,
         })
         .unwrap();
@@ -665,6 +671,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             image: img,
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
             client_seq: 11,
         })
         .unwrap();

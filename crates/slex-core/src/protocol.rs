@@ -55,6 +55,7 @@ pub enum BackendCommand {
         image: ImageData,
         crop: Option<Rect>,
         mode: OcrMode,
+        language_hint: Option<String>,
         client_seq: u64,
     },
     /// Transactionally validate and hot-reload backend configuration.

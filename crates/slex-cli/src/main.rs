@@ -93,6 +93,7 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
             height: 2,
         }),
         mode: OcrMode::TranslateAndShow,
+        language_hint: None,
         client_seq: 1,
     })?;
 

@@ -946,4 +946,206 @@ mod tests {
         assert_eq!(preserved.ocr.backend, custom_cfg.ocr.backend);
         assert_eq!(preserved.hotkeys.ocr_translate, "Alt+K");
     }
+
+    #[test]
+    fn region_capture_crop_math_and_ocr_live_preview_work() {
+        // 1. HiDPI reversed drag (bottom-right -> top-left) maps cleanly to physical pixels
+        let rect =
+            windows::compute_crop_rect((300.0, 200.0), (100.0, 50.0), (960.0, 540.0), (1920, 1080))
+                .unwrap();
+        assert_eq!(rect.x, 200);
+        assert_eq!(rect.y, 100);
+        assert_eq!(rect.width, 400);
+        assert_eq!(rect.height, 300);
+
+        // 2. Non-integer 1.5x DPI (3840x2160 -> 2560x1440 logical) + out-of-bounds drag clamping
+        let rect_150 = windows::compute_crop_rect(
+            (-40.0, -20.0),
+            (2600.0, 1500.0),
+            (2560.0, 1440.0),
+            (3840, 2160),
+        )
+        .unwrap();
+        assert_eq!(rect_150.x, 0);
+        assert_eq!(rect_150.y, 0);
+        assert_eq!(rect_150.width, 3840);
+        assert_eq!(rect_150.height, 2160);
+
+        // 3. Tiny accidental click (< 8px) returns None
+        assert!(
+            windows::compute_crop_rect((50.0, 50.0), (52.0, 52.0), (960.0, 540.0), (960, 540))
+                .is_none()
+        );
+
+        // 4. Region capture -> re-entry guard -> crop -> live preview_pixels & HiDPI 1:1 layout
+        let (mut st, mock) = mock_platform_state("step4-region-capture");
+        mock.set_ocr_text("Cropped Region Text");
+        let ocr = st.platform.core_ocr_engine(None);
+        st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
+
+        let mut tx = Tx::default();
+        st.start_region_capture(OcrMode::TranslateAndShow, &mut tx);
+        let first_gen = st.active_region_capture().unwrap().generation;
+        assert_eq!(
+            st.active_region_capture().unwrap().mode,
+            OcrMode::TranslateAndShow
+        );
+
+        // Re-entrant hotkey trigger while Selecting must NOT overwrite active session or mode
+        st.start_region_capture(OcrMode::SilentCopyToClipboard, &mut tx);
+        assert_eq!(st.active_region_capture().unwrap().generation, first_gen);
+        assert_eq!(
+            st.active_region_capture().unwrap().mode,
+            OcrMode::TranslateAndShow
+        );
+
+        // Stale async capture callback with old generation must be ignored
+        st.finish_async_screen_capture(
+            first_gen.wrapping_sub(1),
+            Err("stale callback".into()),
+            &mut tx,
+        );
+        assert!(st.active_region_capture().is_some());
+
+        // Cancel & native-close lifecycle are idempotent and return to Idle
+        st.cancel_region_capture(&mut tx);
+        assert!(matches!(
+            st.capture_lifecycle,
+            state::CaptureLifecycle::Idle
+        ));
+        st.handle_capture_window_closed(&mut tx);
+        assert!(matches!(
+            st.capture_lifecycle,
+            state::CaptureLifecycle::Idle
+        ));
+
+        // Start a fresh SilentCopy capture, then simulate external native close -> Idle
+        st.start_region_capture(OcrMode::SilentCopyToClipboard, &mut tx);
+        assert!(st.active_region_capture().is_some());
+        st.handle_capture_window_closed(&mut tx);
+        assert!(matches!(
+            st.capture_lifecycle,
+            state::CaptureLifecycle::Idle
+        ));
+
+        // Capture & crop a 16x32 region on a 2.0x scale display
+        let frame_img = slex_core::ImageData::new_rgba(64, 64, vec![200u8; 64 * 64 * 4]).unwrap();
+        st.capture_generation = 99;
+        st.capture_lifecycle = state::CaptureLifecycle::Capturing {
+            generation: 99,
+            mode: OcrMode::SilentCopyToClipboard,
+            snapshot: state::CaptureWindowSnapshot::default(),
+        };
+        st.finish_async_screen_capture(
+            99,
+            Ok(slex_platform::ScreenFrame {
+                image: frame_img,
+                origin_x: 0,
+                origin_y: 0,
+                scale_factor: 2.0,
+            }),
+            &mut tx,
+        );
+
+        // Verify capture overlay drag surface overlays the full window at (0, 0) instead of being pushed off-screen
+        {
+            let env_cap = Env {
+                system_dark: false,
+                scale: 1.0,
+            };
+            let mut cap_rt =
+                Runtime::new(st, windows::view_capture_window, (960.0, 540.0), env_cap);
+            cap_rt.frame(0.0);
+            let drag_surface = cap_rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("capture-drag-surface"))
+                .expect("capture-drag-surface should exist");
+            assert!(
+                drag_surface.rect[0].abs() < 0.5 && drag_surface.rect[1].abs() < 0.5,
+                "capture-drag-surface must start at (0, 0), got {:?}",
+                drag_surface.rect
+            );
+            assert!(
+                (drag_surface.rect[2] - 960.0).abs() < 0.5
+                    && (drag_surface.rect[3] - 540.0).abs() < 0.5,
+                "capture-drag-surface must fill window (960x540), got {:?}",
+                drag_surface.rect
+            );
+            st = cap_rt.state;
+        }
+
+        let crop = slex_core::Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 32,
+        };
+        st.finish_region_capture_crop(crop, &mut tx);
+        assert!(st.active_region_capture().is_none());
+        assert!(st.ocr_session.preview_pixels.is_some());
+        assert_eq!(st.ocr_session.image_size, Some((16, 32)));
+        assert!((st.ocr_session.preview_scale - 2.0).abs() < f32::EPSILON);
+
+        // Rapid language switch: index 0 ("跟随设置") -> None, index 3 ("日语") -> Some("ja"),
+        // stale OcrCompleted from older client_seq must be rejected!
+        assert_eq!(state::OCR_LANG_OPTIONS[0], "跟随设置");
+        assert_eq!(st.current_ocr_language_hint(), None);
+        let seq_before = st.ocr_submit_seq;
+        st.select_ocr_lang_and_rerun(3);
+        assert_eq!(st.current_ocr_language_hint().as_deref(), Some("ja"));
+        assert_eq!(st.ocr_submit_seq, seq_before + 1);
+        let latest_seq = st.ocr_submit_seq;
+        // Inject stale OcrCompleted for seq_before: must be ignored
+        st.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
+            request_id: slex_core::RequestId(777),
+            client_seq: seq_before,
+            text: "STALE_OCR_TEXT".into(),
+            mode: OcrMode::SilentCopyToClipboard,
+            latency_ms: 12,
+        });
+        assert_ne!(
+            st.active_ocr_engine().unwrap().recognized_text,
+            "STALE_OCR_TEXT"
+        );
+        // Inject matching OcrCompleted for latest_seq: accepted
+        st.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
+            request_id: slex_core::RequestId(778),
+            client_seq: latest_seq,
+            text: "FRESH_JA_TEXT".into(),
+            mode: OcrMode::SilentCopyToClipboard,
+            latency_ms: 15,
+        });
+        assert_eq!(
+            st.active_ocr_engine().unwrap().recognized_text,
+            "FRESH_JA_TEXT"
+        );
+
+        // OCR view renders real preview element & 1:1 HiDPI zoom renders 16x32 @ 2.0x as 8x16 logical px
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, windows::view_ocr_window, (840.0, 460.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("ocr-preview-fit").is_some());
+        tap_key(&mut rt, "ocr-zoom");
+        assert!(rt.state.ocr_session.preview_zoomed);
+        assert!(rt.find("ocr-preview-zoom-scroll").is_some());
+        let zoom_img = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ocr-preview-zoom-img"))
+            .expect("1:1 zoom image node should exist");
+        assert!(
+            (zoom_img.rect[2] - 8.0).abs() < 0.5,
+            "expected 8.0 logical w, got {}",
+            zoom_img.rect[2]
+        );
+        assert!(
+            (zoom_img.rect[3] - 16.0).abs() < 0.5,
+            "expected 16.0 logical h, got {}",
+            zoom_img.rect[3]
+        );
+    }
 }
