@@ -1074,6 +1074,60 @@ impl SlexAppState {
         let _ = self.send_backend_cmd_to(BackendCommand::CancelTranslation, NoticeTarget::Mini);
     }
 
+    pub fn recompute_translation_phase(&mut self) {
+        if self.providers.iter().any(|p| p.streaming) {
+            self.translation_phase = TranslationPhase::Streaming;
+            return;
+        }
+        let any_ok = self.providers.iter().any(|p| p.enabled && p.completed);
+        let any_err = self
+            .providers
+            .iter()
+            .any(|p| p.enabled && p.error.is_some());
+        self.translation_phase = match (any_ok, any_err) {
+            (true, _) => TranslationPhase::Completed,
+            (false, true) => TranslationPhase::Failed,
+            (false, false) => TranslationPhase::Idle,
+        };
+    }
+
+    pub fn retry_active_provider(&mut self) {
+        let Some(provider_id) = self.active_provider_id.clone() else {
+            return;
+        };
+        let Some(request_id) = self.active_request_id else {
+            self.mini_notice = Some("当前翻译会话已结束，请按 Enter 重新翻译".into());
+            return;
+        };
+        let Some(p) = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider_id && p.enabled)
+        else {
+            return;
+        };
+        p.error = None;
+        p.translation.clear();
+        p.completed = false;
+        p.latency_ms = None;
+        p.streaming = true;
+        self.translation_phase = TranslationPhase::Streaming;
+        self.mini_notice = None;
+        if !self.send_backend_cmd_to(
+            BackendCommand::RetryProvider {
+                request_id,
+                provider_id: provider_id.clone(),
+            },
+            NoticeTarget::Mini,
+        ) {
+            if let Some(p) = self.providers.iter_mut().find(|p| p.id == provider_id) {
+                p.streaming = false;
+                p.error.clone_from(&self.mini_notice);
+            }
+            self.recompute_translation_phase();
+        }
+    }
+
     pub fn trigger_copy_mini(&mut self) {
         let Some(text) = self.copyable_mini_text() else {
             self.copied_feedback = false;
@@ -2162,6 +2216,7 @@ impl SlexAppState {
                     item.streaming = false;
                     item.completed = false;
                     item.error = Some(error);
+                    self.recompute_translation_phase();
                     return true;
                 }
                 false

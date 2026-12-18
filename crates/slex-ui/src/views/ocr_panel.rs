@@ -187,16 +187,20 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             )
     };
 
-    let left_pane = col()
+    let mut left_pane = col()
         .grow(1.0)
         .min_w(0.0)
-        .min_h(260.0)
         .px(24.0)
         .py(24.0)
         .center()
         .fill(t.window_bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
         .child(preview_card);
+    left_pane = if s.is_demo_scene {
+        left_pane.min_h(260.0)
+    } else {
+        left_pane.h_full().min_h(0.0)
+    };
 
     // Right Pane — Top Control Bar + Result Area
     let lang_select = select_dropdown(
@@ -322,22 +326,41 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             } else {
                 (raw, false)
             };
-            text(display)
-                .font(body_font)
-                .color(if muted {
-                    t.text_secondary
-                } else {
-                    t.text_primary
-                })
-                .wrap()
+            col()
+                .key("ocr-result-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text(display)
+                        .key("ocr-result-text")
+                        .font(body_font)
+                        .color(if muted {
+                            t.text_secondary
+                        } else {
+                            t.text_primary
+                        })
+                        .wrap()
+                        .selectable(!muted),
+                )
         },
         |err| {
-            row()
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(t.error_bg)
-                .child(text(err).font(typo::BODY_MD).color(t.error).wrap())
+            col()
+                .key("ocr-result-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    row().px(10.0).py(6.0).radius(6.0).fill(t.error_bg).child(
+                        text(err)
+                            .font(typo::BODY_MD)
+                            .color(t.error)
+                            .wrap()
+                            .selectable(true),
+                    ),
+                )
         },
     );
 
@@ -360,10 +383,9 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         SlexAppState::trigger_copy_ocr,
     ));
 
-    let right_body = col()
+    let mut right_body = col()
         .w_full()
         .grow(1.0)
-        .min_h(210.0)
         .px(16.0)
         .py(16.0)
         .justify_between()
@@ -371,13 +393,21 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .fill(t.window_bg)
         .child(result_content)
         .child(ocr_actions);
+    right_body = if s.is_demo_scene {
+        right_body.min_h(210.0)
+    } else {
+        right_body.min_h(0.0)
+    };
 
-    let right_pane = col()
+    let mut right_pane = col()
         .grow(1.0)
         .min_w(0.0)
         .fill(t.window_bg)
         .child(right_top_bar)
         .child(right_body);
+    if !s.is_demo_scene {
+        right_pane = right_pane.h_full().min_h(0.0);
+    }
 
     let split_body = row().w_full().child(left_pane).child(right_pane);
 

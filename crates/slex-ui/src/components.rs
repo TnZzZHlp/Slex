@@ -376,11 +376,35 @@ pub fn setting_row(title: &str, subtitle: Option<&str>, control: El, t: &SlexThe
         .child(control)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderTabStatus {
+    Idle,
+    Streaming,
+    Ready,
+    Error,
+}
+
 /// Single pill tab inside the bottom source / OCR switcher bar.
 pub fn source_tab_pill<F>(key: String, name: &str, active: bool, t: &SlexTheme, on_press: F) -> El
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
+    source_tab_pill_with_status(key, name, active, ProviderTabStatus::Idle, t, on_press)
+}
+
+/// Single pill tab with live status indicator dot (active / streaming / error).
+pub fn source_tab_pill_with_status<F>(
+    key: String,
+    name: &str,
+    active: bool,
+    status: ProviderTabStatus,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
+    let dot_key = format!("{key}-status");
     let mut btn = row()
         .key(key)
         .role("tab")
@@ -394,18 +418,33 @@ where
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_press(s));
 
+    let dot_color = match status {
+        ProviderTabStatus::Error => Some(t.error),
+        ProviderTabStatus::Streaming => Some(if active {
+            t.primary
+        } else {
+            t.text_secondary.alpha(0.75)
+        }),
+        ProviderTabStatus::Ready | ProviderTabStatus::Idle => active.then_some(t.primary),
+    };
+
     if active {
-        btn = btn
-            .fill(t.active_tab_bg)
-            .border(1.0, t.border)
-            .shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2)
-            .child(el().size(6.0, 6.0).radius(3.0).fill(t.primary))
-            .child(text(name).font(typo::LABEL_LG).color(t.text_primary));
+        btn = btn.fill(t.active_tab_bg).border(1.0, t.border).shadow(
+            t.tab_shadow.0,
+            t.tab_shadow.1,
+            t.tab_shadow.2,
+        );
     } else {
-        btn = btn
-            .fill(Color::TRANSPARENT)
-            .hover_fill(t.hover_bg)
-            .child(text(name).font(typo::LABEL_LG).color(t.text_secondary));
+        btn = btn.fill(Color::TRANSPARENT).hover_fill(t.hover_bg);
     }
-    btn
+
+    if let Some(c) = dot_color {
+        btn = btn.child(el().key(dot_key).size(6.0, 6.0).radius(3.0).fill(c));
+    }
+
+    btn.child(text(name).font(typo::LABEL_LG).color(if active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    }))
 }

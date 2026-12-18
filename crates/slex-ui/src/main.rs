@@ -1148,4 +1148,196 @@ mod tests {
             zoom_img.rect[3]
         );
     }
+
+    #[test]
+    fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
+        let (mut st, _mock) = mock_platform_state("step5-polish");
+        st.backend = Some(BackendHandle::spawn(st.config.clone(), None, None).unwrap());
+        // 50-line long source text to stress height allocation
+        st.source_input = rune::TextEdit::new("Long source paragraph line\n".repeat(50));
+
+        // Ensure we have at least 2 enabled providers: first completed with latency, second errored
+        let p0_id = st.providers[0].id.clone();
+        st.providers[0].enabled = true;
+        st.providers[0].completed = true;
+        st.providers[0].latency_ms = Some(42);
+        st.providers[0].translation = "这是一段非常长的翻译测试结果。\n".repeat(40);
+        st.active_provider_id = Some(p0_id.clone());
+
+        if st.providers.len() < 2 {
+            st.providers.push(state::ProviderItem {
+                id: "err-prov".into(),
+                name: "ErrProv".into(),
+                meta: "AI".into(),
+                group: state::SourceGroup::Ai,
+                enabled: true,
+                translation: String::new(),
+                streaming: false,
+                completed: false,
+                error: Some("network timeout".into()),
+                latency_ms: None,
+            });
+        } else {
+            st.providers[1].enabled = true;
+            st.providers[1].error = Some("network timeout".into());
+        }
+        let p1_id = st.providers[1].id.clone();
+        st.active_request_id = Some(slex_core::RequestId(101));
+
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        // 1. 600x420 with 50-line source + 40-line result: non-collapsed result scroll & tabs inside window
+        let mut rt = Runtime::new(st, windows::view_mini_window, (600.0, 420.0), env);
+        rt.frame(0.0);
+
+        let scroll_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-result-scroll"))
+            .expect("mini-result-scroll should exist");
+        assert!(
+            scroll_el.rect[3] >= 40.0,
+            "mini-result-scroll collapsed: {:?}",
+            scroll_el.rect
+        );
+        assert!(
+            scroll_el.rect[1] + scroll_el.rect[3] <= 420.5,
+            "mini-result-scroll overflowed 420px window: {:?}",
+            scroll_el.rect
+        );
+        let tabs_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-source-tabs"))
+            .expect("mini-source-tabs should remain visible");
+        assert!(
+            tabs_el.rect[1] + tabs_el.rect[3] <= 420.5,
+            "mini-source-tabs pushed off-screen at 600x420: {:?}",
+            tabs_el.rect
+        );
+
+        // Latency badge shows "42 ms" and inactive errored provider still shows its status dot
+        let badge = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-latency-badge"))
+            .expect("mini-latency-badge should render");
+        assert_eq!(badge.text.as_deref(), Some("42 ms"));
+        let err_dot_key = format!("mini-source-tab-{p1_id}-status");
+        assert!(
+            rt.find(&err_dot_key).is_some(),
+            "inactive errored provider tab should show error status dot"
+        );
+
+        // 2. Minimum window size 460x320: tabs stay inside window and clicking errored tab + retry works
+        let mut small_rt = Runtime::new(rt.state, windows::view_mini_window, (460.0, 320.0), env);
+        small_rt.frame(0.0);
+        let small_scroll = small_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-result-scroll"))
+            .expect("mini-result-scroll should exist at 460x320");
+        assert!(
+            small_scroll.rect[3] >= 36.0 && small_scroll.rect[1] + small_scroll.rect[3] <= 320.5,
+            "mini-result-scroll invalid at 460x320: {:?}",
+            small_scroll.rect
+        );
+        let small_tabs = small_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("mini-source-tabs"))
+            .expect("mini-source-tabs should exist at 460x320");
+        assert!(
+            small_tabs.rect[1] + small_tabs.rect[3] <= 320.5,
+            "mini-source-tabs overflowed 460x320: {:?}",
+            small_tabs.rect
+        );
+
+        // Click errored tab at 460x320 and click Retry -> backend rejects unknown RequestId(101)
+        // and emits ProviderFailed, so UI must NOT stay stuck in Streaming!
+        tap_key(&mut small_rt, &format!("mini-source-tab-{p1_id}"));
+        assert!(small_rt.find("mini-retry-provider").is_some());
+        tap_key(&mut small_rt, "mini-retry-provider");
+
+        let mut rejected = false;
+        for _ in 0..80 {
+            small_rt.state.poll_tick(0.0);
+            let p1 = small_rt
+                .state
+                .providers
+                .iter()
+                .find(|p| p.id == p1_id)
+                .unwrap();
+            if !p1.streaming && p1.error.is_some() {
+                rejected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            rejected,
+            "backend rejection of stale RetryProvider must clear streaming and restore error"
+        );
+        assert_ne!(
+            small_rt.state.translation_phase,
+            state::TranslationPhase::Streaming
+        );
+
+        // 3. Real translation + real single-provider retry lifecycle
+        let mut st_real = small_rt.state;
+        st_real.source_input = rune::TextEdit::new("Hello retry");
+        st_real.select_provider_by_id(&p0_id);
+        st_real.trigger_translate();
+        let mut completed = false;
+        for _ in 0..100 {
+            st_real.poll_tick(0.0);
+            if st_real.active_request_id.is_some()
+                && st_real
+                    .providers
+                    .iter()
+                    .find(|p| p.id == p0_id)
+                    .is_some_and(|p| p.completed)
+            {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(completed, "initial real translation should complete");
+
+        st_real.retry_active_provider();
+        let mut retried_ok = false;
+        for _ in 0..100 {
+            st_real.poll_tick(0.0);
+            if st_real
+                .providers
+                .iter()
+                .find(|p| p.id == p0_id)
+                .is_some_and(|p| p.completed && !p.streaming && !p.translation.is_empty())
+            {
+                retried_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(retried_ok, "real single-provider retry should complete");
+
+        // 4. OCR long text stays bounded inside OCR window with positive scroll height
+        st_real.ocr_engines[0].recognized_text = "Long OCR recognized line\n".repeat(45);
+        let mut ocr_rt = Runtime::new(st_real, windows::view_ocr_window, (840.0, 460.0), env);
+        ocr_rt.frame(0.0);
+        let ocr_scroll = ocr_rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ocr-result-scroll"))
+            .expect("ocr-result-scroll should exist");
+        assert!(
+            ocr_scroll.rect[3] >= 40.0 && ocr_scroll.rect[1] + ocr_scroll.rect[3] <= 460.5,
+            "ocr-result-scroll invalid: {:?}",
+            ocr_scroll.rect
+        );
+        assert!(ocr_rt.find("ocr-result-text").is_some());
+    }
 }

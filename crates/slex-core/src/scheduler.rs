@@ -431,17 +431,27 @@ impl Scheduler {
     /// `TranslationFinished` is emitted once all providers in the operation reach a terminal state.
     pub fn retry_provider(&mut self, request_id: RequestId, provider_id: &str) -> bool {
         let internal_tx = self.internal_tx.clone();
+        let reject = |scheduler: &mut Self, reason: &str| {
+            scheduler.commit(BackendEvent::ProviderFailed {
+                request_id,
+                provider_id: provider_id.to_string(),
+                attempt_id: AttemptId(0),
+                error: reason.to_string(),
+            });
+            false
+        };
+
         let Some(active) = self.operation_by_id_mut(request_id) else {
-            return false;
+            return reject(self, "当前翻译会话已结束，请重新发起翻译");
         };
         if active.cancel.is_cancelled() {
-            return false;
+            return reject(self, "当前翻译已取消，无法单独重试");
         }
         let OperationPhase::Translating(trans) = &mut active.phase else {
-            return false;
+            return reject(self, "当前任务尚未进入翻译阶段，无法重试");
         };
         let Some(run) = trans.providers.get_mut(provider_id) else {
-            return false;
+            return reject(self, "当前翻译会话中未找到该翻译源");
         };
 
         run.cancel.cancel();

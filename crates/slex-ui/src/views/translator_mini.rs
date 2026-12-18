@@ -4,8 +4,8 @@ use rune::{
 };
 
 use crate::components::{
-    copy_button, icon_button, icon_button_tx, select_dropdown_labeled, source_tab_pill,
-    status_banner, v_divider,
+    ProviderTabStatus, copy_button, icon_button, icon_button_tx, select_dropdown_labeled,
+    source_tab_pill_with_status, status_banner, v_divider,
 };
 use crate::icons;
 use crate::state::{
@@ -19,18 +19,45 @@ use crate::windows;
 pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let body_font = typo::body_lg(s.mini_body_font_size());
 
-    // Band 1 — Source Text Input (padding: 24px, borderless 4-row textarea)
-    let source_pane = col().w_full().px(24.0).py(24.0).fill(t.window_bg).child(
-        text_input(&s.source_input, body_font)
-            .key("mini-source-input")
-            .label("输入需要翻译的文本")
-            .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
-            .color(t.text_primary)
+    // Band 1 — Source Text Input (borderless scrollable textarea)
+    let source_input_el = text_input(&s.source_input, body_font)
+        .key("mini-source-input")
+        .label("输入需要翻译的文本")
+        .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
+        .color(t.text_primary)
+        .w_full()
+        .min_h(if s.is_demo_scene { 104.0 } else { 44.0 })
+        .on_edit(|st: &mut SlexAppState| &mut st.source_input)
+        .on_submit(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.trigger_translate());
+
+    let source_pane = if s.is_demo_scene {
+        col().w_full().px(24.0).py(24.0).fill(t.window_bg).child(
+            col()
+                .key("mini-source-scroll")
+                .w_full()
+                .max_h(160.0)
+                .scroll(ScrollSpec::default())
+                .child(source_input_el),
+        )
+    } else {
+        col()
             .w_full()
-            .min_h(104.0)
-            .on_edit(|st: &mut SlexAppState| &mut st.source_input)
-            .on_submit(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.trigger_translate()),
-    );
+            .grow(1.0)
+            .min_h(64.0)
+            .max_h(132.0)
+            .px(20.0)
+            .py(12.0)
+            .fill(t.window_bg)
+            .child(
+                col()
+                    .key("mini-source-scroll")
+                    .w_full()
+                    .h_full()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(source_input_el),
+            )
+    };
 
     // Band 2 — Middle Language & Utility Bar
     let src_labels: Vec<&str> = SOURCE_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
@@ -162,7 +189,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         )
         .child(right_actions);
 
-    // Band 3 — Translation Result Area (padding: 24px, min-height: 156px)
+    // Band 3 — Translation Result Area (padding: 24px, min-height: 156px, scrollable + selectable)
     let active_provider = s.active_provider();
     let result_content = active_provider
         .and_then(|p| p.error.as_deref())
@@ -190,24 +217,87 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                 } else {
                     t.text_primary
                 };
-                col()
+                let mut scroll_box = col()
+                    .key("mini-result-scroll")
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(result_str).font(body_font).color(text_color).wrap())
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        text(result_str)
+                            .key("mini-result-text")
+                            .font(body_font)
+                            .color(text_color)
+                            .wrap()
+                            .selectable(!is_placeholder),
+                    );
+                if !s.is_demo_scene {
+                    scroll_box = scroll_box.h_full();
+                }
+                scroll_box
             },
             |err| {
-                col().grow(1.0).min_w(0.0).gap(8.0).child(
-                    row()
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(t.error_bg)
-                        .child(text(err).font(typo::BODY_MD).color(t.error).wrap()),
-                )
+                let mut err_box = col()
+                    .key("mini-result-scroll")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .gap(8.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        row().px(10.0).py(6.0).radius(6.0).fill(t.error_bg).child(
+                            text(err)
+                                .font(typo::BODY_MD)
+                                .color(t.error)
+                                .wrap()
+                                .selectable(true),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .key("mini-retry-provider")
+                            .role("button")
+                            .label("重试当前翻译源")
+                            .focusable(true)
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(6.0)
+                            .fill(t.surface_container)
+                            .hover_fill(t.hover_bg)
+                            .border(1.0, t.border)
+                            .motion(motion::SNAPPY)
+                            .on_press(SlexAppState::retry_active_provider)
+                            .child(text("重试").font(typo::LABEL_LG).color(t.text_primary)),
+                    );
+                if !s.is_demo_scene {
+                    err_box = err_box.h_full();
+                }
+                err_box
             },
         );
 
-    let mut result_actions = row().items_center().gap(4.0);
+    let mut result_actions = row().items_center().gap(6.0);
+    if !s.is_demo_scene {
+        if active_provider.is_some_and(|p| p.streaming) {
+            result_actions = result_actions.child(
+                text("翻译中...")
+                    .key("mini-latency-badge")
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+        } else if let Some(ms) = active_provider.and_then(|p| {
+            (!p.translation.is_empty())
+                .then_some(p.latency_ms)
+                .flatten()
+        }) {
+            result_actions = result_actions.child(
+                text(format!("{ms} ms"))
+                    .key("mini-latency-badge")
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+        }
+    }
     if s.is_demo_scene {
         result_actions = result_actions.child(icon_button(
             "mini-speak-target",
@@ -226,17 +316,32 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         SlexAppState::trigger_copy_mini,
     ));
 
-    let result_pane = row()
-        .w_full()
-        .min_h(156.0)
-        .px(24.0)
-        .py(24.0)
-        .gap(12.0)
-        .items_start()
-        .justify_between()
-        .fill(t.window_bg)
-        .child(result_content)
-        .child(result_actions);
+    let result_pane = if s.is_demo_scene {
+        row()
+            .w_full()
+            .min_h(156.0)
+            .px(24.0)
+            .py(24.0)
+            .gap(12.0)
+            .items_start()
+            .justify_between()
+            .fill(t.window_bg)
+            .child(result_content)
+            .child(result_actions)
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(64.0)
+            .px(20.0)
+            .py(12.0)
+            .gap(12.0)
+            .items_start()
+            .justify_between()
+            .fill(t.window_bg)
+            .child(result_content)
+            .child(result_actions)
+    };
 
     // Band 4 — Bottom Source Switcher Bar
     let visible_providers = s.enabled_providers();
@@ -249,11 +354,21 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         }
         prev_group = Some(p.group);
         let active = active_id == Some(p.id.as_str());
+        let status = if p.error.is_some() {
+            ProviderTabStatus::Error
+        } else if p.streaming {
+            ProviderTabStatus::Streaming
+        } else if p.completed && !p.translation.is_empty() {
+            ProviderTabStatus::Ready
+        } else {
+            ProviderTabStatus::Idle
+        };
         let provider_id = p.id.clone();
-        tabs_row = tabs_row.child(source_tab_pill(
+        tabs_row = tabs_row.child(source_tab_pill_with_status(
             format!("mini-source-tab-{}", p.id),
             &p.name,
             active,
+            status,
             t,
             move |st| st.select_provider_by_id(&provider_id),
         ));
@@ -397,7 +512,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         return surface
             .child(source_pane)
             .child(middle_bar)
-            .child(result_pane.grow(1.0).min_h(120.0))
+            .child(result_pane)
             .child(bottom_bar);
     }
 
