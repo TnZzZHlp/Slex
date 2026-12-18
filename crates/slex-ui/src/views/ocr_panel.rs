@@ -195,16 +195,26 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     let result_content = s.ocr_session.error.as_deref().map_or_else(
         || {
             let raw = s.current_ocr_display_text();
-            let (display, muted) = if s.ocr_session.running {
-                ("正在识别图像文本...", true)
-            } else if raw.is_empty() {
-                (
-                    match s.ocr_mode {
-                        OcrOutputMode::Original => "等待 OCR 识别结果...",
-                        OcrOutputMode::Translated => "等待 OCR 译文结果...",
-                    },
-                    true,
-                )
+            let (display, muted) = if raw.is_empty() {
+                if s.ocr_session.running {
+                    let has_recognized = s
+                        .active_ocr_engine()
+                        .is_some_and(|e| !e.recognized_text.is_empty());
+                    let loading = if has_recognized && s.ocr_mode == OcrOutputMode::Translated {
+                        "正在翻译识别文本..."
+                    } else {
+                        "正在识别图像文本..."
+                    };
+                    (loading, true)
+                } else {
+                    (
+                        match s.ocr_mode {
+                            OcrOutputMode::Original => "等待 OCR 识别结果...",
+                            OcrOutputMode::Translated => "等待 OCR 译文结果...",
+                        },
+                        true,
+                    )
+                }
             } else {
                 (raw, false)
             };
@@ -281,20 +291,28 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     );
 
     let mut engine_tabs = row().items_center().gap(4.0).pr(8.0);
-    let mut prev_group: Option<OcrGroup> = None;
-    for (idx, eng) in s.ocr_engines.iter().enumerate() {
-        if prev_group == Some(OcrGroup::Local) && eng.group == OcrGroup::Vlm {
-            engine_tabs = engine_tabs.child(el().px(4.0).child(v_divider(14.0, t)));
+    if s.ocr_engines.is_empty() {
+        engine_tabs = engine_tabs.child(
+            text("未启用 OCR 引擎")
+                .font(typo::LABEL_SM)
+                .color(t.text_secondary),
+        );
+    } else {
+        let mut prev_group: Option<OcrGroup> = None;
+        for (idx, eng) in s.ocr_engines.iter().enumerate() {
+            if prev_group.is_some_and(|pg| pg != eng.group) {
+                engine_tabs = engine_tabs.child(el().px(4.0).child(v_divider(14.0, t)));
+            }
+            prev_group = Some(eng.group);
+            let active = idx == s.active_ocr_engine_idx;
+            engine_tabs = engine_tabs.child(source_tab_pill(
+                format!("ocr-engine-tab-{}", eng.id),
+                &eng.name,
+                active,
+                t,
+                move |st| st.select_ocr_engine(idx),
+            ));
         }
-        prev_group = Some(eng.group);
-        let active = idx == s.active_ocr_engine_idx;
-        engine_tabs = engine_tabs.child(source_tab_pill(
-            format!("ocr-engine-tab-{}", eng.id),
-            &eng.name,
-            active,
-            t,
-            move |st| st.select_ocr_engine(idx),
-        ));
     }
 
     let engine_scroll = row()

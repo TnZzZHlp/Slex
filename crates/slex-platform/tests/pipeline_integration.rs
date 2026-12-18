@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
+use slex_core::config::{OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, AttemptId, BackendCommand, BackendEvent, BackendHandle, ImageData, Language,
     MockScenario, OcrBlock, OcrMode, OcrResult, Rect, RequestId, TriggerSource,
@@ -11,9 +11,14 @@ use slex_platform::{MockPlatform, NativeOcr, PlatformResult};
 
 fn test_config() -> AppConfig {
     let mut cfg = AppConfig::default();
-    cfg.ocr.backend = OcrBackendConfig::SystemNative {
-        language_hint: None,
-    };
+    cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "system_native".into(),
+        name: "System OCR".into(),
+        enabled: true,
+        kind: OcrBackendConfig::SystemNative {
+            language_hint: None,
+        },
+    }];
     cfg.translators = vec![
         TranslatorConfig {
             id: "stream_engine".into(),
@@ -102,6 +107,7 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
             }),
             mode: OcrMode::TranslateAndShow,
             language_hint: None,
+            engine_id: None,
             client_seq: 1,
         })
         .unwrap();
@@ -173,6 +179,7 @@ async fn p0_01_ocr_and_manual_translation_run_in_independent_concurrent_slots() 
             crop: None,
             mode: OcrMode::TranslateAndShow,
             language_hint: None,
+            engine_id: None,
             client_seq: 1,
         })
         .unwrap();
@@ -258,6 +265,7 @@ async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
             crop: None,
             mode: OcrMode::TranslateAndShow,
             language_hint: None,
+            engine_id: None,
             client_seq: 1,
         })
         .unwrap();
@@ -378,6 +386,7 @@ async fn p0_08_drop_is_non_blocking_even_with_slow_native_ocr() {
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
             language_hint: None,
+            engine_id: None,
             client_seq: 1,
         })
         .unwrap();
@@ -446,6 +455,7 @@ async fn ocr_silent_copy_does_not_trigger_translation() {
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
             language_hint: None,
+            engine_id: None,
             client_seq: 1,
         })
         .unwrap();
@@ -575,12 +585,17 @@ async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dy
 
     // 1. Invalid VLM OCR config (empty base_url/model) must be rejected transactionally.
     let mut bad_ocr_cfg = test_config();
-    bad_ocr_cfg.ocr.backend = OcrBackendConfig::VlmOpenAi {
-        base_url: String::new(),
-        api_key: String::new(),
-        model: String::new(),
-        prompt: "ocr".into(),
-    };
+    bad_ocr_cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "vlm_bad".into(),
+        name: "Bad VLM".into(),
+        enabled: true,
+        kind: OcrBackendConfig::VlmOpenAi {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            prompt: "ocr".into(),
+        },
+    }];
     handle
         .send(BackendCommand::UpdateConfig(Box::new(bad_ocr_cfg)))
         .unwrap();
@@ -589,9 +604,14 @@ async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dy
 
     // 2. Valid hot-reload updating SystemNative language_hint succeeds and drives native OCR.
     let mut updated_cfg = test_config();
-    updated_cfg.ocr.backend = OcrBackendConfig::SystemNative {
-        language_hint: Some("ja".into()),
-    };
+    updated_cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "system_native".into(),
+        name: "System OCR".into(),
+        enabled: true,
+        kind: OcrBackendConfig::SystemNative {
+            language_hint: Some("ja".into()),
+        },
+    }];
     handle
         .send(BackendCommand::UpdateConfig(Box::new(updated_cfg)))
         .unwrap();
@@ -629,6 +649,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
             language_hint: None,
+            engine_id: None,
             client_seq: 10,
         })
         .unwrap();
@@ -672,6 +693,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             crop: None,
             mode: OcrMode::SilentCopyToClipboard,
             language_hint: None,
+            engine_id: None,
             client_seq: 11,
         })
         .unwrap();
@@ -711,5 +733,79 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
         }
     }
     assert!(tr_done, "CancelOcr must not cancel manual translation");
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn multi_ocr_engines_dispatch_by_engine_id_and_default_order() {
+    let mut cfg = test_config();
+    cfg.ocr.engines = vec![
+        OcrEngineConfig {
+            id: "ocr_first".into(),
+            name: "First OCR".into(),
+            enabled: true,
+            kind: OcrBackendConfig::Mock {
+                fixed_text: "from first".into(),
+            },
+        },
+        OcrEngineConfig {
+            id: "ocr_second".into(),
+            name: "Second OCR".into(),
+            enabled: true,
+            kind: OcrBackendConfig::Mock {
+                fixed_text: "from second".into(),
+            },
+        },
+    ];
+
+    let mut handle = BackendHandle::spawn(cfg, None, None).unwrap();
+    let img = ImageData::new_rgba(2, 2, vec![255; 16]).unwrap();
+
+    // 1. Default (engine_id: None) picks first enabled engine.
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 1,
+        })
+        .unwrap();
+
+    while let Some(ev) = handle.recv_event().await {
+        if let BackendEvent::OcrCompleted {
+            engine_id, text, ..
+        } = ev
+        {
+            assert_eq!(engine_id, "ocr_first");
+            assert_eq!(text, "from first");
+            break;
+        }
+    }
+
+    // 2. Explicit engine_id dispatches to the requested engine.
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: Some("ocr_second".into()),
+            client_seq: 2,
+        })
+        .unwrap();
+
+    while let Some(ev) = handle.recv_event().await {
+        if let BackendEvent::OcrCompleted {
+            engine_id, text, ..
+        } = ev
+        {
+            assert_eq!(engine_id, "ocr_second");
+            assert_eq!(text, "from second");
+            break;
+        }
+    }
+
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
 }

@@ -56,6 +56,7 @@ pub enum BackendCommand {
         crop: Option<Rect>,
         mode: OcrMode,
         language_hint: Option<String>,
+        engine_id: Option<String>,
         client_seq: u64,
     },
     /// Transactionally validate and hot-reload backend configuration.
@@ -120,12 +121,16 @@ pub enum BackendEvent {
         request_id: RequestId,
         #[serde(default)]
         client_seq: u64,
+        #[serde(default)]
+        engine_id: String,
         mode: OcrMode,
     },
     OcrCompleted {
         request_id: RequestId,
         #[serde(default)]
         client_seq: u64,
+        #[serde(default)]
+        engine_id: String,
         text: String,
         latency_ms: u64,
         mode: OcrMode,
@@ -134,6 +139,8 @@ pub enum BackendEvent {
         request_id: RequestId,
         #[serde(default)]
         client_seq: u64,
+        #[serde(default)]
+        engine_id: String,
         error: String,
     },
     ConfigUpdated,

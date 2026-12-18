@@ -11,7 +11,8 @@ pub mod translator;
 pub mod types;
 
 pub use config::{
-    AppConfig, ConfigStore, LogLevel, ProxyMode, SavedWindowPlacement, ThemePreference, UiConfig,
+    AppConfig, ConfigStore, LogLevel, OcrOutputView, ProxyMode, SavedWindowPlacement,
+    ThemePreference, UiConfig,
 };
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};

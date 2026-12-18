@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
+use slex_core::config::{OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, MockScenario, OcrMode, Rect,
 };
@@ -45,9 +45,14 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     let services = platform.into_services();
 
     let mut cfg = AppConfig::default();
-    cfg.ocr.backend = OcrBackendConfig::SystemNative {
-        language_hint: Some("en".into()),
-    };
+    cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "system_native".into(),
+        name: "System OCR".into(),
+        enabled: true,
+        kind: OcrBackendConfig::SystemNative {
+            language_hint: Some("en".into()),
+        },
+    }];
     cfg.translators = vec![
         TranslatorConfig {
             id: "mock_llm".into(),
@@ -94,6 +99,7 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
         }),
         mode: OcrMode::TranslateAndShow,
         language_hint: None,
+        engine_id: None,
         client_seq: 1,
     })?;
 

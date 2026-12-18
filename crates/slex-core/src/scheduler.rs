@@ -6,10 +6,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::config::{AppConfig, OcrBackendConfig};
+use crate::config::AppConfig;
 use crate::error::CoreResult;
 use crate::http::build_http_client;
-use crate::ocr::{OcrEngine, build_ocr_engine};
+use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine};
 use crate::protocol::{BackendEvent, OperationSlot, TriggerSource};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
@@ -164,7 +164,7 @@ struct ActiveTranslation {
 }
 
 enum OperationPhase {
-    Recognizing { mode: OcrMode },
+    Recognizing { mode: OcrMode, engine_id: String },
     Translating(ActiveTranslation),
     Failed,
 }
@@ -182,7 +182,7 @@ pub struct Scheduler {
     config: AppConfig,
     translators: Vec<Arc<dyn Translator>>,
     system_ocr: Option<Arc<dyn OcrEngine>>,
-    active_ocr: Option<(Arc<dyn OcrEngine>, Option<String>)>,
+    ocr_engines: Vec<BuiltOcrEngine>,
 
     next_id: u64,
     active_translation: Option<ActiveOperation>,
@@ -201,12 +201,12 @@ impl Scheduler {
         event_queue: Arc<EventQueue>,
         wake: Option<WakeCallback>,
     ) -> CoreResult<Self> {
-        let (translators, active_ocr) = build_runtime_engines(&config, system_ocr.clone())?;
+        let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.clone())?;
         Ok(Self {
             config,
             translators,
             system_ocr,
-            active_ocr,
+            ocr_engines,
             next_id: 1,
             active_translation: None,
             active_ocr_op: None,
@@ -220,10 +220,10 @@ impl Scheduler {
     /// On error, existing config and engines remain untouched and `ConfigUpdateFailed` is emitted.
     pub fn update_config(&mut self, new_config: AppConfig) {
         match build_runtime_engines(&new_config, self.system_ocr.clone()) {
-            Ok((translators, active_ocr)) => {
+            Ok((translators, ocr_engines)) => {
                 self.config = new_config;
                 self.translators = translators;
-                self.active_ocr = active_ocr;
+                self.ocr_engines = ocr_engines;
                 self.commit(BackendEvent::ConfigUpdated);
             }
             Err(err) => {
@@ -492,32 +492,62 @@ impl Scheduler {
         crop: Option<Rect>,
         mode: OcrMode,
         language_hint_override: Option<String>,
+        requested_engine_id: Option<String>,
         client_seq: u64,
     ) -> RequestId {
         self.cancel_ocr();
         let op_id = self.alloc_request_id();
-        self.commit(BackendEvent::OcrStarted {
-            request_id: op_id,
-            client_seq,
-            mode,
-        });
 
-        let Some((engine, default_lang_hint)) = self.active_ocr.clone() else {
+        let resolved = if let Some(req_id) = requested_engine_id.as_deref() {
+            self.ocr_engines.iter().find(|e| e.id == req_id).cloned()
+        } else {
+            let preferred_id = self.config.ocr.resolve_default_engine_id();
+            preferred_id
+                .and_then(|id| self.ocr_engines.iter().find(|e| e.id == id))
+                .or_else(|| self.ocr_engines.first())
+                .cloned()
+        };
+
+        let Some(built) = resolved else {
+            let fallback_id = requested_engine_id.clone().unwrap_or_default();
+            self.commit(BackendEvent::OcrStarted {
+                request_id: op_id,
+                client_seq,
+                engine_id: fallback_id.clone(),
+                mode,
+            });
+            let error = match requested_engine_id {
+                Some(id) => format!(
+                    "OCR engine '{id}' is not enabled or not available on this platform"
+                ),
+                None => "no OCR engine configured or available on this platform".into(),
+            };
             self.commit(BackendEvent::OcrFailed {
                 request_id: op_id,
                 client_seq,
-                error: "no OCR engine configured or available on this platform".into(),
+                engine_id: fallback_id,
+                error,
             });
             return op_id;
         };
-        let lang_hint = language_hint_override.or(default_lang_hint);
+
+        let engine_id = built.id.clone();
+        let engine = built.engine;
+        let lang_hint = language_hint_override.or(built.default_language_hint);
+
+        self.commit(BackendEvent::OcrStarted {
+            request_id: op_id,
+            client_seq,
+            engine_id: engine_id.clone(),
+            mode,
+        });
 
         let cancel = CancellationToken::new();
         self.active_ocr_op = Some(ActiveOperation {
             id: op_id,
             client_seq,
             cancel: cancel.clone(),
-            phase: OperationPhase::Recognizing { mode },
+            phase: OperationPhase::Recognizing { mode, engine_id },
         });
 
         let internal_tx = self.internal_tx.clone();
@@ -607,14 +637,16 @@ impl Scheduler {
                 if active.id != operation_id || active.cancel.is_cancelled() {
                     return;
                 }
-                let OperationPhase::Recognizing { mode } = active.phase else {
+                let OperationPhase::Recognizing { mode, ref engine_id } = active.phase else {
                     return;
                 };
+                let engine_id = engine_id.clone();
 
                 let client_seq = active.client_seq;
                 self.commit(BackendEvent::OcrCompleted {
                     request_id: operation_id,
                     client_seq,
+                    engine_id,
                     text: text.clone(),
                     latency_ms,
                     mode,
@@ -649,14 +681,16 @@ impl Scheduler {
                 if active.id != operation_id || active.cancel.is_cancelled() {
                     return;
                 }
-                if !matches!(active.phase, OperationPhase::Recognizing { .. }) {
+                let OperationPhase::Recognizing { ref engine_id, .. } = active.phase else {
                     return;
-                }
+                };
+                let engine_id = engine_id.clone();
                 let client_seq = active.client_seq;
                 active.phase = OperationPhase::Failed;
                 self.commit(BackendEvent::OcrFailed {
                     request_id: operation_id,
                     client_seq,
+                    engine_id,
                     error,
                 });
             }
@@ -793,10 +827,7 @@ impl Scheduler {
     }
 }
 
-type BuiltEngines = (
-    Vec<Arc<dyn Translator>>,
-    Option<(Arc<dyn OcrEngine>, Option<String>)>,
-);
+type BuiltEngines = (Vec<Arc<dyn Translator>>, Vec<BuiltOcrEngine>);
 
 fn build_runtime_engines(
     config: &AppConfig,
@@ -811,14 +842,16 @@ fn build_runtime_engines(
         .map(|t| build_translator(t, http.clone()))
         .collect();
 
-    // Only allow `None` when `SystemNative` is selected without an injected platform OCR backend;
-    // explicit VLM / Mock configuration errors MUST surface and roll back transactional updates.
-    let active_ocr = match (&config.ocr.backend, &system_ocr) {
-        (OcrBackendConfig::SystemNative { .. }, None) => None,
-        _ => Some(build_ocr_engine(&config.ocr.backend, http, system_ocr)?),
-    };
+    // Only allow skipping `SystemNative` without an injected platform OCR backend;
+    // explicit VLM / Mock configuration errors on enabled engines MUST surface and roll back updates.
+    let mut ocr_engines = Vec::new();
+    for entry in config.ocr.engines.iter().filter(|e| e.enabled) {
+        if let Some(built) = build_ocr_engine(entry, http.clone(), system_ocr.clone())? {
+            ocr_engines.push(built);
+        }
+    }
 
-    Ok((translators, active_ocr))
+    Ok((translators, ocr_engines))
 }
 
 fn spawn_provider_attempt(

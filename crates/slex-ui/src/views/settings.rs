@@ -1,5 +1,5 @@
 use rune::tok::motion;
-use rune::{Color, El, ScrollSpec, SystemMaterial, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, ScrollSpec, Side, SystemMaterial, col, el, icon, row, text, text_input};
 
 use crate::components::{
     h_divider, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row,
@@ -8,11 +8,11 @@ use crate::components::{
 use crate::icons;
 use crate::shell;
 use crate::state::{
-    ActiveScreen, ConfigSaveState, DraftField, SETTINGS_DEFAULT_SOURCE_CHOICES,
-    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS,
-    SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_BACKEND_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS,
+    ActiveScreen, ConfigSaveState, DraftField, OcrDraftField, OcrDraftKind, OcrPreset,
+    SETTINGS_DEFAULT_SOURCE_CHOICES, SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS,
+    SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS,
     SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState,
-    TranslatorDraftKind, choice_index_for_language, language_label,
+    TranslatorDraftKind, TranslatorPreset, choice_index_for_language, language_label,
 };
 use crate::theme::{SlexTheme, typo};
 
@@ -241,7 +241,7 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
 
     let tab_body = match tab {
         SettingsTab::General => view_general_tab(s, t, layer),
-        SettingsTab::Sources => view_sources_tab(s, t),
+        SettingsTab::Sources => view_sources_tab(s, t, layer),
         SettingsTab::Ocr => view_ocr_tab(s, t, layer),
         SettingsTab::Shortcuts => view_shortcuts_tab(s, t),
         SettingsTab::Appearance => view_appearance_tab(s, t, layer),
@@ -258,23 +258,25 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
         .gap(18.0)
         .child(tab_body);
 
-    let mut content_pane = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .h_full()
-        .fill(t.window_bg)
-        .child(content_header);
-
+    let mut banner_slot = col().key("settings-banner-slot").w_full();
     if let Some(notice) = s.settings_banner_notice() {
-        content_pane = content_pane.child(status_banner(
+        banner_slot = banner_slot.child(status_banner(
             notice,
             t,
             SlexAppState::dismiss_settings_notice,
         ));
     }
 
-    content_pane = content_pane.child(body_scroll);
+    let content_pane = col()
+        .key("settings-content-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .fill(t.window_bg)
+        .child(content_header)
+        .child(banner_slot)
+        .child(body_scroll);
 
     if !s.is_demo_scene {
         let mut surface = row()
@@ -493,9 +495,21 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         .child(logging_group)
 }
 
-fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
+fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let enabled_count = s.draft_translators.iter().filter(|p| p.enabled).count();
     let total_count = s.draft_translators.len();
+    let add_menu_open = s.settings_dropdown == Some("settings-add-source");
+
+    if add_menu_open {
+        layer.push(
+            el().key("settings-add-source-backdrop")
+                .w_full()
+                .h_full()
+                .anchored_backdrop("settings-add-source")
+                .on_press(|st: &mut SlexAppState| st.settings_dropdown = None),
+        );
+        layer.push(build_add_translator_popover(t));
+    }
 
     let top_bar = row()
         .w_full()
@@ -504,7 +518,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
         .gap(12.0)
         .child(
             text(format!(
-                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可编辑密钥、调整顺序或添加新接口，更改将自动保存并生效。"
+                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可按协议类型添加多个服务商（如 OpenAI、Google Gemini、DeepSeek 等），更改自动保存。"
             ))
             .font(typo::BODY_MD)
             .color(t.text_secondary)
@@ -512,23 +526,13 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
             .grow(1.0)
             .min_w(0.0),
         )
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(small_action_btn(
-                    "settings-add-openai",
-                    "+ OpenAI / LLM",
-                    t,
-                    SlexAppState::add_openai_provider,
-                ))
-                .child(small_action_btn(
-                    "settings-add-deepl",
-                    "+ DeepL",
-                    t,
-                    SlexAppState::add_deepl_provider,
-                )),
-        );
+        .child(add_menu_trigger_btn(
+            "settings-add-source",
+            "+ 添加翻译来源",
+            add_menu_open,
+            t,
+            |st| toggle_dropdown(st, "settings-add-source"),
+        ));
 
     let mut card = col()
         .w_full()
@@ -611,6 +615,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
             draft.name.text.as_str()
         };
         let meta = draft.summary_meta();
+        let protocol_badge = draft.protocol_badge();
         let is_editing = s.editing_translator_id.as_deref() == Some(draft.id.as_str());
 
         let pid_toggle = draft.id.clone();
@@ -650,6 +655,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                 if is_editing { "收起" } else { "配置" },
                 t,
                 move |st| {
+                    st.settings_dropdown = None;
                     st.editing_translator_id =
                         if st.editing_translator_id.as_deref() == Some(pid_edit.as_str()) {
                             None
@@ -680,9 +686,15 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .child(
-                                text(display_name)
-                                    .font(typo::TITLE_SM)
-                                    .color(t.text_primary),
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(
+                                        text(display_name)
+                                            .font(typo::TITLE_SM)
+                                            .color(t.text_primary),
+                                    )
+                                    .child(protocol_badge_pill(protocol_badge, t)),
                             )
                             .child(text(meta).font(typo::LABEL_SM).color(t.text_secondary)),
                     ),
@@ -867,167 +879,324 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
 }
 
 fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
-    let mut engine_rows = vec![
-        setting_row(
-            "OCR 识别后端",
-            Some("选择离线系统原生 OCR 或云端视觉大模型（VLM）"),
-            select_dropdown(
-                "set-ocr-backend",
-                SETTINGS_OCR_BACKEND_OPTS,
-                s.ocr_backend_mode_idx,
-                true,
-                s.settings_dropdown == Some("set-ocr-backend"),
-                t,
-                layer,
-                |st| toggle_dropdown(st, "set-ocr-backend"),
-                |st| st.settings_dropdown = None,
-                |st, idx| {
-                    st.ocr_backend_mode_idx = idx;
-                    st.ocr_backend_dirty = true;
-                    st.draft_revision = st.draft_revision.wrapping_add(1);
-                    st.settings_dropdown = None;
-                },
-            ),
-            t,
-        ),
-        setting_row(
-            "识别后自动翻译",
-            Some("截图识别完成后自动切换至译文视图"),
-            toggle_switch(
-                "set-ocr-auto-translate",
+    let behavior_group = settings_group(
+        "通用行为",
+        vec![
+            setting_row(
                 "识别后自动翻译",
-                s.ocr_auto_translate,
+                Some("截图识别完成后自动在后台翻译识别结果"),
+                toggle_switch(
+                    "set-ocr-auto-translate",
+                    "识别后自动翻译",
+                    s.ocr_auto_translate,
+                    t,
+                    |st| st.ocr_auto_translate = !st.ocr_auto_translate,
+                ),
                 t,
-                |st| st.ocr_auto_translate = !st.ocr_auto_translate,
             ),
-            t,
-        ),
-        setting_row(
-            "智能合并换行段落",
-            Some("去除 PDF 与网页截图中的多余硬换行"),
-            toggle_switch(
-                "set-ocr-merge-lines",
+            setting_row(
                 "智能合并换行段落",
-                s.ocr_merge_lines,
+                Some("去除 PDF 与网页截图中的多余硬换行"),
+                toggle_switch(
+                    "set-ocr-merge-lines",
+                    "智能合并换行段落",
+                    s.ocr_merge_lines,
+                    t,
+                    |st| st.ocr_merge_lines = !st.ocr_merge_lines,
+                ),
                 t,
-                |st| st.ocr_merge_lines = !st.ocr_merge_lines,
             ),
-            t,
-        ),
-    ];
+        ],
+        t,
+    );
 
-    if s.ocr_backend_mode_idx == 0 {
-        engine_rows.push(setting_row(
-            "系统 OCR 语种提示",
-            Some("传递给 Windows OCR / Apple Vision 的首选识别语言"),
-            select_dropdown(
-                "set-ocr-native-lang",
-                SETTINGS_OCR_NATIVE_LANG_LABELS,
-                s.ocr_native_lang_idx,
-                true,
-                s.settings_dropdown == Some("set-ocr-native-lang"),
-                t,
-                layer,
-                |st| toggle_dropdown(st, "set-ocr-native-lang"),
-                |st| st.settings_dropdown = None,
-                |st, idx| {
-                    st.ocr_native_lang_idx = idx;
-                    st.ocr_backend_dirty = true;
-                    st.draft_revision = st.draft_revision.wrapping_add(1);
-                    st.settings_dropdown = None;
-                },
-            ),
-            t,
-        ));
-    }
+    let enabled_count = s.draft_ocr_engines.iter().filter(|e| e.enabled).count();
+    let total_count = s.draft_ocr_engines.len();
+    let add_menu_open = s.settings_dropdown == Some("settings-add-ocr");
 
-    let primary_group = settings_group("OCR 引擎与行为", engine_rows, t);
-
-    let mut content = col().w_full().gap(24.0).child(primary_group);
-
-    if s.ocr_backend_mode_idx == 1 {
-        let vlm_group = settings_group(
-            "视觉大模型 VLM 接口（OpenAI 兼容）",
-            vec![
-                setting_row(
-                    "Base URL",
-                    Some("支持 OpenAI / OpenRouter / 本地 Ollama 等视觉接口"),
-                    styled_text_input(
-                        "set-ocr-vlm-url",
-                        "VLM Base URL",
-                        "https://api.openai.com/v1",
-                        &s.ocr_vlm_base_url,
-                        280.0,
-                        t,
-                        |st| {
-                            st.ocr_backend_dirty = true;
-                            st.draft_revision = st.draft_revision.wrapping_add(1);
-                            &mut st.ocr_vlm_base_url
-                        },
-                    ),
-                    t,
-                ),
-                setting_row(
-                    "API Key",
-                    Some("接口鉴权密钥"),
-                    styled_secret_input(
-                        "set-ocr-vlm-key",
-                        "VLM API Key",
-                        "sk-...",
-                        &s.ocr_vlm_api_key,
-                        280.0,
-                        t,
-                        |st| {
-                            st.ocr_backend_dirty = true;
-                            st.draft_revision = st.draft_revision.wrapping_add(1);
-                            &mut st.ocr_vlm_api_key
-                        },
-                    ),
-                    t,
-                ),
-                setting_row(
-                    "视觉模型",
-                    Some("例如 gpt-4o-mini、qwen-vl-max、claude-3-5-sonnet"),
-                    styled_text_input(
-                        "set-ocr-vlm-model",
-                        "VLM 模型",
-                        "gpt-4o-mini",
-                        &s.ocr_vlm_model,
-                        280.0,
-                        t,
-                        |st| {
-                            st.ocr_backend_dirty = true;
-                            st.draft_revision = st.draft_revision.wrapping_add(1);
-                            &mut st.ocr_vlm_model
-                        },
-                    ),
-                    t,
-                ),
-                setting_row(
-                    "提取提示词",
-                    Some("指导视觉模型如何还原文本排版"),
-                    styled_text_input(
-                        "set-ocr-vlm-prompt",
-                        "VLM Prompt",
-                        "Extract all visible text...",
-                        &s.ocr_vlm_prompt,
-                        280.0,
-                        t,
-                        |st| {
-                            st.ocr_backend_dirty = true;
-                            st.draft_revision = st.draft_revision.wrapping_add(1);
-                            &mut st.ocr_vlm_prompt
-                        },
-                    ),
-                    t,
-                ),
-            ],
-            t,
+    if add_menu_open {
+        layer.push(
+            el().key("settings-add-ocr-backdrop")
+                .w_full()
+                .h_full()
+                .anchored_backdrop("settings-add-ocr")
+                .on_press(|st: &mut SlexAppState| st.settings_dropdown = None),
         );
-        content = content.child(vlm_group);
+        layer.push(build_add_ocr_popover(t));
     }
 
-    content
+    let sources_header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            text(format!(
+                "共配置 {total_count} 个 OCR 来源，已启用 {enabled_count} 个。排在首位的已启用来源为默认识别引擎，在 OCR 面板可按需切换其他来源。"
+            ))
+            .font(typo::BODY_MD)
+            .color(t.text_secondary)
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(add_menu_trigger_btn(
+            "settings-add-ocr",
+            "+ 添加 OCR 来源",
+            add_menu_open,
+            t,
+            |st| toggle_dropdown(st, "settings-add-ocr"),
+        ));
+
+    let mut card = col()
+        .w_full()
+        .radius(8.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .clip_rounded(8.0);
+
+    for (idx, draft) in s.draft_ocr_engines.iter().enumerate() {
+        if idx > 0 {
+            card = card.child(h_divider(t));
+        }
+
+        let dot_color = if draft.enabled { t.primary } else { t.border };
+        let display_name = if draft.name.text.trim().is_empty() {
+            draft.id.as_str()
+        } else {
+            draft.name.text.as_str()
+        };
+        let meta = draft.summary_meta();
+        let protocol_badge = draft.protocol_badge();
+        let is_editing = s.editing_ocr_engine_id.as_deref() == Some(draft.id.as_str());
+
+        let eid_toggle = draft.id.clone();
+        let eid_edit = draft.id.clone();
+        let eid_up = draft.id.clone();
+        let eid_down = draft.id.clone();
+        let eid_del = draft.id.clone();
+
+        let switch_el = build_provider_switch(
+            format!("ocr-toggle-{}", draft.id),
+            display_name,
+            draft.enabled,
+            t,
+            move |st| st.toggle_ocr_engine_enabled(&eid_toggle),
+        );
+
+        let mut controls = row().items_center().gap(6.0);
+        if idx > 0 {
+            controls = controls.child(small_action_btn(
+                format!("ocr-up-{}", draft.id),
+                "↑",
+                t,
+                move |st| st.move_draft_ocr_engine(&eid_up, -1),
+            ));
+        }
+        if idx + 1 < total_count {
+            controls = controls.child(small_action_btn(
+                format!("ocr-down-{}", draft.id),
+                "↓",
+                t,
+                move |st| st.move_draft_ocr_engine(&eid_down, 1),
+            ));
+        }
+        controls = controls
+            .child(small_action_btn(
+                format!("ocr-edit-{}", draft.id),
+                if is_editing { "收起" } else { "配置" },
+                t,
+                move |st| {
+                    st.settings_dropdown = None;
+                    st.editing_ocr_engine_id =
+                        if st.editing_ocr_engine_id.as_deref() == Some(eid_edit.as_str()) {
+                            None
+                        } else {
+                            Some(eid_edit.clone())
+                        };
+                },
+            ))
+            .child(switch_el);
+
+        let header_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .px(16.0)
+            .py(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(
+                                        text(display_name)
+                                            .font(typo::TITLE_SM)
+                                            .color(t.text_primary),
+                                    )
+                                    .child(protocol_badge_pill(protocol_badge, t)),
+                            )
+                            .child(text(meta).font(typo::LABEL_SM).color(t.text_secondary)),
+                    ),
+            )
+            .child(controls);
+
+        card = card.child(header_row);
+
+        if is_editing {
+            let eid_name = draft.id.clone();
+            let mut form = col()
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(10.0)
+                .fill(t.toolbar_bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                .child(form_field_row(
+                    "显示名称",
+                    styled_text_input(
+                        format!("ocr-name-{}", draft.id),
+                        "显示名称",
+                        "例如：Google Gemini Vision / OpenAI Vision",
+                        &draft.name,
+                        320.0,
+                        t,
+                        move |st| st.ocr_draft_edit_field_mut(&eid_name, OcrDraftField::Name),
+                    ),
+                    t,
+                ));
+
+            match &draft.kind {
+                OcrDraftKind::SystemNative { language_hint_idx } => {
+                    let eid_lang = draft.id.clone();
+                    form = form.child(form_field_row(
+                        "首选识别语种",
+                        select_dropdown(
+                            "set-ocr-native-lang",
+                            SETTINGS_OCR_NATIVE_LANG_LABELS,
+                            *language_hint_idx,
+                            true,
+                            s.settings_dropdown == Some("set-ocr-native-lang"),
+                            t,
+                            layer,
+                            |st| toggle_dropdown(st, "set-ocr-native-lang"),
+                            |st| st.settings_dropdown = None,
+                            move |st, lang_idx| st.set_ocr_draft_native_lang(&eid_lang, lang_idx),
+                        ),
+                        t,
+                    ));
+                }
+                OcrDraftKind::VlmOpenAi {
+                    base_url,
+                    api_key,
+                    model,
+                    prompt,
+                } => {
+                    let eid_url = draft.id.clone();
+                    let eid_key = draft.id.clone();
+                    let eid_model = draft.id.clone();
+                    let eid_prompt = draft.id.clone();
+                    form = form
+                        .child(form_field_row(
+                            "Base URL",
+                            styled_text_input(
+                                format!("ocr-vlm-url-{}", draft.id),
+                                "VLM Base URL",
+                                "https://api.openai.com/v1",
+                                base_url,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(&eid_url, OcrDraftField::BaseUrl)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "API Key",
+                            styled_secret_input(
+                                format!("ocr-vlm-key-{}", draft.id),
+                                "VLM API Key",
+                                "sk-...",
+                                api_key,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(&eid_key, OcrDraftField::ApiKey)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "视觉模型",
+                            styled_text_input(
+                                format!("ocr-vlm-model-{}", draft.id),
+                                "视觉模型",
+                                "gpt-4o-mini / gemini-2.5-flash",
+                                model,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(&eid_model, OcrDraftField::Model)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "提取提示词",
+                            styled_text_input(
+                                format!("ocr-vlm-prompt-{}", draft.id),
+                                "提取提示词",
+                                "Extract all visible text...",
+                                prompt,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(&eid_prompt, OcrDraftField::Prompt)
+                                },
+                            ),
+                            t,
+                        ));
+                }
+                OcrDraftKind::Mock { .. } => {}
+            }
+
+            if total_count > 1 {
+                form = form.child(row().w_full().justify_end().child(small_action_btn(
+                    format!("ocr-delete-{}", draft.id),
+                    "删除此来源",
+                    t,
+                    move |st| st.delete_draft_ocr_engine(&eid_del),
+                )));
+            }
+
+            card = card.child(form);
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(behavior_group)
+        .child(
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(sources_header)
+                .child(card),
+        )
 }
 
 fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
@@ -1422,6 +1591,145 @@ fn form_field_row(label: &str, control: El, t: &SlexTheme) -> El {
         .gap(12.0)
         .child(text(label).font(typo::LABEL_LG).color(t.text_secondary))
         .child(control)
+}
+
+fn protocol_badge_pill(label: &str, t: &SlexTheme) -> El {
+    row()
+        .items_center()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(t.toolbar_bg)
+        .border(1.0, t.border)
+        .child(text(label).font(typo::LABEL_SM).color(t.text_secondary))
+}
+
+fn add_menu_trigger_btn<F>(
+    key: &'static str,
+    label: &str,
+    open: bool,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
+    let bg = if open { t.primary_hover } else { t.primary };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .items_center()
+        .gap(4.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(bg)
+        .hover_fill(t.primary_hover)
+        .motion(motion::SNAPPY)
+        .on_press(move |st: &mut SlexAppState| on_press(st))
+        .child(text(label).font(typo::LABEL_LG).color(t.on_primary))
+}
+
+fn build_add_translator_popover(t: &SlexTheme) -> El {
+    let mut list = col().w_full().gap(2.0);
+    for (idx, preset) in TranslatorPreset::ALL.iter().copied().enumerate() {
+        if idx == 0 {
+            list = list.child(popover_section_header("OpenAI 兼容协议", t));
+        } else if idx == 6 {
+            list = list.child(el().py(4.0).child(h_divider(t)));
+            list = list.child(popover_section_header("传统翻译引擎", t));
+        }
+        list = list.child(
+            row()
+                .key(format!("add-tr-preset-{}", preset.id_prefix()))
+                .role("menuitem")
+                .label(preset.menu_label())
+                .focusable(true)
+                .w_full()
+                .items_center()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(t.hover_bg)
+                .motion(motion::SNAPPY)
+                .on_press(move |st: &mut SlexAppState| st.add_translator_from_preset(preset))
+                .child(
+                    text(preset.menu_label())
+                        .font(typo::LABEL_LG)
+                        .color(t.text_primary),
+                ),
+        );
+    }
+
+    col()
+        .key("settings-add-source-popover")
+        .w(260.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(10.0)
+        .fill(t.window_bg.alpha(1.0))
+        .border(1.0, t.border)
+        .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
+        .anchored("settings-add-source", Side::Bottom, Align::End, 6.0)
+        .on_escape(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.settings_dropdown = None)
+        .child(list)
+}
+
+fn build_add_ocr_popover(t: &SlexTheme) -> El {
+    let mut list = col().w_full().gap(2.0);
+    for (idx, preset) in OcrPreset::ALL.iter().copied().enumerate() {
+        if idx == 0 {
+            list = list.child(popover_section_header("本地引擎", t));
+        } else if idx == 1 {
+            list = list.child(el().py(4.0).child(h_divider(t)));
+            list = list.child(popover_section_header("OpenAI 兼容视觉模型 (VLM)", t));
+        }
+        list = list.child(
+            row()
+                .key(format!("add-ocr-preset-{}", preset.id_prefix()))
+                .role("menuitem")
+                .label(preset.menu_label())
+                .focusable(true)
+                .w_full()
+                .items_center()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(t.hover_bg)
+                .motion(motion::SNAPPY)
+                .on_press(move |st: &mut SlexAppState| st.add_ocr_from_preset(preset))
+                .child(
+                    text(preset.menu_label())
+                        .font(typo::LABEL_LG)
+                        .color(t.text_primary),
+                ),
+        );
+    }
+
+    col()
+        .key("settings-add-ocr-popover")
+        .w(280.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(10.0)
+        .fill(t.window_bg.alpha(1.0))
+        .border(1.0, t.border)
+        .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
+        .anchored("settings-add-ocr", Side::Bottom, Align::End, 6.0)
+        .on_escape(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.settings_dropdown = None)
+        .child(list)
+}
+
+fn popover_section_header(title: &str, t: &SlexTheme) -> El {
+    row()
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .child(text(title).font(typo::LABEL_SM).color(t.text_secondary))
 }
 
 fn toggle_dropdown(st: &mut SlexAppState, key: &'static str) {

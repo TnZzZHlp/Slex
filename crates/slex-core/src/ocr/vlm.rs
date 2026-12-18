@@ -12,6 +12,8 @@ use crate::types::{ImageData, OcrBlock, OcrResult};
 
 /// OpenAI-compatible Vision LLM OCR backend plugged into the same `OcrEngine` trait.
 pub struct VlmOcrEngine {
+    pub id: String,
+    pub name: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -33,11 +35,11 @@ impl VlmOcrEngine {
 #[async_trait]
 impl OcrEngine for VlmOcrEngine {
     fn id(&self) -> &str {
-        "vlm_openai"
+        &self.id
     }
 
     fn name(&self) -> &str {
-        "Vision LLM OCR"
+        &self.name
     }
 
     async fn recognize(

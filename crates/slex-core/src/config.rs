@@ -71,6 +71,19 @@ impl AppConfig {
                 )));
             }
         }
+
+        let mut seen_ocr_ids = HashSet::with_capacity(self.ocr.engines.len());
+        for e in &self.ocr.engines {
+            let trimmed = e.id.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config("ocr engine id must not be empty".into()));
+            }
+            if !seen_ocr_ids.insert(trimmed.to_string()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate ocr engine id '{trimmed}'"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -285,7 +298,7 @@ fn default_translators() -> Vec<TranslatorConfig> {
         },
         TranslatorConfig {
             id: "openai".into(),
-            name: "OpenAI / LLM".into(),
+            name: "OpenAI".into(),
             enabled: false,
             kind: TranslatorKind::OpenAi {
                 base_url: "https://api.openai.com/v1".into(),
@@ -301,18 +314,171 @@ fn default_translators() -> Vec<TranslatorConfig> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrEngineConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub kind: OcrBackendConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrOutputView {
+    #[default]
+    Original,
+    Translated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OcrConfig {
-    #[serde(default)]
-    pub backend: OcrBackendConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_engine_id: Option<String>,
+    #[serde(default = "default_ocr_engines")]
+    pub engines: Vec<OcrEngineConfig>,
     #[serde(default)]
     pub default_mode: OcrMode,
+    #[serde(default)]
+    pub output_view: OcrOutputView,
+}
+
+impl OcrConfig {
+    /// Returns the preferred enabled engine ID (`default_engine_id` if enabled, else the first enabled).
+    pub fn resolve_default_engine_id(&self) -> Option<&str> {
+        if let Some(pref) = self.default_engine_id.as_deref()
+            && self.engines.iter().any(|e| e.enabled && e.id == pref)
+        {
+            return Some(pref);
+        }
+        self.engines
+            .iter()
+            .find(|e| e.enabled)
+            .map(|e| e.id.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for OcrConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawOcrConfig {
+            #[serde(default)]
+            default_engine_id: Option<String>,
+            #[serde(default)]
+            engines: Option<Vec<OcrEngineConfig>>,
+            /// Legacy single-backend field migrated automatically into `engines`.
+            #[serde(default)]
+            backend: Option<OcrBackendConfig>,
+            #[serde(default)]
+            default_mode: OcrMode,
+            #[serde(default)]
+            output_view: OcrOutputView,
+        }
+
+        let raw = RawOcrConfig::deserialize(deserializer)?;
+        let (default_engine_id, engines) = if let Some(engines) = raw.engines {
+            (raw.default_engine_id, engines)
+        } else if let Some(legacy_backend) = raw.backend {
+            match legacy_backend {
+                OcrBackendConfig::SystemNative { language_hint } => (
+                    Some("system_native".into()),
+                    vec![OcrEngineConfig {
+                        id: "system_native".into(),
+                        name: default_system_ocr_name().into(),
+                        enabled: true,
+                        kind: OcrBackendConfig::SystemNative { language_hint },
+                    }],
+                ),
+                OcrBackendConfig::VlmOpenAi {
+                    base_url,
+                    api_key,
+                    model,
+                    prompt,
+                } => {
+                    let display_name = if model.trim().is_empty() {
+                        "VLM OCR".into()
+                    } else {
+                        format!("VLM · {}", model.trim())
+                    };
+                    (
+                        Some("vlm_openai".into()),
+                        vec![
+                            OcrEngineConfig {
+                                id: "vlm_openai".into(),
+                                name: display_name,
+                                enabled: true,
+                                kind: OcrBackendConfig::VlmOpenAi {
+                                    base_url,
+                                    api_key,
+                                    model,
+                                    prompt,
+                                },
+                            },
+                            OcrEngineConfig {
+                                id: "system_native".into(),
+                                name: default_system_ocr_name().into(),
+                                enabled: false,
+                                kind: OcrBackendConfig::SystemNative {
+                                    language_hint: None,
+                                },
+                            },
+                        ],
+                    )
+                }
+                OcrBackendConfig::Mock { fixed_text } => (
+                    Some("mock_ocr".into()),
+                    vec![OcrEngineConfig {
+                        id: "mock_ocr".into(),
+                        name: "Mock OCR".into(),
+                        enabled: true,
+                        kind: OcrBackendConfig::Mock { fixed_text },
+                    }],
+                ),
+            }
+        } else {
+            (raw.default_engine_id, default_ocr_engines())
+        };
+
+        Ok(Self {
+            default_engine_id,
+            engines,
+            default_mode: raw.default_mode,
+            output_view: raw.output_view,
+        })
+    }
+}
+
+pub fn default_system_ocr_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Apple Vision"
+    } else if cfg!(target_os = "windows") {
+        "Windows OCR"
+    } else {
+        "系统原生 OCR"
+    }
+}
+
+pub fn default_ocr_engines() -> Vec<OcrEngineConfig> {
+    vec![OcrEngineConfig {
+        id: "system_native".into(),
+        name: default_system_ocr_name().into(),
+        enabled: true,
+        kind: OcrBackendConfig::SystemNative {
+            language_hint: None,
+        },
+    }]
 }
 
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            backend: OcrBackendConfig::default(),
+            default_engine_id: None,
+            engines: default_ocr_engines(),
             default_mode: OcrMode::TranslateAndShow,
+            output_view: OcrOutputView::Original,
         }
     }
 }
@@ -326,6 +492,7 @@ pub enum OcrBackendConfig {
         language_hint: Option<String>,
     },
     /// OpenAI-compatible Vision LLM endpoint plugged into the same `Image -> Text` OCR trait.
+    #[serde(alias = "vlm_openai")]
     VlmOpenAi {
         base_url: String,
         #[serde(default)]
@@ -341,7 +508,7 @@ pub enum OcrBackendConfig {
     },
 }
 
-fn default_vlm_ocr_prompt() -> String {
+pub fn default_vlm_ocr_prompt() -> String {
     "Extract all visible text from this image accurately. Preserve line structure and output only the extracted text.".into()
 }
 
@@ -606,6 +773,42 @@ mod tests {
         cfg.translators.push(cfg.translators[0].clone());
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate translator id"));
+    }
+
+    #[test]
+    fn rejects_duplicate_ocr_engine_ids() {
+        let mut cfg = AppConfig::default();
+        cfg.ocr.engines.push(cfg.ocr.engines[0].clone());
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate ocr engine id"));
+    }
+
+    #[test]
+    fn legacy_single_ocr_backend_migrates_to_engines_list() {
+        let legacy_vlm: AppConfig = toml::from_str(
+            r#"
+[ocr]
+default_mode = "silent_copy_to_clipboard"
+
+[ocr.backend]
+type = "vlm_openai"
+base_url = "https://api.openai.com/v1"
+api_key = "sk-legacy"
+model = "gpt-4o-mini"
+prompt = "extract"
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_vlm.ocr.default_mode, OcrMode::SilentCopyToClipboard);
+        assert_eq!(legacy_vlm.ocr.engines.len(), 2);
+        assert_eq!(legacy_vlm.ocr.engines[0].id, "vlm_openai");
+        assert!(legacy_vlm.ocr.engines[0].enabled);
+        assert_eq!(legacy_vlm.ocr.engines[1].id, "system_native");
+        assert!(!legacy_vlm.ocr.engines[1].enabled);
+        assert_eq!(
+            legacy_vlm.ocr.resolve_default_engine_id(),
+            Some("vlm_openai")
+        );
     }
 
     #[test]

@@ -132,6 +132,7 @@ impl BackendHandle {
                                         crop,
                                         mode,
                                         language_hint,
+                                        engine_id,
                                         client_seq,
                                     } => {
                                         scheduler.start_ocr(
@@ -139,6 +140,7 @@ impl BackendHandle {
                                             crop,
                                             mode,
                                             language_hint,
+                                            engine_id,
                                             client_seq,
                                         );
                                     }

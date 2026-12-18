@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::OcrBackendConfig;
+use crate::config::{OcrBackendConfig, OcrEngineConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::types::{ImageData, OcrBlock, OcrResult};
 
@@ -28,17 +28,19 @@ pub trait OcrEngine: Send + Sync {
 
 /// Deterministic mock OCR engine for tests and headless UI verification.
 pub struct MockOcrEngine {
+    pub id: String,
+    pub name: String,
     pub fixed_text: String,
 }
 
 #[async_trait]
 impl OcrEngine for MockOcrEngine {
     fn id(&self) -> &str {
-        "mock_ocr"
+        &self.id
     }
 
     fn name(&self) -> &str {
-        "Mock OCR"
+        &self.name
     }
 
     async fn recognize(
@@ -63,21 +65,35 @@ impl OcrEngine for MockOcrEngine {
     }
 }
 
-/// Resolves the active `(OcrEngine, language_hint)` from config, injecting platform-native OCR
-/// when `OcrBackendConfig::SystemNative` is selected.
+/// Instantiated OCR engine paired with its config ID, display name, and optional default language hint.
+#[derive(Clone)]
+pub struct BuiltOcrEngine {
+    pub id: String,
+    pub name: String,
+    pub engine: Arc<dyn OcrEngine>,
+    pub default_language_hint: Option<String>,
+}
+
+/// Resolves a single `OcrEngineConfig` into a runnable `BuiltOcrEngine`.
+///
+/// Returns `Ok(None)` only when `SystemNative` is configured on a platform without an injected
+/// native OCR backend, so other enabled VLM / Mock engines can still be loaded.
 pub fn build_ocr_engine(
-    cfg: &OcrBackendConfig,
+    cfg: &OcrEngineConfig,
     http: Client,
     system_native: Option<Arc<dyn OcrEngine>>,
-) -> CoreResult<(Arc<dyn OcrEngine>, Option<String>)> {
-    match cfg {
+) -> CoreResult<Option<BuiltOcrEngine>> {
+    match &cfg.kind {
         OcrBackendConfig::SystemNative { language_hint } => {
-            let engine = system_native.ok_or_else(|| {
-                CoreError::Ocr(
-                    "system native OCR backend is not registered on this platform".into(),
-                )
-            })?;
-            Ok((engine, language_hint.clone()))
+            let Some(engine) = system_native else {
+                return Ok(None);
+            };
+            Ok(Some(BuiltOcrEngine {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                engine,
+                default_language_hint: language_hint.clone(),
+            }))
         }
         OcrBackendConfig::VlmOpenAi {
             base_url,
@@ -86,26 +102,35 @@ pub fn build_ocr_engine(
             prompt,
         } => {
             if base_url.trim().is_empty() || model.trim().is_empty() {
-                return Err(CoreError::Config(
-                    "VLM OCR requires non-empty base_url and model".into(),
-                ));
+                return Err(CoreError::Config(format!(
+                    "VLM OCR '{}' requires non-empty base_url and model",
+                    cfg.name
+                )));
             }
-            Ok((
-                Arc::new(vlm::VlmOcrEngine {
+            Ok(Some(BuiltOcrEngine {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                engine: Arc::new(vlm::VlmOcrEngine {
+                    id: cfg.id.clone(),
+                    name: cfg.name.clone(),
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     model: model.clone(),
                     prompt: prompt.clone(),
                     http,
                 }),
-                None,
-            ))
+                default_language_hint: None,
+            }))
         }
-        OcrBackendConfig::Mock { fixed_text } => Ok((
-            Arc::new(MockOcrEngine {
+        OcrBackendConfig::Mock { fixed_text } => Ok(Some(BuiltOcrEngine {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            engine: Arc::new(MockOcrEngine {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
                 fixed_text: fixed_text.clone(),
             }),
-            None,
-        )),
+            default_language_hint: None,
+        })),
     }
 }

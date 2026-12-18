@@ -446,7 +446,7 @@ mod tests {
         let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
         // P0-C: production OCR engine list matches configured backend (1 engine, not fake VLM).
         assert_eq!(st.ocr_engines.len(), 1);
-        assert_eq!(st.ocr_engines[0].id, "system_native_ocr");
+        assert_eq!(st.ocr_engines[0].id, "system_native");
 
         let ocr = st.platform.core_ocr_engine(None);
         st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
@@ -553,7 +553,8 @@ mod tests {
         let eng = st.active_ocr_engine().unwrap();
         assert_eq!(eng.recognized_text, "Recognized from Screenshot");
         assert!(eng.translated_text.contains("Recognized from Screenshot"));
-        assert_eq!(st.ocr_mode, OcrOutputMode::Translated);
+        // Output view preserves the user's last choice (default Original) instead of forcing Translated.
+        assert_eq!(st.ocr_mode, OcrOutputMode::Original);
     }
 
     #[test]
@@ -594,6 +595,7 @@ mod tests {
             .apply_backend_event(BackendEvent::OcrCompleted {
                 request_id: RequestId(99),
                 client_seq: 5,
+                engine_id: "system_native".into(),
                 text: "Silent OCR".into(),
                 latency_ms: 12,
                 mode: OcrMode::SilentCopyToClipboard,
@@ -619,25 +621,30 @@ mod tests {
 
     #[test]
     fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_partial() {
-        use slex_core::config::OcrBackendConfig;
+        use slex_core::config::{OcrBackendConfig, OcrEngineConfig};
 
-        // 1. P0-C privacy: cloud VLM config + switching OCR draft to local must NOT prematurely show local OCR.
+        // 1. P0-C privacy: cloud VLM config + editing OCR drafts must NOT prematurely alter live ocr_engines.
         let path = temp_config_path("round3-vlm-privacy");
         let mut vlm_cfg = AppConfig::default();
-        vlm_cfg.ocr.backend = OcrBackendConfig::VlmOpenAi {
-            base_url: "https://api.openai.com/v1".into(),
-            api_key: "sk-test".into(),
-            model: "gpt-4o-mini".into(),
-            prompt: "extract".into(),
-        };
+        vlm_cfg.ocr.engines = vec![OcrEngineConfig {
+            id: "vlm_openai".into(),
+            name: "VLM · gpt-4o-mini".into(),
+            enabled: true,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                model: "gpt-4o-mini".into(),
+                prompt: "extract".into(),
+            },
+        }];
         ConfigStore::save_atomic(&path, &vlm_cfg).unwrap();
         let mock = MockPlatform::new();
         let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
         assert_eq!(st.ocr_engines.len(), 1);
         assert_eq!(st.ocr_engines[0].id, "vlm_openai");
-        st.ocr_backend_mode_idx = 0;
-        st.ocr_backend_dirty = true;
-        // Still shows vlm_openai until Save + ConfigUpdated confirms backend switch!
+        st.add_ocr_from_preset(crate::state::OcrPreset::SystemNative);
+        // Still shows only vlm_openai until Save + ConfigUpdated confirms backend switch!
+        assert_eq!(st.ocr_engines.len(), 1);
         assert_eq!(st.ocr_engines[0].id, "vlm_openai");
 
         // 2. P0-A: late OcrCapture TranslationStarted with same text as Mini Submitting MUST be rejected.
@@ -674,11 +681,13 @@ mod tests {
         assert!(!st.apply_backend_event(BackendEvent::OcrStarted {
             request_id: RequestId(51),
             client_seq: 19,
+            engine_id: "vlm_openai".into(),
             mode: OcrMode::SilentCopyToClipboard,
         }));
         assert!(!st.apply_backend_event(BackendEvent::OcrCompleted {
             request_id: RequestId(51),
             client_seq: 19,
+            engine_id: "vlm_openai".into(),
             text: "Late OCR".into(),
             latency_ms: 10,
             mode: OcrMode::SilentCopyToClipboard,
@@ -758,6 +767,7 @@ mod tests {
         assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
             request_id: RequestId(70),
             client_seq: 30,
+            engine_id: "vlm_openai".into(),
             text: "Midflight OCR".into(),
             latency_ms: 10,
             mode: OcrMode::TranslateAndShow,
@@ -913,12 +923,17 @@ mod tests {
         st.move_draft_provider(&added_id, -1);
         assert_eq!(st.draft_translators[initial_len - 1].id, added_id);
 
-        // Edit OCR VLM config & Hotkeys
-        st.ocr_backend_mode_idx = 1;
-        st.ocr_backend_dirty = true;
-        st.ocr_vlm_base_url = TextEdit::new("https://vlm.example.com/v1");
-        st.ocr_vlm_api_key = TextEdit::new("sk-vlm-12345678");
-        st.ocr_vlm_model = TextEdit::new("qwen-vl-max");
+        // Add & edit an OCR VLM source + Hotkeys
+        let initial_ocr_len = st.draft_ocr_engines.len();
+        st.add_ocr_from_preset(crate::state::OcrPreset::CustomVlm);
+        assert_eq!(st.draft_ocr_engines.len(), initial_ocr_len + 1);
+        let added_ocr_id = st.draft_ocr_engines.last().unwrap().id.clone();
+        *st.ocr_draft_edit_field_mut(&added_ocr_id, crate::state::OcrDraftField::BaseUrl) =
+            TextEdit::new("https://vlm.example.com/v1");
+        *st.ocr_draft_edit_field_mut(&added_ocr_id, crate::state::OcrDraftField::ApiKey) =
+            TextEdit::new("sk-vlm-12345678");
+        *st.ocr_draft_edit_field_mut(&added_ocr_id, crate::state::OcrDraftField::Model) =
+            TextEdit::new("qwen-vl-max");
         st.hk_input_edit = TextEdit::new("Ctrl+Alt+T");
 
         st.save_config();
@@ -940,8 +955,18 @@ mod tests {
         assert_eq!(reloaded.proxy_url_edit.text, "http://127.0.0.1:7890");
         assert_eq!(reloaded.draft_translators.len(), initial_len + 1);
         assert_eq!(reloaded.draft_translators[initial_len - 1].id, added_id);
-        assert_eq!(reloaded.ocr_backend_mode_idx, 1);
-        assert_eq!(reloaded.ocr_vlm_model.text, "qwen-vl-max");
+        assert_eq!(reloaded.draft_ocr_engines.len(), initial_ocr_len + 1);
+        let reloaded_vlm = reloaded
+            .draft_ocr_engines
+            .iter()
+            .find(|e| e.id == added_ocr_id)
+            .expect("reloaded VLM OCR engine");
+        match &reloaded_vlm.kind {
+            crate::state::OcrDraftKind::VlmOpenAi { model, .. } => {
+                assert_eq!(model.text, "qwen-vl-max");
+            }
+            other => panic!("expected VlmOpenAi draft, got {other:?}"),
+        }
         assert_eq!(reloaded.hk_input_edit.text, "Ctrl+Alt+T");
 
         // P1-4: Direct proxy mode persists across restart
@@ -962,9 +987,14 @@ mod tests {
         let custom_path = temp_config_path("step3-preserve-custom");
         let mut custom_cfg = AppConfig::default();
         custom_cfg.ui.font_size = 20;
-        custom_cfg.ocr.backend = slex_core::config::OcrBackendConfig::Mock {
-            fixed_text: "custom".into(),
-        };
+        custom_cfg.ocr.engines = vec![slex_core::config::OcrEngineConfig {
+            id: "mock_ocr".into(),
+            name: "Mock OCR".into(),
+            enabled: true,
+            kind: slex_core::config::OcrBackendConfig::Mock {
+                fixed_text: "custom".into(),
+            },
+        }];
         ConfigStore::save_atomic(&custom_path, &custom_cfg).unwrap();
         let mut custom_st =
             SlexAppState::from_config_and_platform(custom_path.clone(), mock.into_services());
@@ -972,7 +1002,7 @@ mod tests {
         custom_st.save_config();
         let preserved = ConfigStore::load_or_default(&custom_path).unwrap();
         assert_eq!(preserved.ui.font_size, 20);
-        assert_eq!(preserved.ocr.backend, custom_cfg.ocr.backend);
+        assert_eq!(preserved.ocr.engines, custom_cfg.ocr.engines);
         assert_eq!(preserved.hotkeys.ocr_translate, "Alt+K");
     }
 
@@ -1129,6 +1159,7 @@ mod tests {
         st.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
             request_id: slex_core::RequestId(777),
             client_seq: seq_before,
+            engine_id: "system_native".into(),
             text: "STALE_OCR_TEXT".into(),
             mode: OcrMode::SilentCopyToClipboard,
             latency_ms: 12,
@@ -1141,6 +1172,7 @@ mod tests {
         st.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
             request_id: slex_core::RequestId(778),
             client_seq: latest_seq,
+            engine_id: "system_native".into(),
             text: "FRESH_JA_TEXT".into(),
             mode: OcrMode::SilentCopyToClipboard,
             latency_ms: 15,
@@ -1518,6 +1550,7 @@ mod tests {
         st_empty.apply_backend_event(slex_core::BackendEvent::OcrCompleted {
             request_id: slex_core::RequestId(909),
             client_seq: seq,
+            engine_id: "system_native".into(),
             text: "   \n ".into(),
             mode: OcrMode::TranslateAndShow,
             latency_ms: 8,
@@ -1659,8 +1692,8 @@ mod tests {
         assert!(st.poll_tick(1.2));
         assert_eq!(st.config_save_state, ConfigSaveState::Idle);
 
-        // At 1.5s (>= 1.4s), auto-save triggers automatically
-        st.poll_tick(1.5);
+        // At 1.9s (>= 1.85s), auto-save triggers automatically
+        st.poll_tick(1.9);
         assert_eq!(st.config_save_state, ConfigSaveState::Applying);
         pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
 
@@ -1672,7 +1705,7 @@ mod tests {
         st.proxy_mode_idx = 2;
         st.proxy_url_edit = TextEdit::new("://bad-proxy");
         st.poll_tick(2.0);
-        st.poll_tick(2.5);
+        st.poll_tick(2.9);
         pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Failed);
         assert!(st.auto_save_due_at.is_none());
         // Additional idle ticks and quit-flush must NOT re-enter Applying or write the rejected config
@@ -1691,7 +1724,7 @@ mod tests {
         st.proxy_url_edit = TextEdit::new("http://127.0.0.1:7890");
         st.poll_tick(5.0);
         assert!(st.auto_save_due_at.is_some());
-        st.poll_tick(5.5);
+        st.poll_tick(5.9);
         pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
         let disk_fixed = ConfigStore::load_or_default(&st.config_path).unwrap();
         assert_eq!(
@@ -1954,5 +1987,168 @@ mod tests {
         shell::on_hotkey_ocr_silent(&mut st, &mut tx);
         assert!(st.active_region_capture().is_some());
         st.cancel_region_capture(&mut tx);
+    }
+
+    #[test]
+    fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
+        let path = temp_config_path("multi-providers-and-ocr-cache");
+        let mock = MockPlatform::new();
+        let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+
+        // 1. Add multiple OpenAI-compatible translation providers (Google Gemini + DeepSeek + OpenAI).
+        st.add_translator_from_preset(state::TranslatorPreset::GoogleGemini);
+        st.add_translator_from_preset(state::TranslatorPreset::DeepSeek);
+        st.add_translator_from_preset(state::TranslatorPreset::OpenAiOfficial);
+
+        let openai_count = st
+            .draft_translators
+            .iter()
+            .filter(|d| matches!(d.kind, state::TranslatorDraftKind::OpenAi { .. }))
+            .count();
+        assert!(
+            openai_count >= 4,
+            "expected multiple independent OpenAI-compatible translation providers, got {openai_count}"
+        );
+        assert!(st.draft_translators.iter().any(|d| d.id == "gemini"));
+        assert!(st.draft_translators.iter().any(|d| d.id == "deepseek"));
+
+        // 2. Add multiple OCR sources (OpenAI Vision + Google Gemini Vision) alongside SystemNative.
+        st.add_ocr_from_preset(state::OcrPreset::OpenAiVlm);
+        st.add_ocr_from_preset(state::OcrPreset::GoogleGeminiVlm);
+        st.save_config();
+        assert_eq!(st.config_save_state, state::ConfigSaveState::Saved);
+        assert_eq!(st.ocr_engines.len(), 3);
+
+        // 3. On-demand OCR execution + per-engine cache when switching tabs in OCR panel.
+        let img = slex_core::ImageData::new_rgba(4, 4, vec![255; 64]).unwrap();
+        st.run_ocr_with_image_mode(img, OcrMode::SilentCopyToClipboard);
+        // Simulate active backend run (no live backend spawned in this unit test).
+        st.ocr_session.running = true;
+        let first_seq = st.ocr_submit_seq;
+        let first_id = st.ocr_engines[0].id.clone();
+        assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+            request_id: RequestId(101),
+            client_seq: first_seq,
+            engine_id: first_id,
+            text: "Result from engine 0".into(),
+            latency_ms: 10,
+            mode: OcrMode::SilentCopyToClipboard,
+        }));
+        assert_eq!(st.current_ocr_display_text(), "Result from engine 0");
+
+        // Switching to engine 1 (uncached for this screenshot) triggers an on-demand run.
+        st.select_ocr_engine(1);
+        assert_eq!(st.active_ocr_engine_idx, 1);
+        assert_eq!(st.ocr_submit_seq, first_seq + 1);
+        st.ocr_session.running = true;
+        let second_seq = st.ocr_submit_seq;
+        let second_id = st.ocr_engines[1].id.clone();
+        assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+            request_id: RequestId(102),
+            client_seq: second_seq,
+            engine_id: second_id,
+            text: "Result from engine 1".into(),
+            latency_ms: 20,
+            mode: OcrMode::SilentCopyToClipboard,
+        }));
+        assert_eq!(st.current_ocr_display_text(), "Result from engine 1");
+
+        // Switching back to engine 0 and again to engine 1 hits cache without dispatching a new run.
+        st.select_ocr_engine(0);
+        assert_eq!(st.ocr_submit_seq, second_seq);
+        assert_eq!(st.current_ocr_display_text(), "Result from engine 0");
+        st.select_ocr_engine(1);
+        assert_eq!(st.ocr_submit_seq, second_seq);
+        assert_eq!(st.current_ocr_display_text(), "Result from engine 1");
+    }
+
+    #[test]
+    fn auto_save_preserves_text_input_focus_and_caret() {
+        let path = temp_config_path("autosave-keeps-focus");
+        let mock = MockPlatform::new();
+        let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+
+        // 1. Translator draft TextEdit keeps `focused == true` across auto-save commit.
+        st.add_translator_from_preset(state::TranslatorPreset::DeepSeek);
+        let tr_id = st.draft_translators.last().unwrap().id.clone();
+        {
+            let key_edit = st.draft_edit_field_mut(&tr_id, state::DraftField::ApiKey);
+            key_edit.focused = true;
+            key_edit.text.push_str("sk-a");
+        }
+        assert!(st.poll_tick(1.0));
+        assert!(st.poll_tick(2.0));
+        assert_eq!(st.config_save_state, state::ConfigSaveState::Saved);
+        let key_edit_after = st.draft_edit_field_mut(&tr_id, state::DraftField::ApiKey);
+        assert!(
+            key_edit_after.focused,
+            "auto-save must NEVER clear TextEdit::focused on translator inputs"
+        );
+        assert_eq!(key_edit_after.text, "sk-a");
+
+        // 2. OCR draft TextEdit keeps `focused == true` across auto-save commit.
+        st.add_ocr_from_preset(state::OcrPreset::GoogleGeminiVlm);
+        let ocr_id = st.draft_ocr_engines.last().unwrap().id.clone();
+        {
+            let key_edit = st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::ApiKey);
+            key_edit.focused = true;
+            key_edit.text.push_str("AIza-1");
+        }
+        assert!(st.poll_tick(3.0));
+        assert!(st.poll_tick(4.0));
+        assert_eq!(st.config_save_state, state::ConfigSaveState::Saved);
+        let ocr_key_after = st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::ApiKey);
+        assert!(
+            ocr_key_after.focused,
+            "auto-save must NEVER clear TextEdit::focused on OCR inputs"
+        );
+        assert_eq!(ocr_key_after.text, "AIza-1");
+    }
+
+    #[test]
+    fn ocr_output_mode_remembers_last_selection_across_runs_and_restarts() {
+        let path = temp_config_path("ocr-output-mode-persist");
+        let mock = MockPlatform::new();
+        let mut st =
+            SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+
+        // 1. Default is Original; completing OCR in TranslateAndShow must keep Original.
+        assert_eq!(st.ocr_mode, OcrOutputMode::Original);
+        let img = ImageData::new_rgba(4, 4, vec![255; 64]).unwrap();
+        st.run_ocr_with_image_mode(img.clone(), OcrMode::TranslateAndShow);
+        st.ocr_session.running = true;
+        let seq1 = st.ocr_submit_seq;
+        assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+            request_id: RequestId(201),
+            client_seq: seq1,
+            engine_id: "system_native".into(),
+            text: "First OCR".into(),
+            latency_ms: 5,
+            mode: OcrMode::TranslateAndShow,
+        }));
+        assert_eq!(st.ocr_mode, OcrOutputMode::Original);
+
+        // 2. Switch to Translated -> persists via auto-save and stays Translated on next OCR.
+        st.ocr_mode = OcrOutputMode::Translated;
+        assert!(st.poll_tick(1.0));
+        assert!(st.poll_tick(2.0));
+        assert_eq!(st.config_save_state, ConfigSaveState::Saved);
+
+        st.run_ocr_with_image_mode(img, OcrMode::TranslateAndShow);
+        st.ocr_session.running = true;
+        let seq2 = st.ocr_submit_seq;
+        assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+            request_id: RequestId(202),
+            client_seq: seq2,
+            engine_id: "system_native".into(),
+            text: "Second OCR".into(),
+            latency_ms: 5,
+            mode: OcrMode::TranslateAndShow,
+        }));
+        assert_eq!(st.ocr_mode, OcrOutputMode::Translated);
+
+        // 3. Reloading from disk restores Translated.
+        let reloaded = SlexAppState::from_config_and_platform(path, mock.into_services());
+        assert_eq!(reloaded.ocr_mode, OcrOutputMode::Translated);
     }
 }
