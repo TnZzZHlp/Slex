@@ -164,6 +164,11 @@ fn scene_settings_appearance(s: &mut SlexAppState) {
 }
 
 fn main() {
+    // On `x86_64-pc-windows-gnu` (MinGW PE/COFF), Rune's `.init_array` pre-main ctor does not
+    // execute; explicitly initializing Rune's hook bootstraps ensures paint/a11y/tooling hooks
+    // are always registered before `rune::run`.
+    rune::ensure_el_hooks();
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
