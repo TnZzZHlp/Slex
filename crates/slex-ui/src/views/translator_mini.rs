@@ -203,15 +203,15 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .w_full()
         .items_center()
         .justify_between()
-        .gap(12.0)
-        .px(24.0)
+        .gap(8.0)
+        .px(20.0)
         .py(8.0)
         .fill(t.toolbar_bg)
         .border_sides([1.0, 0.0, 1.0, 0.0], t.border)
         .child(
             row()
                 .items_center()
-                .gap(6.0)
+                .gap(4.0)
                 .child(src_select)
                 .child(swap_btn)
                 .child(dst_select),

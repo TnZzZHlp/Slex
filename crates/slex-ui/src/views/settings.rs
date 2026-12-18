@@ -13,6 +13,7 @@ use crate::state::{
     SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS,
     SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState,
     TranslatorDraftKind, TranslatorPreset, choice_index_for_language, language_label,
+    target_language_label,
 };
 use crate::theme::{SlexTheme, typo};
 
@@ -364,7 +365,7 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                 Some("当源语言为中文时自动切换为英语"),
                 select_dropdown_labeled(
                     "set-general-target",
-                    language_label(&s.general_target_lang),
+                    target_language_label(&s.general_target_lang),
                     &dst_labels,
                     dst_idx,
                     true,

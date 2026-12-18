@@ -2151,4 +2151,106 @@ mod tests {
         let reloaded = SlexAppState::from_config_and_platform(path, mock.into_services());
         assert_eq!(reloaded.ocr_mode, OcrOutputMode::Translated);
     }
+
+    #[test]
+    fn mini_target_lang_auto_display_swap_and_dispatch() {
+        let path = temp_config_path("mini-target-auto");
+        let cfg = AppConfig {
+            translators: vec![TranslatorConfig {
+                id: "mock_tr".into(),
+                name: "Mock Translator".into(),
+                enabled: true,
+                kind: TranslatorKind::Mock {
+                    latency_ms: 5,
+                    chunk_delay_ms: 0,
+                    simulate_error: None,
+                },
+            }],
+            ..AppConfig::default()
+        };
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+        let mock = MockPlatform::new();
+        let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+
+        // 1. Default config initializes mini target_lang to Auto and exposes it in TARGET_LANG_CHOICES.
+        assert_eq!(st.source_lang, Language::Auto);
+        assert_eq!(st.target_lang, Language::Auto);
+        assert_eq!(state::TARGET_LANG_CHOICES[0], (Language::Auto, "自动切换"));
+        assert_eq!(
+            state::choice_index_for_language(state::TARGET_LANG_CHOICES, &st.target_lang),
+            0
+        );
+        assert_eq!(state::target_language_label(&Language::Auto), "自动切换");
+
+        // 2. Display string tracks resolved target dynamically.
+        assert_eq!(st.target_lang_display(), "自动切换");
+
+        st.source_input = TextEdit::new("今天天气不错");
+        assert_eq!(st.source_lang_display(), "自动 · 简体中文");
+        assert_eq!(st.target_lang_display(), "自动 · 英语");
+
+        st.source_input = TextEdit::new("Hello world");
+        assert_eq!(st.source_lang_display(), "自动 · 英语");
+        assert_eq!(st.target_lang_display(), "自动 · 简体中文");
+
+        st.source_input = TextEdit::new("");
+        st.source_lang = Language::ZhCn;
+        assert_eq!(st.target_lang_display(), "自动 · 英语");
+
+        // 3. Real backend resolves target=Auto dynamically for Chinese vs English.
+        let ocr = st.platform.core_ocr_engine(None);
+        st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
+        st.source_lang = Language::Auto;
+        st.target_lang = Language::Auto;
+
+        st.source_input = TextEdit::new("你好世界");
+        st.trigger_translate();
+        pump_until(&mut st, |s| {
+            s.active_provider()
+                .is_some_and(|p| p.completed && !p.streaming)
+        });
+        assert!(
+            st.active_provider().unwrap().translation.contains(":en]"),
+            "Chinese input with target=Auto must resolve to en, got: {}",
+            st.active_provider().unwrap().translation
+        );
+
+        st.source_input = TextEdit::new("Hello world");
+        st.trigger_translate();
+        pump_until(&mut st, |s| {
+            s.active_provider()
+                .is_some_and(|p| p.completed && !p.streaming)
+        });
+        assert!(
+            st.active_provider()
+                .unwrap()
+                .translation
+                .contains(":zh-CN]"),
+            "English input with target=Auto must resolve to zh-CN, got: {}",
+            st.active_provider().unwrap().translation
+        );
+
+        // 4. swap_languages never leaves Auto or identical source/target.
+        st.source_lang = Language::Auto;
+        st.target_lang = Language::Auto;
+        st.source_input = TextEdit::new("今天天气不错");
+        st.swap_languages();
+        assert_eq!(st.source_lang, Language::En);
+        assert_eq!(st.target_lang, Language::ZhCn);
+
+        st.source_lang = Language::Auto;
+        st.target_lang = Language::Auto;
+        st.source_input = TextEdit::new("");
+        st.swap_languages();
+        assert_eq!(st.source_lang, Language::ZhCn);
+        assert_eq!(st.target_lang, Language::En);
+
+        st.source_lang = Language::En;
+        st.target_lang = Language::Auto;
+        st.source_input = TextEdit::new("");
+        st.swap_languages();
+        assert_eq!(st.source_lang, Language::ZhCn);
+        assert_eq!(st.target_lang, Language::En);
+    }
 }

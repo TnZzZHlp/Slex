@@ -35,6 +35,7 @@ pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
 ];
 
 pub const TARGET_LANG_CHOICES: &[(Language, &str)] = &[
+    (Language::Auto, "自动切换"),
     (Language::ZhCn, "简体中文"),
     (Language::En, "英语"),
     (Language::Ja, "日语"),
@@ -960,11 +961,7 @@ impl SlexAppState {
         let providers = providers_from_config(&config.translators);
         let active_provider_id = first_enabled_provider_id(&providers);
         let source_lang = config.language.default_source.clone();
-        let target_lang = if config.language.default_target == Language::Auto {
-            config.language.primary_target.clone()
-        } else {
-            config.language.default_target.clone()
-        };
+        let target_lang = config.language.default_target.clone();
         let general_source_lang = config.language.default_source.clone();
         let general_target_lang = config.language.default_target.clone();
         let ocr_engines = production_ocr_engines_from_config(&config.ocr.engines);
@@ -1356,20 +1353,36 @@ impl SlexAppState {
                 return "自动检测".into();
             }
             let detected = Language::detect_heuristic(trimmed);
-            return format!("自动检测 · {}", language_label(&detected));
+            return format!("自动 · {}", language_label(&detected));
         }
         language_label(&self.source_lang).to_string()
     }
 
     pub fn target_lang_display(&self) -> String {
-        language_label(&self.target_lang).to_string()
+        if self.target_lang == Language::Auto {
+            let trimmed = self.source_input.text.trim();
+            if self.source_lang == Language::Auto && trimmed.is_empty() {
+                return "自动切换".into();
+            }
+            let (_, resolved_target) = Language::resolve_pair(
+                &self.source_lang,
+                &self.target_lang,
+                &self.config.language.primary_target,
+                &self.config.language.secondary_target,
+                trimmed,
+            );
+            return format!("自动 · {}", language_label(&resolved_target));
+        }
+        target_language_label(&self.target_lang).to_string()
     }
 
     pub fn swap_languages(&mut self) {
+        let trimmed = self.source_input.text.trim();
         let effective_source = if self.source_lang == Language::Auto {
-            let trimmed = self.source_input.text.trim();
             if trimmed.is_empty() {
-                if self.target_lang == self.config.language.primary_target {
+                if self.target_lang == Language::Auto
+                    || self.target_lang == self.config.language.primary_target
+                {
                     self.config.language.secondary_target.clone()
                 } else {
                     self.config.language.primary_target.clone()
@@ -1381,7 +1394,20 @@ impl SlexAppState {
             self.source_lang.clone()
         };
 
-        let new_source = self.target_lang.clone();
+        let effective_target = if self.target_lang == Language::Auto {
+            let (_, resolved_target) = Language::resolve_pair(
+                &effective_source,
+                &Language::Auto,
+                &self.config.language.primary_target,
+                &self.config.language.secondary_target,
+                trimmed,
+            );
+            resolved_target
+        } else {
+            self.target_lang.clone()
+        };
+
+        let new_source = effective_target;
         let new_target = if effective_source == new_source {
             if new_source == Language::ZhCn {
                 Language::En
@@ -3418,6 +3444,13 @@ pub const fn language_label(lang: &Language) -> &str {
         Language::It => "意大利语",
         Language::Ar => "阿拉伯语",
         Language::Custom(s) => s.as_str(),
+    }
+}
+
+pub const fn target_language_label(lang: &Language) -> &str {
+    match lang {
+        Language::Auto => "自动切换",
+        other => language_label(other),
     }
 }
 
