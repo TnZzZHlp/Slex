@@ -1,0 +1,491 @@
+use rune::tok::motion;
+use rune::{Align, Color, El, ScrollSpec, Side, col, el, icon, row, text, text_input};
+
+use crate::components::{
+    copy_button, icon_button, select_dropdown_labeled, source_tab_pill, status_banner, v_divider,
+};
+use crate::icons;
+use crate::state::{
+    ActiveScreen, SOURCE_LANG_CHOICES, SettingsTab, SlexAppState, SourceGroup, TARGET_LANG_CHOICES,
+    TranslationPhase, choice_index_for_language,
+};
+use crate::theme::{SlexTheme, typo};
+
+/// Screens 1 & 2: Slex — 桌面轻量翻译小窗 (Light & Dark).
+pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
+    let body_font = typo::body_lg(s.mini_body_font_size());
+
+    // Band 1 — Source Text Input (padding: 24px, borderless 4-row textarea)
+    let source_pane = col()
+        .w_full()
+        .px(24.0)
+        .py(24.0)
+        .fill(t.window_bg)
+        .child(
+            text_input(&s.source_input, body_font)
+                .key("mini-source-input")
+                .label("输入需要翻译的文本")
+                .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
+                .color(t.text_primary)
+                .w_full()
+                .min_h(104.0)
+                .on_edit(|st: &mut SlexAppState| &mut st.source_input)
+                .on_submit(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.trigger_translate()),
+        );
+
+    // Band 2 — Middle Language & Utility Bar
+    let src_labels: Vec<&str> = SOURCE_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
+    let src_display = s.source_lang_display();
+    let src_idx = choice_index_for_language(SOURCE_LANG_CHOICES, &s.source_lang);
+    let src_select = select_dropdown_labeled(
+        "mini-source-lang",
+        &src_display,
+        &src_labels,
+        src_idx,
+        false,
+        s.active_dropdown == Some("mini-source-lang"),
+        t,
+        layer,
+        |st| {
+            st.active_dropdown = if st.active_dropdown == Some("mini-source-lang") {
+                None
+            } else {
+                Some("mini-source-lang")
+            };
+        },
+        |st| st.active_dropdown = None,
+        |st, idx| {
+            if let Some((lang, _)) = SOURCE_LANG_CHOICES.get(idx) {
+                st.source_lang = lang.clone();
+            }
+            st.active_dropdown = None;
+            st.trigger_translate();
+        },
+    );
+
+    let swap_btn = icon_button(
+        "mini-swap-lang",
+        &icons::SWAP_HORIZ,
+        16.0,
+        "交换语言",
+        false,
+        t,
+        SlexAppState::swap_languages,
+    );
+
+    let dst_labels: Vec<&str> = TARGET_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
+    let dst_display = s.target_lang_display();
+    let dst_idx = choice_index_for_language(TARGET_LANG_CHOICES, &s.target_lang);
+    let dst_select = select_dropdown_labeled(
+        "mini-target-lang",
+        &dst_display,
+        &dst_labels,
+        dst_idx,
+        false,
+        s.active_dropdown == Some("mini-target-lang"),
+        t,
+        layer,
+        |st| {
+            st.active_dropdown = if st.active_dropdown == Some("mini-target-lang") {
+                None
+            } else {
+                Some("mini-target-lang")
+            };
+        },
+        |st| st.active_dropdown = None,
+        |st, idx| {
+            if let Some((lang, _)) = TARGET_LANG_CHOICES.get(idx) {
+                st.target_lang = lang.clone();
+            }
+            st.active_dropdown = None;
+            st.trigger_translate();
+        },
+    );
+
+    let pin_icon = if s.pinned {
+        &icons::PUSH_PIN_FILLED
+    } else {
+        &icons::PUSH_PIN
+    };
+
+    let mut right_actions = row()
+        .items_center()
+        .gap(4.0)
+        .child(icon_button(
+            "mini-speak-source",
+            &icons::VOLUME_UP,
+            16.0,
+            "朗读原文",
+            false,
+            t,
+            |st| st.status_notice = Some("当前平台暂未启用朗读服务".into()),
+        ))
+        .child(icon_button(
+            "mini-clear-source",
+            &icons::CLOSE,
+            16.0,
+            "清空",
+            false,
+            t,
+            SlexAppState::clear_source,
+        ))
+        .child(el().px(4.0).child(v_divider(16.0, t)));
+
+    // Production closed-loop navigation controls (hidden in Stitch demo snapshots to preserve exact 1:1 visual parity)
+    if !s.is_demo_scene {
+        right_actions = right_actions
+            .child(icon_button(
+                "mini-open-ocr",
+                &icons::DOCUMENT_SCANNER,
+                16.0,
+                "打开 OCR 面板",
+                false,
+                t,
+                |st| st.navigate_to(ActiveScreen::OcrPanel),
+            ))
+            .child(icon_button(
+                "mini-open-settings",
+                &icons::TUNE,
+                16.0,
+                "打开设置",
+                false,
+                t,
+                |st| st.navigate_to(ActiveScreen::Settings(SettingsTab::General)),
+            ));
+    }
+
+    right_actions = right_actions.child(icon_button(
+        "mini-pin",
+        pin_icon,
+        16.0,
+        "窗口置顶",
+        s.pinned,
+        t,
+        |st| st.pinned = !st.pinned,
+    ));
+
+    let middle_bar = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .px(24.0)
+        .py(8.0)
+        .fill(t.toolbar_bg)
+        .border_sides([1.0, 0.0, 1.0, 0.0], t.border)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(src_select)
+                .child(swap_btn)
+                .child(dst_select),
+        )
+        .child(right_actions);
+
+    // Band 3 — Translation Result Area (padding: 24px, min-height: 156px)
+    let active_provider = s.active_provider();
+    let result_content = active_provider
+        .and_then(|p| p.error.as_deref())
+        .map_or_else(
+            || {
+                let (result_str, is_placeholder) = active_provider.map_or(
+                    ("未启用任何翻译来源，请在设置中启用", true),
+                    |p| {
+                        if !p.translation.is_empty() {
+                            (p.translation.as_str(), false)
+                        } else if p.streaming
+                            || matches!(
+                                s.translation_phase,
+                                TranslationPhase::Submitting | TranslationPhase::Streaming
+                            )
+                        {
+                            ("正在翻译...", true)
+                        } else {
+                            ("等待输入需要翻译的文本...", true)
+                        }
+                    },
+                );
+                let text_color = if is_placeholder {
+                    t.text_secondary
+                } else {
+                    t.text_primary
+                };
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(text(result_str).font(body_font).color(text_color).wrap())
+            },
+            |err| {
+                col().grow(1.0).min_w(0.0).gap(8.0).child(
+                    row()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(t.error_bg)
+                        .child(text(err).font(typo::BODY_MD).color(t.error).wrap()),
+                )
+            },
+        );
+
+    let result_pane = row()
+        .w_full()
+        .min_h(156.0)
+        .px(24.0)
+        .py(24.0)
+        .gap(12.0)
+        .items_start()
+        .justify_between()
+        .fill(t.window_bg)
+        .child(result_content)
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(icon_button(
+                    "mini-speak-target",
+                    &icons::VOLUME_UP,
+                    16.0,
+                    "朗读译文",
+                    false,
+                    t,
+                    |st| st.status_notice = Some("当前平台暂未启用朗读服务".into()),
+                ))
+                .child(copy_button(
+                    "mini-copy-result",
+                    s.copied_feedback,
+                    t,
+                    SlexAppState::trigger_copy_mini,
+                )),
+        );
+
+    // Band 4 — Bottom Source Switcher Bar
+    let visible_providers = s.enabled_providers();
+    let active_id = s.active_provider().map(|p| p.id.as_str());
+    let mut tabs_row = row().items_center().gap(4.0).pr(16.0);
+    let mut prev_group: Option<SourceGroup> = None;
+    for p in &visible_providers {
+        if prev_group == Some(SourceGroup::Engine) && p.group == SourceGroup::Ai {
+            tabs_row = tabs_row.child(el().px(4.0).child(v_divider(14.0, t)));
+        }
+        prev_group = Some(p.group);
+        let active = active_id == Some(p.id.as_str());
+        let provider_id = p.id.clone();
+        tabs_row = tabs_row.child(source_tab_pill(
+            format!("mini-source-tab-{}", p.id),
+            &p.name,
+            active,
+            t,
+            move |st| st.select_provider_by_id(&provider_id),
+        ));
+    }
+
+    if visible_providers.is_empty() {
+        tabs_row = tabs_row.child(
+            text("暂无已启用来源")
+                .font(typo::LABEL_LG)
+                .color(t.text_secondary),
+        );
+    }
+
+    let tabs_scroll = row()
+        .key("mini-source-tabs")
+        .grow(1.0)
+        .min_w(0.0)
+        .scroll_x()
+        .clip_soft(0.0)
+        .child(tabs_row);
+
+    let more_btn = icon_button(
+        "mini-more-sources",
+        &icons::MORE_HORIZ,
+        18.0,
+        "更多与管理来源",
+        s.sources_popover_open,
+        t,
+        |st| st.sources_popover_open = !st.sources_popover_open,
+    );
+
+    if s.sources_popover_open {
+        layer.push(build_sources_popover(s, t));
+    }
+
+    let bottom_bar = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(24.0)
+        .py(8.0)
+        .fill(t.toolbar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(tabs_scroll)
+        .child(v_divider(16.0, t))
+        .child(more_btn);
+
+    // Outer floating window card
+    let mut card = col()
+        .key("mini-window-card")
+        .w_full()
+        .max_w(s.mini_max_width())
+        .radius(12.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .shadow(t.window_shadow.0, t.window_shadow.1, t.window_shadow.2)
+        .clip_rounded(12.0);
+
+    if let Some(notice) = &s.status_notice {
+        card = card.child(status_banner(notice, t));
+    }
+
+    card = card
+        .child(source_pane)
+        .child(middle_bar)
+        .child(result_pane)
+        .child(bottom_bar);
+
+    col()
+        .w_full()
+        .h_full()
+        .center()
+        .px(20.0)
+        .py(20.0)
+        .fill(t.canvas_bg)
+        .child(card)
+}
+
+fn build_sources_popover(s: &SlexAppState, t: &SlexTheme) -> El {
+    let query = s.sources_search.text.trim().to_lowercase();
+    let visible_providers = s.enabled_providers();
+    let active_id = s.active_provider().map(|p| p.id.as_str());
+
+    let search_box = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(t.toolbar_bg)
+        .border(1.0, t.border)
+        .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary))
+        .child(
+            text_input(&s.sources_search, typo::LABEL_LG)
+                .key("mini-sources-search")
+                .label("搜索来源")
+                .placeholder("搜索来源...", t.text_secondary)
+                .color(t.text_primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|st: &mut SlexAppState| &mut st.sources_search),
+        );
+
+    let mut list = col().w_full().gap(2.0);
+    let mut matched = 0usize;
+    for p in &visible_providers {
+        if !query.is_empty() && !p.name.to_lowercase().contains(&query) {
+            continue;
+        }
+        matched += 1;
+        let selected = active_id == Some(p.id.as_str());
+        let dot_color = if selected { t.primary } else { t.border };
+        let row_bg = if selected {
+            t.surface_container
+        } else {
+            Color::TRANSPARENT
+        };
+        let pid = p.id.clone();
+        list = list.child(
+            row()
+                .key(format!("mini-pop-src-{}", p.id))
+                .role("menuitem")
+                .label(&p.name)
+                .focusable(true)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(row_bg)
+                .hover_fill(t.hover_bg)
+                .motion(motion::SNAPPY)
+                .on_press(move |st: &mut SlexAppState| st.select_provider_by_id(&pid))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                        .child(text(&p.name).font(typo::LABEL_LG).color(t.text_primary)),
+                )
+                .child(
+                    text(p.group.badge())
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+
+    if matched == 0 {
+        list = list.child(
+            row()
+                .w_full()
+                .center()
+                .py(16.0)
+                .child(text("无匹配来源").font(typo::LABEL_LG).color(t.text_secondary)),
+        );
+    }
+
+    let list_scroll = col()
+        .key("mini-pop-list")
+        .w_full()
+        .max_h(208.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+
+    let footer = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .pt(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(
+            text(format!("共 {} 个来源", visible_providers.len()))
+                .font(typo::LABEL_SM)
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .key("mini-manage-sources")
+                .role("button")
+                .label("管理排序")
+                .focusable(true)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(t.hover_bg)
+                .on_press(|st: &mut SlexAppState| {
+                    st.navigate_to(ActiveScreen::Settings(SettingsTab::Sources));
+                })
+                .child(text("管理排序").font(typo::LABEL_SM).color(t.text_primary)),
+        );
+
+    col()
+        .key("mini-sources-popover")
+        .w(240.0)
+        .px(8.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .shadow(
+            t.popover_shadow.0,
+            t.popover_shadow.1,
+            t.popover_shadow.2,
+        )
+        .anchored("mini-more-sources", Side::Top, Align::End, 8.0)
+        .on_escape(|st: &mut SlexAppState, _tx: &mut rune::Tx| st.sources_popover_open = false)
+        .child(search_box)
+        .child(list_scroll)
+        .child(footer)
+}

@@ -1,0 +1,1643 @@
+use std::path::{Path, PathBuf};
+
+use rune::TextEdit;
+use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
+use slex_core::{
+    AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
+    OcrMode, RequestId, TriggerSource,
+};
+use slex_platform::PlatformServices;
+
+pub const SOURCE_LANG_CHOICES: &[(Language, &str)] = &[
+    (Language::Auto, "自动检测"),
+    (Language::En, "英语"),
+    (Language::ZhCn, "简体中文"),
+    (Language::Ja, "日语"),
+    (Language::Fr, "法语"),
+];
+
+pub const TARGET_LANG_CHOICES: &[(Language, &str)] = &[
+    (Language::ZhCn, "简体中文"),
+    (Language::En, "英语"),
+    (Language::Ja, "日语"),
+    (Language::ZhTw, "繁體中文"),
+];
+
+pub const OCR_LANG_OPTIONS: &[&str] = &["自动 · 英语", "中英混排", "英语", "日语", "韩语"];
+
+pub const SETTINGS_DEFAULT_SOURCE_CHOICES: &[(Language, &str)] = &[
+    (Language::Auto, "自动检测"),
+    (Language::En, "英语"),
+    (Language::ZhCn, "简体中文"),
+    (Language::Ja, "日语"),
+];
+
+pub const SETTINGS_DEFAULT_TARGET_CHOICES: &[(Language, &str)] = &[
+    (Language::Auto, "自动切换"),
+    (Language::ZhCn, "简体中文"),
+    (Language::En, "英语"),
+    (Language::ZhTw, "繁體中文"),
+    (Language::Ja, "日语"),
+];
+
+pub const SETTINGS_PROXY_OPTS: &[&str] = &["跟随系统代理", "直连", "自定义 HTTP / SOCKS5"];
+pub const SETTINGS_LOCAL_OCR_OPTS: &[&str] = &["Apple Vision", "PaddleOCR", "RapidOCR", "Tesseract"];
+pub const SETTINGS_OCR_COMBO_OPTS: &[&str] = &["自动 · 中英混排", "英语", "日语", "韩语"];
+pub const SETTINGS_THEME_OPTS: &[&str] = &["跟随系统", "极简浅色", "极简深色"];
+pub const SETTINGS_FONT_SIZE_OPTS: &[&str] = &["13 px · 紧凑", "14 px · 标准", "16 px · 舒适"];
+pub const SETTINGS_MINI_WIDTH_OPTS: &[&str] = &["540 px", "600 px", "680 px"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveScreen {
+    TranslatorMini,
+    OcrPanel,
+    Settings(SettingsTab),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Sources,
+    Ocr,
+    Shortcuts,
+    Appearance,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Sources,
+        Self::Ocr,
+        Self::Shortcuts,
+        Self::Appearance,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::General => "通用设置",
+            Self::Sources => "翻译来源",
+            Self::Ocr => "OCR 引擎",
+            Self::Shortcuts => "快捷键",
+            Self::Appearance => "外观与窗口",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "配置默认语言、小窗弹出行为与网络选项",
+            Self::Sources => "管理传统翻译引擎与 AI 模型接口及启用顺序",
+            Self::Ocr => "设置默认本地识别引擎、视觉大模型与文本处理",
+            Self::Shortcuts => "自定义全局划词、截图识别与来源切换热键",
+            Self::Appearance => "调整主题配色模式、置顶行为与阅读排版字号",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::General => "settings-tab-general",
+            Self::Sources => "settings-tab-sources",
+            Self::Ocr => "settings-tab-ocr",
+            Self::Shortcuts => "settings-tab-shortcuts",
+            Self::Appearance => "settings-tab-appearance",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceGroup {
+    Engine,
+    Ai,
+}
+
+impl SourceGroup {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Engine => "引擎",
+            Self::Ai => "AI",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderItem {
+    pub id: String,
+    pub name: String,
+    pub group: SourceGroup,
+    pub enabled: bool,
+    pub meta: String,
+    pub translation: String,
+    pub streaming: bool,
+    pub completed: bool,
+    pub error: Option<String>,
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrGroup {
+    Local,
+    Vlm,
+}
+
+impl OcrGroup {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Local => "本地",
+            Self::Vlm => "VLM",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OcrEngineItem {
+    pub id: String,
+    pub name: String,
+    pub group: OcrGroup,
+    pub recognized_text: String,
+    pub translated_text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrOutputMode {
+    Original,
+    Translated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslationPhase {
+    Idle,
+    Submitting,
+    Streaming,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSaveState {
+    Idle,
+    Applying,
+    Saved,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingConfigOp {
+    Save(Box<AppConfig>),
+    Rollback { disk_error: String },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OcrSession {
+    pub request_id: Option<RequestId>,
+    pub target_engine_idx: usize,
+    pub translation_provider_id: Option<String>,
+    pub image_size: Option<(u32, u32)>,
+    pub running: bool,
+    pub error: Option<String>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+pub struct SlexAppState {
+    pub screen: ActiveScreen,
+    pub screen_history: Vec<ActiveScreen>,
+    pub theme_mode: ThemeMode,
+    pub pinned: bool,
+    pub is_demo_scene: bool,
+
+    // Translator Mini state
+    pub source_lang: Language,
+    pub target_lang: Language,
+    pub source_input: TextEdit,
+    pub last_submitted_text: String,
+    pub providers: Vec<ProviderItem>,
+    pub active_provider_id: Option<String>,
+    pub translation_phase: TranslationPhase,
+    pub sources_popover_open: bool,
+    pub sources_search: TextEdit,
+    pub copied_feedback: bool,
+    pub copied_clear_at: Option<f64>,
+
+    // OCR Panel state
+    pub ocr_lang_idx: usize,
+    pub ocr_mode: OcrOutputMode,
+    pub ocr_engines: Vec<OcrEngineItem>,
+    pub active_ocr_engine_idx: usize,
+    pub ocr_popover_open: bool,
+    pub ocr_search: TextEdit,
+    pub ocr_session: OcrSession,
+    pub ocr_copied_feedback: bool,
+    pub ocr_copied_clear_at: Option<f64>,
+
+    // Settings state (hydrated from AppConfig)
+    pub active_dropdown: Option<&'static str>,
+    pub config_save_state: ConfigSaveState,
+    pub saved_clear_at: Option<f64>,
+    pub general_source_lang: Language,
+    pub general_target_lang: Language,
+    pub auto_popup_on_select: bool,
+    pub auto_copy_result: bool,
+    pub auto_hide_on_blur: bool,
+    pub proxy_mode_idx: usize,
+    pub custom_proxy_url: Option<String>,
+    pub ocr_default_local_idx: usize,
+    pub ocr_auto_translate: bool,
+    pub ocr_merge_lines: bool,
+    pub ocr_cloud_fallback: bool,
+    pub ocr_combo_idx: usize,
+    pub appearance_theme_idx: usize,
+    pub default_window_pinned: bool,
+    pub font_size_idx: usize,
+    pub mini_width_idx: usize,
+
+    // Backend, platform & persistence
+    pub config: AppConfig,
+    pub pending_config_op: Option<PendingConfigOp>,
+    pub reset_to_default_pending: bool,
+    pub config_path: PathBuf,
+    pub config_load_error: Option<String>,
+    pub platform: PlatformServices,
+    pub backend: Option<BackendHandle>,
+    pub active_request_id: Option<RequestId>,
+    pub last_seen_request_id: Option<RequestId>,
+    pub status_notice: Option<String>,
+    pub clock_now: f64,
+}
+
+impl Default for SlexAppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlexAppState {
+    pub fn new() -> Self {
+        Self::from_config_and_platform(default_config_path(), slex_platform::native_services())
+    }
+
+    pub fn from_config_and_platform(config_path: PathBuf, platform: PlatformServices) -> Self {
+        let (config, config_load_error) = match ConfigStore::load_or_default(&config_path) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (
+                AppConfig::default(),
+                Some(format!("配置文件加载失败，已只读回退至默认配置：{err}")),
+            ),
+        };
+
+        let providers = providers_from_config(&config.translators);
+        let active_provider_id = first_enabled_provider_id(&providers);
+        let source_lang = config.language.default_source.clone();
+        let target_lang = if config.language.default_target == Language::Auto {
+            config.language.primary_target.clone()
+        } else {
+            config.language.default_target.clone()
+        };
+        let general_source_lang = config.language.default_source.clone();
+        let general_target_lang = config.language.default_target.clone();
+        let ocr_engines = production_ocr_engines_from_config(&config.ocr.backend);
+        let (proxy_mode_idx, custom_proxy_url) = match config.network.proxy_url.clone() {
+            Some(url) if !url.trim().is_empty() => (2, Some(url)),
+            _ => (0, None),
+        };
+        let ocr_auto_translate = matches!(config.ocr.default_mode, OcrMode::TranslateAndShow);
+        let ocr_merge_lines = config.text_clean.merge_line_breaks;
+        let status_notice = config_load_error.clone();
+
+        Self {
+            screen: ActiveScreen::TranslatorMini,
+            screen_history: Vec::new(),
+            theme_mode: ThemeMode::System,
+            pinned: true,
+            is_demo_scene: false,
+
+            source_lang,
+            target_lang,
+            source_input: TextEdit::new(""),
+            last_submitted_text: String::new(),
+            providers,
+            active_provider_id,
+            translation_phase: TranslationPhase::Idle,
+            sources_popover_open: false,
+            sources_search: TextEdit::new(""),
+            copied_feedback: false,
+            copied_clear_at: None,
+
+            ocr_lang_idx: 0,
+            ocr_mode: OcrOutputMode::Original,
+            ocr_engines,
+            active_ocr_engine_idx: 0,
+            ocr_popover_open: false,
+            ocr_search: TextEdit::new(""),
+            ocr_session: OcrSession::default(),
+            ocr_copied_feedback: false,
+            ocr_copied_clear_at: None,
+
+            active_dropdown: None,
+            config_save_state: ConfigSaveState::Idle,
+            saved_clear_at: None,
+            general_source_lang,
+            general_target_lang,
+            auto_popup_on_select: true,
+            auto_copy_result: false,
+            auto_hide_on_blur: true,
+            proxy_mode_idx,
+            custom_proxy_url,
+            ocr_default_local_idx: 0,
+            ocr_auto_translate,
+            ocr_merge_lines,
+            ocr_cloud_fallback: false,
+            ocr_combo_idx: 0,
+            appearance_theme_idx: 0,
+            default_window_pinned: true,
+            font_size_idx: 1,
+            mini_width_idx: 1,
+
+            config,
+            pending_config_op: None,
+            reset_to_default_pending: false,
+            config_path,
+            config_load_error,
+            platform,
+            backend: None,
+            active_request_id: None,
+            last_seen_request_id: None,
+            status_notice,
+            clock_now: 0.0,
+        }
+    }
+
+    /// Populates Stitch design-system fixture data strictly for headless visual `--scene` snapshots.
+    pub fn load_stitch_demo_fixture(&mut self) {
+        self.is_demo_scene = true;
+        self.status_notice = None;
+        self.config_load_error = None;
+        self.source_lang = Language::Auto;
+        self.target_lang = Language::ZhCn;
+        let sample = "Design systems work best when every surface, border, and typographic step serves clarity rather than decoration.";
+        self.source_input = TextEdit::new(sample);
+        self.last_submitted_text = sample.into();
+        self.providers = demo_provider_items();
+        self.active_provider_id = Some("deepl".into());
+        self.translation_phase = TranslationPhase::Completed;
+        self.ocr_engines = demo_ocr_engines();
+        self.active_ocr_engine_idx = 0;
+        self.ocr_session = OcrSession {
+            request_id: None,
+            target_engine_idx: 0,
+            translation_provider_id: None,
+            image_size: Some((842, 236)),
+            running: false,
+            error: None,
+        };
+    }
+
+    pub const fn is_dark(&self, system_dark: bool) -> bool {
+        match self.theme_mode {
+            ThemeMode::System => system_dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+
+    pub const fn mini_body_font_size(&self) -> f32 {
+        match self.font_size_idx {
+            0 => 14.0,
+            1 => 16.0,
+            _ => 18.0,
+        }
+    }
+
+    pub const fn mini_max_width(&self) -> f32 {
+        match self.mini_width_idx {
+            0 => 540.0,
+            2 => 680.0,
+            _ => 600.0,
+        }
+    }
+
+    pub fn navigate_to(&mut self, next: ActiveScreen) {
+        if self.screen != next {
+            self.screen_history.push(self.screen);
+            self.screen = next;
+        }
+        self.active_dropdown = None;
+        self.sources_popover_open = false;
+        self.ocr_popover_open = false;
+    }
+
+    pub fn navigate_back(&mut self) -> bool {
+        self.active_dropdown = None;
+        self.sources_popover_open = false;
+        self.ocr_popover_open = false;
+        if let Some(prev) = self.screen_history.pop() {
+            self.screen = prev;
+            return true;
+        }
+        if self.screen != ActiveScreen::TranslatorMini {
+            self.screen = ActiveScreen::TranslatorMini;
+            return true;
+        }
+        false
+    }
+
+    pub fn enabled_providers(&self) -> Vec<&ProviderItem> {
+        if self.is_demo_scene {
+            return self.providers.iter().collect();
+        }
+        self.providers.iter().filter(|p| p.enabled).collect()
+    }
+
+    pub fn active_provider(&self) -> Option<&ProviderItem> {
+        if let Some(id) = &self.active_provider_id
+            && let Some(p) = self.providers.iter().find(|p| p.id == *id)
+        {
+            return Some(p);
+        }
+        self.enabled_providers().into_iter().next()
+    }
+
+    pub fn active_ocr_engine(&self) -> Option<&OcrEngineItem> {
+        self.ocr_engines.get(self.active_ocr_engine_idx)
+    }
+
+    pub fn current_ocr_display_text(&self) -> &str {
+        let Some(engine) = self.active_ocr_engine() else {
+            return "";
+        };
+        match self.ocr_mode {
+            OcrOutputMode::Original => &engine.recognized_text,
+            OcrOutputMode::Translated => &engine.translated_text,
+        }
+    }
+
+    pub fn select_provider_by_id(&mut self, id: &str) {
+        if self.providers.iter().any(|p| p.id == id) {
+            self.active_provider_id = Some(id.to_string());
+            self.sources_popover_open = false;
+        }
+    }
+
+    pub fn select_enabled_provider_index(&mut self, visible_idx: usize) {
+        let id = self
+            .enabled_providers()
+            .get(visible_idx)
+            .map(|p| p.id.clone());
+        if let Some(id) = id {
+            self.active_provider_id = Some(id);
+            self.sources_popover_open = false;
+        }
+    }
+
+    pub const fn select_ocr_engine(&mut self, idx: usize) {
+        if idx < self.ocr_engines.len() {
+            self.active_ocr_engine_idx = idx;
+            self.ocr_popover_open = false;
+        }
+    }
+
+    pub fn source_lang_display(&self) -> String {
+        if self.source_lang == Language::Auto {
+            let trimmed = self.source_input.text.trim();
+            if trimmed.is_empty() {
+                return "自动检测".into();
+            }
+            let detected = Language::detect_heuristic(trimmed);
+            return format!("自动检测 · {}", language_label(&detected));
+        }
+        language_label(&self.source_lang).to_string()
+    }
+
+    pub fn target_lang_display(&self) -> String {
+        language_label(&self.target_lang).to_string()
+    }
+
+    pub fn swap_languages(&mut self) {
+        let effective_source = if self.source_lang == Language::Auto {
+            let trimmed = self.source_input.text.trim();
+            if trimmed.is_empty() {
+                if self.target_lang == self.config.language.primary_target {
+                    self.config.language.secondary_target.clone()
+                } else {
+                    self.config.language.primary_target.clone()
+                }
+            } else {
+                Language::detect_heuristic(trimmed)
+            }
+        } else {
+            self.source_lang.clone()
+        };
+
+        let new_source = self.target_lang.clone();
+        let new_target = if effective_source == new_source {
+            if new_source == Language::ZhCn {
+                Language::En
+            } else {
+                Language::ZhCn
+            }
+        } else {
+            effective_source
+        };
+
+        self.source_lang = new_source;
+        self.target_lang = new_target;
+
+        // Only promote a genuinely completed, non-error translation into source_input.
+        let active_translation = self
+            .active_provider()
+            .filter(|p| {
+                p.completed && !p.streaming && p.error.is_none() && !p.translation.trim().is_empty()
+            })
+            .map(|p| p.translation.clone());
+
+        self.invalidate_translations();
+        if let Some(translated) = active_translation {
+            self.source_input = TextEdit::new(translated);
+        }
+        if !self.source_input.text.trim().is_empty() {
+            self.trigger_translate();
+        }
+    }
+
+    pub fn cancel_pending_ocr(&mut self) {
+        self.ocr_session.running = false;
+        self.ocr_session.request_id = None;
+        self.ocr_session.translation_provider_id = None;
+    }
+
+    pub fn cancel_pending_mini_translation(&mut self) {
+        self.active_request_id = None;
+        if matches!(
+            self.translation_phase,
+            TranslationPhase::Submitting | TranslationPhase::Streaming
+        ) {
+            self.translation_phase = TranslationPhase::Cancelled;
+        }
+        for p in &mut self.providers {
+            p.streaming = false;
+            if !p.completed {
+                p.translation.clear();
+            }
+        }
+    }
+
+    pub fn invalidate_translations(&mut self) {
+        self.active_request_id = None;
+        self.translation_phase = TranslationPhase::Idle;
+        for p in &mut self.providers {
+            p.translation.clear();
+            p.streaming = false;
+            p.completed = false;
+            p.error = None;
+            p.latency_ms = None;
+        }
+    }
+
+    pub fn clear_source(&mut self) {
+        self.source_input = TextEdit::new("");
+        self.last_submitted_text.clear();
+        self.invalidate_translations();
+        self.cancel_pending_ocr();
+        self.translation_phase = TranslationPhase::Cancelled;
+        self.send_backend_cmd(BackendCommand::CancelCurrent);
+    }
+
+    pub fn trigger_copy_mini(&mut self) {
+        let Some(text) = self.copyable_mini_text() else {
+            self.copied_feedback = false;
+            self.status_notice = Some("当前没有可复制的译文".into());
+            return;
+        };
+        match self.platform.clipboard.write_text(&text) {
+            Ok(()) => {
+                self.copied_feedback = true;
+                self.copied_clear_at = Some(self.clock_now + 1.4);
+                self.status_notice = None;
+            }
+            Err(e) => {
+                self.copied_feedback = false;
+                self.copied_clear_at = None;
+                self.status_notice = Some(format!("复制到剪贴板失败：{e}"));
+            }
+        }
+    }
+
+    pub fn copyable_mini_text(&self) -> Option<String> {
+        let p = self.active_provider()?;
+        if !p.completed || p.error.is_some() || p.streaming {
+            return None;
+        }
+        let trimmed = p.translation.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(p.translation.clone())
+    }
+
+    pub fn trigger_copy_ocr(&mut self) {
+        if self.ocr_session.running || self.ocr_session.error.is_some() {
+            self.ocr_copied_feedback = false;
+            self.status_notice = Some("当前没有可复制的 OCR 结果".into());
+            return;
+        }
+        let text = self.current_ocr_display_text().to_string();
+        if text.trim().is_empty() {
+            self.ocr_copied_feedback = false;
+            self.status_notice = Some("当前没有可复制的 OCR 结果".into());
+            return;
+        }
+        match self.platform.clipboard.write_text(&text) {
+            Ok(()) => {
+                self.ocr_copied_feedback = true;
+                self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
+                self.status_notice = None;
+            }
+            Err(e) => {
+                self.ocr_copied_feedback = false;
+                self.ocr_copied_clear_at = None;
+                self.status_notice = Some(format!("复制到剪贴板失败：{e}"));
+            }
+        }
+    }
+
+    pub fn capture_screen_for_ocr(&mut self) {
+        match self.platform.capture.capture_primary_screen() {
+            Ok(frame) => {
+                self.run_ocr_with_image(frame.image);
+            }
+            Err(e) => {
+                let msg = format!("屏幕截图不可用：{e}");
+                self.ocr_session.error = Some(msg.clone());
+                self.status_notice = Some(msg);
+            }
+        }
+    }
+
+    pub fn import_clipboard_image_for_ocr(&mut self) {
+        match self.platform.clipboard.read_image() {
+            Ok(Some(img)) => {
+                self.run_ocr_with_image(img);
+            }
+            Ok(None) => {
+                let msg = "剪贴板中未检测到图片，请先截图或复制图片".to_string();
+                self.ocr_session.error = Some(msg.clone());
+                self.status_notice = Some(msg);
+            }
+            Err(e) => {
+                let msg = format!("读取剪贴板图片失败：{e}");
+                self.ocr_session.error = Some(msg.clone());
+                self.status_notice = Some(msg);
+            }
+        }
+    }
+
+    pub fn run_ocr_with_image(&mut self, image: ImageData) {
+        // Starting OCR cancels any active Mini translation in the scheduler; reflect that in UI state immediately.
+        self.cancel_pending_mini_translation();
+
+        let dims = (image.width(), image.height());
+        let mode = if self.ocr_auto_translate {
+            OcrMode::TranslateAndShow
+        } else {
+            OcrMode::SilentCopyToClipboard
+        };
+        self.ocr_session = OcrSession {
+            request_id: None,
+            target_engine_idx: self.active_ocr_engine_idx,
+            translation_provider_id: None,
+            image_size: Some(dims),
+            running: true,
+            error: None,
+        };
+        if let Some(eng) = self.ocr_engines.get_mut(self.active_ocr_engine_idx) {
+            eng.recognized_text.clear();
+            eng.translated_text.clear();
+        }
+        self.status_notice = None;
+        if !self.send_backend_cmd(BackendCommand::RunOcr {
+            image,
+            crop: None,
+            mode,
+        }) {
+            self.ocr_session.running = false;
+            self.ocr_session.error = self.status_notice.clone();
+        }
+    }
+
+    pub fn send_ocr_to_translator(&mut self) {
+        let text = self
+            .active_ocr_engine()
+            .map_or_default(|e| e.recognized_text.clone());
+        if text.trim().is_empty() {
+            self.status_notice = Some("当前没有可发送的识别文本".into());
+            return;
+        }
+        self.source_input = TextEdit::new(text);
+        self.navigate_to(ActiveScreen::TranslatorMini);
+        self.trigger_translate();
+    }
+
+    pub fn trigger_translate(&mut self) {
+        let text = self.source_input.text.trim().to_string();
+        if text.is_empty() {
+            self.clear_source();
+            return;
+        }
+        if self.enabled_providers().is_empty() {
+            self.invalidate_translations();
+            self.translation_phase = TranslationPhase::Failed;
+            self.status_notice = Some("未启用任何翻译来源，请先在「设置 → 翻译来源」中启用".into());
+            return;
+        }
+
+        self.last_submitted_text.clone_from(&text);
+        self.invalidate_translations();
+        self.cancel_pending_ocr();
+        self.translation_phase = TranslationPhase::Submitting;
+        self.status_notice = None;
+
+        if !self.send_backend_cmd(BackendCommand::Translate {
+            text,
+            source: self.source_lang.clone(),
+            target: self.target_lang.clone(),
+            trigger: TriggerSource::ManualInput,
+            clean_options: Some(self.config.text_clean.clone()),
+        }) {
+            self.translation_phase = TranslationPhase::Failed;
+        }
+    }
+
+    pub fn send_backend_cmd(&mut self, cmd: BackendCommand) -> bool {
+        let Some(backend) = &self.backend else {
+            self.status_notice = Some("后端服务未就绪".into());
+            return false;
+        };
+        if let Err(e) = backend.send(cmd) {
+            self.status_notice = Some(format!("后端命令发送失败：{e}"));
+            return false;
+        }
+        true
+    }
+
+    pub fn save_config(&mut self) {
+        if self.config_load_error.is_some() {
+            self.config_save_state = ConfigSaveState::Failed;
+            self.status_notice = Some(
+                "原始配置文件加载失败，已阻止覆盖保存。请修复配置文件或点击「恢复默认」后再保存。"
+                    .into(),
+            );
+            return;
+        }
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+
+        let candidate = self.build_candidate_config();
+        if let Err(e) = candidate.validate() {
+            self.config_save_state = ConfigSaveState::Failed;
+            self.status_notice = Some(format!("配置校验失败：{e}"));
+            return;
+        }
+
+        // Transactional save: when backend is active, validate & apply in backend FIRST,
+        // and only persist to disk on `BackendEvent::ConfigUpdated` so disk and runtime never diverge.
+        if self.backend.is_some() {
+            self.pending_config_op = Some(PendingConfigOp::Save(Box::new(candidate.clone())));
+            self.config_save_state = ConfigSaveState::Applying;
+            self.status_notice = None;
+            if !self.send_backend_cmd(BackendCommand::UpdateConfig(Box::new(candidate))) {
+                self.pending_config_op = None;
+                self.config_save_state = ConfigSaveState::Failed;
+            }
+        } else {
+            match ConfigStore::save_atomic(&self.config_path, &candidate) {
+                Ok(()) => {
+                    self.config = candidate;
+                    self.config_save_state = ConfigSaveState::Saved;
+                    self.saved_clear_at = Some(self.clock_now + 1.4);
+                    self.status_notice = Some("配置已写入磁盘（后端未运行）".into());
+                }
+                Err(e) => {
+                    self.config_save_state = ConfigSaveState::Failed;
+                    self.status_notice = Some(format!("保存配置失败：{e}"));
+                }
+            }
+        }
+    }
+
+    pub fn reset_settings_defaults(&mut self) {
+        // Do not clobber an in-flight transactional config update.
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.status_notice = Some("配置正在应用中，请稍后再恢复默认".into());
+            return;
+        }
+        let defaults = AppConfig::default();
+        self.reset_to_default_pending = true;
+        self.config_load_error = None;
+        self.status_notice = Some("已重置表单草稿，点击「保存配置」以应用并生效".into());
+        self.general_source_lang = defaults.language.default_source.clone();
+        self.general_target_lang = defaults.language.default_target;
+        self.source_lang = self.general_source_lang.clone();
+        self.target_lang = defaults.language.primary_target;
+        self.auto_popup_on_select = true;
+        self.auto_copy_result = false;
+        self.auto_hide_on_blur = true;
+        self.proxy_mode_idx = 0;
+        self.custom_proxy_url = None;
+        self.ocr_default_local_idx = 0;
+        self.ocr_auto_translate = true;
+        self.ocr_merge_lines = defaults.text_clean.merge_line_breaks;
+        self.ocr_cloud_fallback = false;
+        self.ocr_combo_idx = 0;
+        self.appearance_theme_idx = 0;
+        self.theme_mode = ThemeMode::System;
+        self.default_window_pinned = true;
+        self.pinned = true;
+        self.font_size_idx = 1;
+        self.mini_width_idx = 1;
+        // NOTE: Do NOT mutate `self.config` or `self.ocr_engines` yet — they must continue
+        // reflecting the live backend engine until `ConfigUpdated` confirms the new config.
+        self.config_save_state = ConfigSaveState::Idle;
+    }
+
+    pub const fn apply_appearance_theme_idx(&mut self, idx: usize) {
+        self.appearance_theme_idx = idx;
+        self.theme_mode = match idx {
+            1 => ThemeMode::Light,
+            2 => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        };
+    }
+
+    pub fn toggle_provider_enabled(&mut self, provider_id: &str) {
+        if let Some(p) = self.providers.iter_mut().find(|item| item.id == provider_id) {
+            p.enabled = !p.enabled;
+        }
+        // Keep active_provider_id pointing at an enabled provider when possible.
+        if let Some(active_id) = &self.active_provider_id
+            && !self.providers.iter().any(|p| p.id == *active_id && p.enabled)
+        {
+            self.active_provider_id = first_enabled_provider_id(&self.providers);
+        }
+    }
+
+    fn build_candidate_config(&self) -> AppConfig {
+        let mut cfg = if self.reset_to_default_pending {
+            AppConfig::default()
+        } else {
+            self.config.clone()
+        };
+        cfg.language.default_source = self.general_source_lang.clone();
+        cfg.language.default_target = self.general_target_lang.clone();
+        cfg.text_clean.merge_line_breaks = self.ocr_merge_lines;
+        cfg.ocr.default_mode = if self.ocr_auto_translate {
+            OcrMode::TranslateAndShow
+        } else {
+            OcrMode::SilentCopyToClipboard
+        };
+        cfg.network.proxy_url = match self.proxy_mode_idx {
+            2 => self
+                .custom_proxy_url
+                .clone()
+                .or_else(|| Some("http://127.0.0.1:7890".into())),
+            _ => None,
+        };
+        if !self.reset_to_default_pending {
+            for cfg_t in &mut cfg.translators {
+                if let Some(ui_p) = self.providers.iter().find(|p| p.id == cfg_t.id) {
+                    cfg_t.enabled = ui_p.enabled;
+                }
+            }
+        }
+        cfg
+    }
+
+    pub fn apply_backend_event(&mut self, ev: BackendEvent) -> bool {
+        match ev {
+            BackendEvent::TranslationStarted {
+                request_id,
+                raw_text,
+                trigger,
+                providers,
+                ..
+            } => {
+                // Strictly isolate OCR-initiated translation by TriggerSource:
+                // an OcrCapture event may NEVER fall through into Mini state.
+                if trigger == TriggerSource::OcrCapture {
+                    if !self.ocr_session.running || self.ocr_session.request_id != Some(request_id)
+                    {
+                        return false;
+                    }
+                    let chosen_id = self
+                        .active_provider_id
+                        .as_ref()
+                        .filter(|id| providers.iter().any(|d| d.id == **id))
+                        .cloned()
+                        .or_else(|| providers.first().map(|d| d.id.clone()));
+                    self.ocr_session.translation_provider_id = chosen_id;
+                    if let Some(eng) = self.ocr_engines.get_mut(self.ocr_session.target_engine_idx)
+                    {
+                        eng.translated_text.clear();
+                    }
+                    return true;
+                }
+
+                // Reject stale Mini TranslationStarted if user already edited/cleared input
+                // or if request_id is not strictly newer than previously observed requests.
+                // Allow a strictly newer request_id to supersede an earlier same-text Streaming
+                // event (e.g. rapid resubmit where #11 arrives before #12).
+                if !matches!(
+                    self.translation_phase,
+                    TranslationPhase::Submitting | TranslationPhase::Streaming
+                ) || raw_text.trim() != self.last_submitted_text
+                    || self
+                        .last_seen_request_id
+                        .is_some_and(|prev| request_id <= prev)
+                {
+                    return false;
+                }
+
+                self.last_seen_request_id = Some(request_id);
+                self.active_request_id = Some(request_id);
+                self.translation_phase = TranslationPhase::Streaming;
+
+                for p in &mut self.providers {
+                    p.translation.clear();
+                    p.streaming = false;
+                    p.completed = false;
+                    p.error = None;
+                    p.latency_ms = None;
+                }
+
+                let mut dispatched_ids = Vec::with_capacity(providers.len());
+                for desc in providers {
+                    dispatched_ids.push(desc.id.clone());
+                    if let Some(item) = self.providers.iter_mut().find(|p| p.id == desc.id) {
+                        item.streaming = true;
+                        item.completed = false;
+                        item.error = None;
+                        item.translation.clear();
+                    } else {
+                        self.providers.push(ProviderItem {
+                            id: desc.id,
+                            name: desc.name,
+                            group: SourceGroup::Engine,
+                            enabled: true,
+                            meta: "动态配置来源".into(),
+                            translation: String::new(),
+                            streaming: true,
+                            completed: false,
+                            error: None,
+                            latency_ms: None,
+                        });
+                    }
+                }
+
+                if let Some(first_id) = dispatched_ids.first() {
+                    let active_dispatched = self
+                        .active_provider_id
+                        .as_ref()
+                        .is_some_and(|id| dispatched_ids.contains(id));
+                    if !active_dispatched {
+                        self.active_provider_id = Some(first_id.clone());
+                    }
+                }
+                true
+            }
+            BackendEvent::ProviderStarted {
+                request_id,
+                provider_id,
+                ..
+            } => {
+                if self.active_request_id == Some(request_id)
+                    && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
+                {
+                    item.streaming = true;
+                    item.completed = false;
+                    item.error = None;
+                    return true;
+                }
+                false
+            }
+            BackendEvent::ProviderDelta {
+                request_id,
+                provider_id,
+                delta,
+                ..
+            } => {
+                if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
+                    return self.ocr_session.translation_provider_id.as_deref()
+                        == Some(provider_id.as_str())
+                        && self
+                            .ocr_engines
+                            .get_mut(self.ocr_session.target_engine_idx)
+                            .is_some_and(|eng| {
+                                eng.translated_text.push_str(&delta);
+                                true
+                            });
+                }
+                if self.active_request_id == Some(request_id) {
+                    return self
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == provider_id)
+                        .is_some_and(|item| {
+                            item.translation.push_str(&delta);
+                            true
+                        });
+                }
+                false
+            }
+            BackendEvent::ProviderCompleted {
+                request_id,
+                provider_id,
+                full_text,
+                latency_ms,
+                ..
+            } => {
+                if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
+                    return self.ocr_session.translation_provider_id.as_deref()
+                        == Some(provider_id.as_str())
+                        && self
+                            .ocr_engines
+                            .get_mut(self.ocr_session.target_engine_idx)
+                            .is_some_and(|eng| {
+                                eng.translated_text = full_text;
+                                true
+                            });
+                }
+                if self.active_request_id == Some(request_id) {
+                    return self
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == provider_id)
+                        .is_some_and(|item| {
+                            item.translation = full_text;
+                            item.streaming = false;
+                            item.completed = true;
+                            item.error = None;
+                            item.latency_ms = Some(latency_ms);
+                            true
+                        });
+                }
+                false
+            }
+            BackendEvent::ProviderFailed {
+                request_id,
+                provider_id,
+                error,
+                ..
+            } => {
+                if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
+                    if self.ocr_session.translation_provider_id.as_deref()
+                        == Some(provider_id.as_str())
+                    {
+                        self.ocr_session.error = Some(format!("OCR 译文失败：{error}"));
+                        return true;
+                    }
+                    return false;
+                }
+                if self.active_request_id == Some(request_id)
+                    && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
+                {
+                    item.streaming = false;
+                    item.completed = false;
+                    item.error = Some(error);
+                    return true;
+                }
+                false
+            }
+            BackendEvent::TranslationFinished { request_id } => {
+                if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
+                    self.ocr_session.running = false;
+                    return true;
+                }
+                if self.active_request_id != Some(request_id) {
+                    return false;
+                }
+                let mut any_ok = false;
+                let mut any_err = false;
+                for p in &mut self.providers {
+                    p.streaming = false;
+                    if p.completed && !p.translation.is_empty() && p.error.is_none() {
+                        any_ok = true;
+                    }
+                    if p.error.is_some() {
+                        any_err = true;
+                    }
+                }
+                self.translation_phase = if any_ok {
+                    TranslationPhase::Completed
+                } else if any_err {
+                    TranslationPhase::Failed
+                } else {
+                    TranslationPhase::Idle
+                };
+                if any_ok
+                    && self.auto_copy_result
+                    && let Some(text) = self.copyable_mini_text()
+                {
+                    let _ = self.platform.clipboard.write_text(&text);
+                }
+                true
+            }
+            BackendEvent::OcrStarted { request_id, .. } => {
+                if !self.ocr_session.running {
+                    return false;
+                }
+                self.last_seen_request_id = Some(request_id);
+                self.ocr_session.request_id = Some(request_id);
+                self.ocr_session.error = None;
+                true
+            }
+            BackendEvent::OcrCompleted {
+                request_id,
+                text,
+                mode,
+                ..
+            } => {
+                // Reject late OCR completions if OCR was already cancelled or belongs to another request.
+                if !self.ocr_session.running
+                    || (self.ocr_session.request_id.is_some()
+                        && self.ocr_session.request_id != Some(request_id))
+                {
+                    return false;
+                }
+                self.last_seen_request_id = Some(request_id);
+                self.ocr_session.request_id = Some(request_id);
+                self.ocr_session.error = None;
+                let idx = self.ocr_session.target_engine_idx;
+                if let Some(eng) = self.ocr_engines.get_mut(idx) {
+                    eng.recognized_text.clone_from(&text);
+                }
+                match mode {
+                    OcrMode::SilentCopyToClipboard => {
+                        self.ocr_session.running = false;
+                        match self.platform.clipboard.write_text(&text) {
+                            Ok(()) => {
+                                self.ocr_copied_feedback = true;
+                                self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
+                            }
+                            Err(e) => {
+                                self.ocr_copied_feedback = false;
+                                self.ocr_copied_clear_at = None;
+                                self.status_notice = Some(format!("静默复制 OCR 文本失败：{e}"));
+                            }
+                        }
+                    }
+                    OcrMode::TranslateAndShow => {
+                        // Drive lifecycle strictly from the request's actual `mode`, not mutable UI toggles:
+                        // keep `ocr_session.running = true` until `TranslationFinished` completes.
+                        self.ocr_mode = OcrOutputMode::Translated;
+                    }
+                }
+                true
+            }
+            BackendEvent::OcrFailed { request_id, error } => {
+                if !self.ocr_session.running
+                    || (self.ocr_session.request_id.is_some()
+                        && self.ocr_session.request_id != Some(request_id))
+                {
+                    return false;
+                }
+                self.ocr_session.running = false;
+                self.ocr_session.error = Some(error.clone());
+                self.status_notice = Some(format!("OCR 识别失败：{error}"));
+                true
+            }
+            BackendEvent::ConfigUpdated => {
+                let Some(op) = self.pending_config_op.take() else {
+                    return false;
+                };
+                match op {
+                    PendingConfigOp::Save(candidate) => {
+                        match ConfigStore::save_atomic(&self.config_path, &candidate) {
+                            Ok(()) => {
+                                self.providers = providers_from_config(&candidate.translators);
+                                self.active_provider_id =
+                                    first_enabled_provider_id(&self.providers);
+                                self.ocr_engines =
+                                    production_ocr_engines_from_config(&candidate.ocr.backend);
+                                self.active_ocr_engine_idx = 0;
+                                self.config = *candidate;
+                                self.reset_to_default_pending = false;
+                                self.config_save_state = ConfigSaveState::Saved;
+                                self.saved_clear_at = Some(self.clock_now + 1.4);
+                                self.status_notice = None;
+                            }
+                            Err(e) => {
+                                let disk_error = e.to_string();
+                                // Initiate confirmed backend rollback to still-committed `self.config`.
+                                self.pending_config_op = Some(PendingConfigOp::Rollback {
+                                    disk_error: disk_error.clone(),
+                                });
+                                self.config_save_state = ConfigSaveState::Applying;
+                                if self.send_backend_cmd(BackendCommand::UpdateConfig(Box::new(
+                                    self.config.clone(),
+                                ))) {
+                                    self.status_notice = Some(format!(
+                                        "写入磁盘失败，正在回滚运行时配置：{disk_error}"
+                                    ));
+                                } else {
+                                    self.pending_config_op = None;
+                                    self.config_save_state = ConfigSaveState::Failed;
+                                    self.status_notice = Some(format!(
+                                        "写入磁盘失败且回滚命令发送失败：{disk_error}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    PendingConfigOp::Rollback { disk_error } => {
+                        self.config_save_state = ConfigSaveState::Failed;
+                        self.status_notice = Some(format!(
+                            "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
+                        ));
+                    }
+                }
+                true
+            }
+            BackendEvent::ConfigUpdateFailed { error } => {
+                let op = self.pending_config_op.take();
+                self.config_save_state = ConfigSaveState::Failed;
+                self.status_notice = match op {
+                    Some(PendingConfigOp::Rollback { disk_error }) => Some(format!(
+                        "写入磁盘失败（{disk_error}），且后端回滚失败：{error}"
+                    )),
+                    _ => Some(format!("后端配置应用失败，未覆盖磁盘：{error}")),
+                };
+                true
+            }
+        }
+    }
+
+    pub fn poll_tick(&mut self, now: f64) -> bool {
+        self.clock_now = now;
+        let mut dirty = expire_flag(&mut self.copied_feedback, &mut self.copied_clear_at, now);
+        dirty |= expire_flag(
+            &mut self.ocr_copied_feedback,
+            &mut self.ocr_copied_clear_at,
+            now,
+        );
+        if let Some(until) = self.saved_clear_at
+            && now >= until
+        {
+            self.saved_clear_at = None;
+            if self.config_save_state == ConfigSaveState::Saved {
+                self.config_save_state = ConfigSaveState::Idle;
+                dirty = true;
+            }
+        }
+
+        // Invalidate stale translation results immediately if the user edited the source input.
+        if !self.is_demo_scene
+            && !self.last_submitted_text.is_empty()
+            && self.source_input.text.trim() != self.last_submitted_text
+        {
+            self.last_submitted_text.clear();
+            self.invalidate_translations();
+            dirty = true;
+        }
+
+        let events = self
+            .backend
+            .as_mut()
+            .map_or_default(BackendHandle::drain_events);
+        for ev in events {
+            if self.apply_backend_event(ev) {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+}
+
+pub const fn language_label(lang: &Language) -> &str {
+    match lang {
+        Language::Auto => "自动检测",
+        Language::ZhCn => "简体中文",
+        Language::ZhTw => "繁體中文",
+        Language::En => "英语",
+        Language::Ja => "日语",
+        Language::Ko => "韩语",
+        Language::Fr => "法语",
+        Language::De => "德语",
+        Language::Es => "西班牙语",
+        Language::Ru => "俄语",
+        Language::Pt => "葡萄牙语",
+        Language::It => "意大利语",
+        Language::Ar => "阿拉伯语",
+        Language::Custom(s) => s.as_str(),
+    }
+}
+
+pub fn choice_index_for_language(choices: &[(Language, &str)], lang: &Language) -> usize {
+    choices
+        .iter()
+        .position(|(l, _)| l == lang)
+        .unwrap_or(0)
+}
+
+fn first_enabled_provider_id(providers: &[ProviderItem]) -> Option<String> {
+    providers
+        .iter()
+        .find(|p| p.enabled)
+        .map(|p| p.id.clone())
+}
+
+fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> {
+    translators
+        .iter()
+        .map(|t| {
+            let (group, meta) = match &t.kind {
+                TranslatorKind::Google { .. } => (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into()),
+                TranslatorKind::DeepL {
+                    api_key,
+                    is_deeplx,
+                    ..
+                } => {
+                    let detail = if *is_deeplx {
+                        "传统引擎 · DeepLX 兼容通道".into()
+                    } else if api_key.trim().is_empty() {
+                        "传统引擎 · 未配置 API Key".into()
+                    } else {
+                        format!("传统引擎 · API Key 已配置 ({})", mask_key(api_key))
+                    };
+                    (SourceGroup::Engine, detail)
+                }
+                TranslatorKind::OpenAi { api_key, model, .. } => {
+                    let detail = if api_key.trim().is_empty() {
+                        format!("AI 模型 · {model} · 未配置 API Key")
+                    } else {
+                        format!(
+                            "AI 模型 · {model} · OpenAI Compatible ({})",
+                            mask_key(api_key)
+                        )
+                    };
+                    (SourceGroup::Ai, detail)
+                }
+                TranslatorKind::Mock { latency_ms, .. } => (
+                    SourceGroup::Engine,
+                    format!("测试引擎 · Mock ({latency_ms} ms)"),
+                ),
+            };
+            ProviderItem {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                group,
+                enabled: t.enabled,
+                meta,
+                translation: String::new(),
+                streaming: false,
+                completed: false,
+                error: None,
+                latency_ms: None,
+            }
+        })
+        .collect()
+}
+
+fn mask_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() <= 8 {
+        return "••••".into();
+    }
+    let prefix = &trimmed[..4];
+    let suffix = &trimmed[trimmed.len() - 4..];
+    format!("{prefix}••••{suffix}")
+}
+
+const fn expire_flag(flag: &mut bool, clear_at: &mut Option<f64>, now: f64) -> bool {
+    if let Some(until) = *clear_at
+        && now >= until
+    {
+        *flag = false;
+        *clear_at = None;
+        return true;
+    }
+    false
+}
+
+fn default_config_path() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(
+        || PathBuf::from("slex-config.toml"),
+        |home| Path::new(&home).join(".config").join("slex").join("config.toml"),
+    )
+}
+
+fn production_ocr_engines_from_config(backend: &OcrBackendConfig) -> Vec<OcrEngineItem> {
+    match backend {
+        OcrBackendConfig::SystemNative { .. } => {
+            let native_name = if cfg!(target_os = "macos") {
+                "Apple Vision"
+            } else if cfg!(target_os = "windows") {
+                "Windows OCR"
+            } else {
+                "系统原生 OCR"
+            };
+            vec![OcrEngineItem {
+                id: "system_native_ocr".into(),
+                name: native_name.into(),
+                group: OcrGroup::Local,
+                recognized_text: String::new(),
+                translated_text: String::new(),
+            }]
+        }
+        OcrBackendConfig::VlmOpenAi { model, .. } => vec![OcrEngineItem {
+            id: "vlm_openai".into(),
+            name: format!("VLM · {model}"),
+            group: OcrGroup::Vlm,
+            recognized_text: String::new(),
+            translated_text: String::new(),
+        }],
+        OcrBackendConfig::Mock { .. } => vec![OcrEngineItem {
+            id: "mock_ocr".into(),
+            name: "Mock OCR".into(),
+            group: OcrGroup::Local,
+            recognized_text: String::new(),
+            translated_text: String::new(),
+        }],
+    }
+}
+
+fn demo_provider_items() -> Vec<ProviderItem> {
+    vec![
+        ProviderItem {
+            id: "deepl".into(),
+            name: "DeepL".into(),
+            group: SourceGroup::Engine,
+            enabled: true,
+            meta: "传统引擎 · API Key 已配置 (sk-dl-••••8f2a)".into(),
+            translation: "当每一处界面层级、边框与排版梯度都服务于清晰度而非装饰时，设计系统才能发挥最大效用。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(142),
+        },
+        ProviderItem {
+            id: "google".into(),
+            name: "Google".into(),
+            group: SourceGroup::Engine,
+            enabled: true,
+            meta: "传统引擎 · 内置免密钥通道".into(),
+            translation: "当每个表面、边框和排版步骤都致力于清晰度而不是装饰时，设计系统的效果最佳。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(118),
+        },
+        ProviderItem {
+            id: "youdao".into(),
+            name: "有道翻译".into(),
+            group: SourceGroup::Engine,
+            enabled: true,
+            meta: "传统引擎 · 内置快速通道".into(),
+            translation: "当每一个界面表面、边框与排版层次都服务于信息清晰而非多余装饰时，设计系统运作最为出色。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(156),
+        },
+        ProviderItem {
+            id: "baidu".into(),
+            name: "百度翻译".into(),
+            group: SourceGroup::Engine,
+            enabled: false,
+            meta: "传统引擎 · 未配置 App ID".into(),
+            translation: "当所有界面、边框和排版层级均以清晰传达为目的而非单纯装饰时，设计系统表现最佳。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(184),
+        },
+        ProviderItem {
+            id: "openai".into(),
+            name: "GPT-4o".into(),
+            group: SourceGroup::Ai,
+            enabled: true,
+            meta: "AI 模型 · OpenAI Compatible (sk-proj-••••91c0)".into(),
+            translation: "当每一层界面、每一道边框和每一级排版都服务于清晰表达而非多余装饰时，设计系统才能发挥最佳效果。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(320),
+        },
+        ProviderItem {
+            id: "claude".into(),
+            name: "Claude 3.5".into(),
+            group: SourceGroup::Ai,
+            enabled: true,
+            meta: "AI 模型 · Anthropic Messages API".into(),
+            translation: "设计系统之所以高效，在于每一处界面材质、分割线与字阶都服务于阅读清晰，而非流于装饰。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(348),
+        },
+        ProviderItem {
+            id: "gemini".into(),
+            name: "Gemini 2.0".into(),
+            group: SourceGroup::Ai,
+            enabled: true,
+            meta: "AI 模型 · Google AI Studio".into(),
+            translation: "当设计系统中的每一处表面、边框与排版层级都服务于清晰传达而非装饰时，其效果最为出众。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(290),
+        },
+        ProviderItem {
+            id: "deepseek".into(),
+            name: "DeepSeek V3".into(),
+            group: SourceGroup::Ai,
+            enabled: false,
+            meta: "AI 模型 · 未配置 API Key".into(),
+            translation: "当设计系统的每一处表面、边框和排版梯度都以清晰为先、摒弃装饰时，它才能发挥最佳作用。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(410),
+        },
+        ProviderItem {
+            id: "qwen".into(),
+            name: "Qwen 2.5".into(),
+            group: SourceGroup::Ai,
+            enabled: false,
+            meta: "AI 模型 · DashScope Compatible".into(),
+            translation: "当每个界面层级、边框和排版阶梯都以清晰呈现而非装饰为目标时，设计系统的表现最佳。".into(),
+            streaming: false,
+            completed: true,
+            error: None,
+            latency_ms: Some(275),
+        },
+    ]
+}
+
+fn demo_ocr_engines() -> Vec<OcrEngineItem> {
+    let original = "Slex Architecture Overview\n1. Zero-latency local capture & native OCR\n2. Concurrent multi-source translation streaming\n3. Strict monochrome typography for focus";
+    let translated = "Slex 架构概览\n1. 零延迟本地截图与原生 OCR 识别\n2. 并发多源对照翻译与流式输出\n3. 专注阅读的极简黑白排版体系";
+
+    vec![
+        OcrEngineItem {
+            id: "apple-vision".into(),
+            name: "Apple Vision".into(),
+            group: OcrGroup::Local,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "paddle-ocr".into(),
+            name: "PaddleOCR".into(),
+            group: OcrGroup::Local,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "rapid-ocr".into(),
+            name: "RapidOCR".into(),
+            group: OcrGroup::Local,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "tesseract".into(),
+            name: "Tesseract".into(),
+            group: OcrGroup::Local,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "gpt4o-vision".into(),
+            name: "GPT-4o Vision".into(),
+            group: OcrGroup::Vlm,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "claude-vision".into(),
+            name: "Claude 3.5".into(),
+            group: OcrGroup::Vlm,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "gemini-vision".into(),
+            name: "Gemini 2.0".into(),
+            group: OcrGroup::Vlm,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+        OcrEngineItem {
+            id: "qwen-vl".into(),
+            name: "Qwen-VL".into(),
+            group: OcrGroup::Vlm,
+            recognized_text: original.into(),
+            translated_text: translated.into(),
+        },
+    ]
+}

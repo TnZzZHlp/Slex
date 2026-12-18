@@ -4,6 +4,7 @@ members = [
     "crates/slex-core",
     "crates/slex-platform",
     "crates/slex-cli",
+    "crates/slex-ui",
 ]
 
 [workspace.package]
