@@ -68,14 +68,17 @@ impl SlexTheme {
         }
     }
 
-    pub fn light_translucent() -> Self {
+    pub fn light_translucent_with_alpha(alpha: f32) -> Self {
+        let a = alpha.clamp(0.50, 1.0);
+        let toolbar_a = (a - 0.12).clamp(0.45, 0.96);
+        let container_a = (a - 0.06).clamp(0.50, 0.98);
         Self {
             canvas_bg: Color::TRANSPARENT,
-            window_bg: Color::srgb(0xFF_FFFF).alpha(0.84),
-            toolbar_bg: Color::srgb(0xF5_F5F5).alpha(0.72),
-            surface_container: Color::srgb(0xEF_EFEF).alpha(0.78),
+            window_bg: Color::srgb(0xFF_FFFF).alpha(a),
+            toolbar_bg: Color::srgb(0xF5_F5F5).alpha(toolbar_a),
+            surface_container: Color::srgb(0xEF_EFEF).alpha(container_a),
             hover_bg: Color::srgb(0x00_0000).alpha(0.06),
-            active_tab_bg: Color::srgb(0xFF_FFFF).alpha(0.92),
+            active_tab_bg: Color::srgb(0xFF_FFFF).alpha((a + 0.08).min(0.98)),
             text_primary: Color::srgb(0x11_1111),
             text_secondary: Color::srgb(0x52_5252),
             primary: Color::srgb(0x11_1111),
@@ -90,14 +93,17 @@ impl SlexTheme {
         }
     }
 
-    pub fn dark_translucent() -> Self {
+    pub fn dark_translucent_with_alpha(alpha: f32) -> Self {
+        let a = alpha.clamp(0.50, 1.0);
+        let toolbar_a = (a - 0.10).clamp(0.45, 0.96);
+        let container_a = (a - 0.04).clamp(0.50, 0.98);
         Self {
             canvas_bg: Color::TRANSPARENT,
-            window_bg: Color::srgb(0x16_1616).alpha(0.82),
-            toolbar_bg: Color::srgb(0x20_2020).alpha(0.72),
-            surface_container: Color::srgb(0x2A_2A2A).alpha(0.78),
+            window_bg: Color::srgb(0x16_1616).alpha(a),
+            toolbar_bg: Color::srgb(0x20_2020).alpha(toolbar_a),
+            surface_container: Color::srgb(0x2A_2A2A).alpha(container_a),
             hover_bg: Color::srgb(0xFF_FFFF).alpha(0.08),
-            active_tab_bg: Color::srgb(0x36_3636).alpha(0.90),
+            active_tab_bg: Color::srgb(0x36_3636).alpha((a + 0.08).min(0.98)),
             text_primary: Color::srgb(0xF5_F5F5),
             text_secondary: Color::srgb(0xA3_A3A3),
             primary: Color::srgb(0xF5_F5F5),
@@ -112,10 +118,10 @@ impl SlexTheme {
         }
     }
 
-    pub fn for_mode(dark: bool, translucent: bool) -> Self {
+    pub fn for_mode_alpha(dark: bool, translucent: bool, alpha: f32) -> Self {
         match (dark, translucent) {
-            (true, true) => Self::dark_translucent(),
-            (false, true) => Self::light_translucent(),
+            (true, true) => Self::dark_translucent_with_alpha(alpha),
+            (false, true) => Self::light_translucent_with_alpha(alpha),
             (true, false) => Self::dark(),
             (false, false) => Self::light(),
         }

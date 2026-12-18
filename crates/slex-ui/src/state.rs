@@ -4,7 +4,7 @@ use rune::{AppHandle, ColorScheme, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{OcrBackendConfig, TranslatorConfig, TranslatorKind};
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    OcrMode, OperationSlot, RequestId, TriggerSource,
+    OcrMode, OperationSlot, ProxyMode, RequestId, ThemePreference, TriggerSource,
 };
 use slex_platform::PlatformServices;
 
@@ -43,13 +43,22 @@ pub const SETTINGS_DEFAULT_TARGET_CHOICES: &[(Language, &str)] = &[
     (Language::Ja, "日语"),
 ];
 
-pub const SETTINGS_PROXY_OPTS: &[&str] = &["跟随系统代理", "直连", "自定义 HTTP / SOCKS5"];
-pub const SETTINGS_LOCAL_OCR_OPTS: &[&str] =
-    &["Apple Vision", "PaddleOCR", "RapidOCR", "Tesseract"];
-pub const SETTINGS_OCR_COMBO_OPTS: &[&str] = &["自动 · 中英混排", "英语", "日语", "韩语"];
+pub const SETTINGS_PROXY_OPTS: &[&str] = &["跟随系统代理", "直连", "自定义 HTTP / HTTPS"];
+pub const SETTINGS_OCR_BACKEND_OPTS: &[&str] =
+    &["系统原生 OCR（离线）", "视觉大模型 VLM（OpenAI 兼容）"];
+pub const SETTINGS_OCR_NATIVE_LANG_LABELS: &[&str] =
+    &["自动识别", "简体中文", "英语", "日语", "韩语"];
+pub const SETTINGS_OCR_NATIVE_LANG_CHOICES: &[(Option<&str>, &str)] = &[
+    (None, "自动识别"),
+    (Some("zh-Hans"), "简体中文"),
+    (Some("en"), "英语"),
+    (Some("ja"), "日语"),
+    (Some("ko"), "韩语"),
+];
 pub const SETTINGS_THEME_OPTS: &[&str] = &["跟随系统", "极简浅色", "极简深色"];
 pub const SETTINGS_FONT_SIZE_OPTS: &[&str] = &["13 px · 紧凑", "14 px · 标准", "16 px · 舒适"];
 pub const SETTINGS_MINI_WIDTH_OPTS: &[&str] = &["540 px", "600 px", "680 px"];
+pub const SETTINGS_OPACITY_OPTS: &[&str] = &["70% · 轻透", "84% · 标准磨砂", "95% · 高对比"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveScreen {
@@ -204,6 +213,185 @@ pub enum PendingConfigOp {
     Rollback { disk_error: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftField {
+    Name,
+    EndpointOrUrl,
+    ApiKey,
+    Model,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum TranslatorDraftKind {
+    Google {
+        endpoint: TextEdit,
+    },
+    DeepL {
+        endpoint: TextEdit,
+        api_key: TextEdit,
+        is_deeplx: bool,
+    },
+    OpenAi {
+        base_url: TextEdit,
+        api_key: TextEdit,
+        model: TextEdit,
+        system_prompt: String,
+        user_prompt_template: String,
+        temperature: f32,
+        stream: bool,
+    },
+    Mock {
+        latency_ms: u64,
+        chunk_delay_ms: u64,
+        simulate_error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct TranslatorDraft {
+    pub id: String,
+    pub name: TextEdit,
+    pub enabled: bool,
+    pub kind: TranslatorDraftKind,
+}
+
+impl TranslatorDraft {
+    pub fn from_config(cfg: &TranslatorConfig) -> Self {
+        let kind = match &cfg.kind {
+            TranslatorKind::Google { endpoint } => TranslatorDraftKind::Google {
+                endpoint: TextEdit::new(endpoint),
+            },
+            TranslatorKind::DeepL {
+                endpoint,
+                api_key,
+                is_deeplx,
+            } => TranslatorDraftKind::DeepL {
+                endpoint: TextEdit::new(endpoint),
+                api_key: TextEdit::new(api_key),
+                is_deeplx: *is_deeplx,
+            },
+            TranslatorKind::OpenAi {
+                base_url,
+                api_key,
+                model,
+                system_prompt,
+                user_prompt_template,
+                temperature,
+                stream,
+            } => TranslatorDraftKind::OpenAi {
+                base_url: TextEdit::new(base_url),
+                api_key: TextEdit::new(api_key),
+                model: TextEdit::new(model),
+                system_prompt: system_prompt.clone(),
+                user_prompt_template: user_prompt_template.clone(),
+                temperature: *temperature,
+                stream: *stream,
+            },
+            TranslatorKind::Mock {
+                latency_ms,
+                chunk_delay_ms,
+                simulate_error,
+            } => TranslatorDraftKind::Mock {
+                latency_ms: *latency_ms,
+                chunk_delay_ms: *chunk_delay_ms,
+                simulate_error: simulate_error.clone(),
+            },
+        };
+        Self {
+            id: cfg.id.clone(),
+            name: TextEdit::new(&cfg.name),
+            enabled: cfg.enabled,
+            kind,
+        }
+    }
+
+    pub fn to_config(&self) -> TranslatorConfig {
+        let kind = match &self.kind {
+            TranslatorDraftKind::Google { endpoint } => TranslatorKind::Google {
+                endpoint: endpoint.text.trim().to_string(),
+            },
+            TranslatorDraftKind::DeepL {
+                endpoint,
+                api_key,
+                is_deeplx,
+            } => TranslatorKind::DeepL {
+                endpoint: endpoint.text.trim().to_string(),
+                api_key: api_key.text.trim().to_string(),
+                is_deeplx: *is_deeplx,
+            },
+            TranslatorDraftKind::OpenAi {
+                base_url,
+                api_key,
+                model,
+                system_prompt,
+                user_prompt_template,
+                temperature,
+                stream,
+            } => TranslatorKind::OpenAi {
+                base_url: base_url.text.trim().to_string(),
+                api_key: api_key.text.trim().to_string(),
+                model: model.text.trim().to_string(),
+                system_prompt: system_prompt.clone(),
+                user_prompt_template: user_prompt_template.clone(),
+                temperature: *temperature,
+                stream: *stream,
+            },
+            TranslatorDraftKind::Mock {
+                latency_ms,
+                chunk_delay_ms,
+                simulate_error,
+            } => TranslatorKind::Mock {
+                latency_ms: *latency_ms,
+                chunk_delay_ms: *chunk_delay_ms,
+                simulate_error: simulate_error.clone(),
+            },
+        };
+        let trimmed_name = self.name.text.trim();
+        TranslatorConfig {
+            id: self.id.clone(),
+            name: if trimmed_name.is_empty() {
+                self.id.clone()
+            } else {
+                trimmed_name.to_string()
+            },
+            enabled: self.enabled,
+            kind,
+        }
+    }
+
+    pub fn summary_meta(&self) -> String {
+        match &self.kind {
+            TranslatorDraftKind::Google { .. } => "传统引擎 · 内置免密钥通道".into(),
+            TranslatorDraftKind::DeepL {
+                api_key, is_deeplx, ..
+            } => {
+                if *is_deeplx {
+                    "传统引擎 · DeepLX 兼容通道".into()
+                } else if api_key.text.trim().is_empty() {
+                    "传统引擎 · 未配置 API Key".into()
+                } else {
+                    format!("传统引擎 · API Key 已配置 ({})", mask_key(&api_key.text))
+                }
+            }
+            TranslatorDraftKind::OpenAi { api_key, model, .. } => {
+                let model_s = model.text.trim();
+                if api_key.text.trim().is_empty() {
+                    format!("AI 模型 · {model_s} · 未配置 API Key")
+                } else {
+                    format!(
+                        "AI 模型 · {model_s} · OpenAI Compatible ({})",
+                        mask_key(&api_key.text)
+                    )
+                }
+            }
+            TranslatorDraftKind::Mock { latency_ms, .. } => {
+                format!("测试引擎 · Mock ({latency_ms} ms)")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OcrSession {
     pub request_id: Option<RequestId>,
@@ -268,26 +456,42 @@ pub struct SlexAppState {
     pub ocr_copied_feedback: bool,
     pub ocr_copied_clear_at: Option<f64>,
 
-    // Settings state (hydrated from AppConfig)
+    // Settings state (hydrated from AppConfig & persisted on save)
     pub settings_dropdown: Option<&'static str>,
     pub config_save_state: ConfigSaveState,
     pub saved_clear_at: Option<f64>,
     pub general_source_lang: Language,
     pub general_target_lang: Language,
-    pub auto_popup_on_select: bool,
     pub auto_copy_result: bool,
     pub auto_hide_on_blur: bool,
     pub proxy_mode_idx: usize,
-    pub custom_proxy_url: Option<String>,
-    pub ocr_default_local_idx: usize,
+    pub proxy_url_edit: TextEdit,
+    pub draft_translators: Vec<TranslatorDraft>,
+    pub draft_revision: u64,
+    pub saving_draft_revision: u64,
+    pub editing_translator_id: Option<String>,
+    pub scratch_edit: TextEdit,
+    pub ocr_backend_mode_idx: usize,
+    pub ocr_native_lang_idx: usize,
+    pub ocr_backend_dirty: bool,
+    pub ocr_vlm_base_url: TextEdit,
+    pub ocr_vlm_api_key: TextEdit,
+    pub ocr_vlm_model: TextEdit,
+    pub ocr_vlm_prompt: TextEdit,
     pub ocr_auto_translate: bool,
     pub ocr_merge_lines: bool,
-    pub ocr_cloud_fallback: bool,
-    pub ocr_combo_idx: usize,
+    pub hk_input_edit: TextEdit,
+    pub hk_selection_edit: TextEdit,
+    pub hk_ocr_edit: TextEdit,
+    pub hk_ocr_silent_edit: TextEdit,
     pub appearance_theme_idx: usize,
     pub default_window_pinned: bool,
     pub font_size_idx: usize,
     pub mini_width_idx: usize,
+    pub window_opacity_idx: usize,
+    pub ui_font_dirty: bool,
+    pub ui_width_dirty: bool,
+    pub ui_opacity_dirty: bool,
 
     // Backend, platform & persistence
     pub config: AppConfig,
@@ -336,19 +540,45 @@ impl SlexAppState {
         let general_source_lang = config.language.default_source.clone();
         let general_target_lang = config.language.default_target.clone();
         let ocr_engines = production_ocr_engines_from_config(&config.ocr.backend);
-        let (proxy_mode_idx, custom_proxy_url) = match config.network.proxy_url.clone() {
-            Some(url) if !url.trim().is_empty() => (2, Some(url)),
-            _ => (0, None),
+        let proxy_mode_idx = match config.network.effective_proxy_mode() {
+            ProxyMode::System => 0,
+            ProxyMode::Direct => 1,
+            ProxyMode::Custom => 2,
         };
+        let proxy_url_str = config.network.proxy_url.clone().unwrap_or_default();
+        let draft_translators: Vec<TranslatorDraft> = config
+            .translators
+            .iter()
+            .map(TranslatorDraft::from_config)
+            .collect();
+        let (ocr_backend_mode_idx, ocr_native_lang_idx, vlm_url, vlm_key, vlm_model, vlm_prompt) =
+            hydrate_ocr_draft(&config.ocr.backend);
         let ocr_auto_translate = matches!(config.ocr.default_mode, OcrMode::TranslateAndShow);
         let ocr_merge_lines = config.text_clean.merge_line_breaks;
         let global_notice = config_load_error.clone();
 
+        let (appearance_theme_idx, theme_mode) = match config.ui.theme {
+            ThemePreference::System => (0, ThemeMode::System),
+            ThemePreference::Light => (1, ThemeMode::Light),
+            ThemePreference::Dark => (2, ThemeMode::Dark),
+        };
+        let font_size_idx = font_size_to_idx(config.ui.font_size);
+        let mini_width_idx = mini_width_to_idx(config.ui.mini_width);
+        let window_opacity_idx = opacity_pct_to_idx(config.ui.window_opacity_pct);
+        let default_window_pinned = config.ui.default_pinned;
+        let auto_copy_result = config.ui.auto_copy_result;
+        let auto_hide_on_blur = config.ui.auto_hide_on_blur;
+
+        let hk_input_edit = TextEdit::new(&config.hotkeys.translate_input);
+        let hk_selection_edit = TextEdit::new(&config.hotkeys.translate_selection);
+        let hk_ocr_edit = TextEdit::new(&config.hotkeys.ocr_translate);
+        let hk_ocr_silent_edit = TextEdit::new(&config.hotkeys.ocr_silent_copy);
+
         Self {
             screen: ActiveScreen::TranslatorMini,
             settings_tab: SettingsTab::General,
-            theme_mode: ThemeMode::System,
-            mini_pinned: true,
+            theme_mode,
+            mini_pinned: default_window_pinned,
             ocr_pinned: false,
             is_demo_scene: false,
 
@@ -396,20 +626,36 @@ impl SlexAppState {
             saved_clear_at: None,
             general_source_lang,
             general_target_lang,
-            auto_popup_on_select: true,
-            auto_copy_result: false,
-            auto_hide_on_blur: true,
+            auto_copy_result,
+            auto_hide_on_blur,
             proxy_mode_idx,
-            custom_proxy_url,
-            ocr_default_local_idx: 0,
+            proxy_url_edit: TextEdit::new(proxy_url_str),
+            draft_translators,
+            draft_revision: 0,
+            saving_draft_revision: 0,
+            editing_translator_id: None,
+            scratch_edit: TextEdit::new(""),
+            ocr_backend_mode_idx,
+            ocr_native_lang_idx,
+            ocr_backend_dirty: false,
+            ocr_vlm_base_url: TextEdit::new(vlm_url),
+            ocr_vlm_api_key: TextEdit::new(vlm_key),
+            ocr_vlm_model: TextEdit::new(vlm_model),
+            ocr_vlm_prompt: TextEdit::new(vlm_prompt),
             ocr_auto_translate,
             ocr_merge_lines,
-            ocr_cloud_fallback: false,
-            ocr_combo_idx: 0,
-            appearance_theme_idx: 0,
-            default_window_pinned: true,
-            font_size_idx: 1,
-            mini_width_idx: 1,
+            hk_input_edit,
+            hk_selection_edit,
+            hk_ocr_edit,
+            hk_ocr_silent_edit,
+            appearance_theme_idx,
+            default_window_pinned,
+            font_size_idx,
+            mini_width_idx,
+            window_opacity_idx,
+            ui_font_dirty: false,
+            ui_width_dirty: false,
+            ui_opacity_dirty: false,
 
             config,
             pending_config_op: None,
@@ -476,6 +722,14 @@ impl SlexAppState {
             0 => 540.0,
             2 => 680.0,
             _ => 600.0,
+        }
+    }
+
+    pub const fn window_opacity_alpha(&self) -> f32 {
+        match self.window_opacity_idx {
+            0 => 0.70,
+            2 => 0.95,
+            _ => 0.84,
         }
     }
 
@@ -1002,6 +1256,8 @@ impl SlexAppState {
             return;
         }
 
+        self.saving_draft_revision = self.draft_revision;
+
         // Transactional save: when backend is active, validate & apply in backend FIRST,
         // and only persist to disk on `BackendEvent::ConfigUpdated` so disk and runtime never diverge.
         if self.backend.is_some() {
@@ -1070,6 +1326,24 @@ impl SlexAppState {
         }
 
         let hotkeys_changed = candidate.hotkeys != self.config.hotkeys;
+        // Only resync draft_translators and clear dirty flags if the user did not make newer edits
+        // while `Applying` was in flight.
+        if self.draft_revision == self.saving_draft_revision {
+            self.draft_translators = candidate
+                .translators
+                .iter()
+                .map(TranslatorDraft::from_config)
+                .collect();
+            if let Some(editing_id) = &self.editing_translator_id
+                && !self.draft_translators.iter().any(|d| d.id == *editing_id)
+            {
+                self.editing_translator_id = None;
+            }
+            self.ocr_backend_dirty = false;
+            self.ui_font_dirty = false;
+            self.ui_width_dirty = false;
+            self.ui_opacity_dirty = false;
+        }
         self.config = candidate;
         self.reset_to_default_pending = false;
 
@@ -1098,26 +1372,42 @@ impl SlexAppState {
         self.general_target_lang = defaults.language.default_target;
         self.source_lang = self.general_source_lang.clone();
         self.target_lang = defaults.language.primary_target;
-        self.auto_popup_on_select = true;
-        self.auto_copy_result = false;
-        self.auto_hide_on_blur = true;
+        self.auto_copy_result = defaults.ui.auto_copy_result;
+        self.auto_hide_on_blur = defaults.ui.auto_hide_on_blur;
         self.proxy_mode_idx = 0;
-        self.custom_proxy_url = None;
-        self.ocr_default_local_idx = 0;
-        self.ocr_auto_translate = true;
+        self.proxy_url_edit = TextEdit::new("");
+        self.draft_translators = defaults
+            .translators
+            .iter()
+            .map(TranslatorDraft::from_config)
+            .collect();
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.editing_translator_id = None;
+        let (ocr_mode_idx, ocr_lang_idx, vlm_url, vlm_key, vlm_model, vlm_prompt) =
+            hydrate_ocr_draft(&defaults.ocr.backend);
+        self.ocr_backend_mode_idx = ocr_mode_idx;
+        self.ocr_native_lang_idx = ocr_lang_idx;
+        self.ocr_backend_dirty = true;
+        self.ocr_vlm_base_url = TextEdit::new(vlm_url);
+        self.ocr_vlm_api_key = TextEdit::new(vlm_key);
+        self.ocr_vlm_model = TextEdit::new(vlm_model);
+        self.ocr_vlm_prompt = TextEdit::new(vlm_prompt);
+        self.ocr_auto_translate = matches!(defaults.ocr.default_mode, OcrMode::TranslateAndShow);
         self.ocr_merge_lines = defaults.text_clean.merge_line_breaks;
-        self.ocr_cloud_fallback = false;
-        self.ocr_combo_idx = 0;
+        self.hk_input_edit = TextEdit::new(&defaults.hotkeys.translate_input);
+        self.hk_selection_edit = TextEdit::new(&defaults.hotkeys.translate_selection);
+        self.hk_ocr_edit = TextEdit::new(&defaults.hotkeys.ocr_translate);
+        self.hk_ocr_silent_edit = TextEdit::new(&defaults.hotkeys.ocr_silent_copy);
         self.appearance_theme_idx = 0;
         self.theme_mode = ThemeMode::System;
         self.sync_color_scheme();
-        self.default_window_pinned = true;
-        self.mini_pinned = true;
-        if let Some(w) = &self.mini_window {
-            w.set_always_on_top(true);
-        }
-        self.font_size_idx = 1;
-        self.mini_width_idx = 1;
+        self.default_window_pinned = defaults.ui.default_pinned;
+        self.font_size_idx = font_size_to_idx(defaults.ui.font_size);
+        self.mini_width_idx = mini_width_to_idx(defaults.ui.mini_width);
+        self.window_opacity_idx = opacity_pct_to_idx(defaults.ui.window_opacity_pct);
+        self.ui_font_dirty = true;
+        self.ui_width_dirty = true;
+        self.ui_opacity_dirty = true;
         // NOTE: Do NOT mutate `self.config` or `self.ocr_engines` yet — they must continue
         // reflecting the live backend engine until `ConfigUpdated` confirms the new config.
         self.config_save_state = ConfigSaveState::Idle;
@@ -1134,21 +1424,175 @@ impl SlexAppState {
     }
 
     pub fn toggle_provider_enabled(&mut self, provider_id: &str) {
-        if let Some(p) = self
-            .providers
+        if self.is_demo_scene {
+            if let Some(p) = self
+                .providers
+                .iter_mut()
+                .find(|item| item.id == provider_id)
+            {
+                p.enabled = !p.enabled;
+            }
+            return;
+        }
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再修改来源".into());
+            return;
+        }
+        if let Some(d) = self
+            .draft_translators
             .iter_mut()
             .find(|item| item.id == provider_id)
         {
-            p.enabled = !p.enabled;
+            d.enabled = !d.enabled;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
         }
-        // Keep active_provider_id pointing at an enabled provider when possible.
-        if let Some(active_id) = &self.active_provider_id
-            && !self
-                .providers
-                .iter()
-                .any(|p| p.id == *active_id && p.enabled)
+    }
+
+    /// Safely resolves a mutable `TextEdit` field for a provider by stable `provider_id`
+    /// (never indexing by a stale render-time `usize`), falling back to `scratch_edit`.
+    pub fn draft_edit_field_mut(&mut self, provider_id: &str, field: DraftField) -> &mut TextEdit {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if let Some(d) = self
+            .draft_translators
+            .iter_mut()
+            .find(|item| item.id == provider_id)
         {
-            self.active_provider_id = first_enabled_provider_id(&self.providers);
+            return match field {
+                DraftField::Name => &mut d.name,
+                DraftField::EndpointOrUrl => match &mut d.kind {
+                    TranslatorDraftKind::Google { endpoint }
+                    | TranslatorDraftKind::DeepL { endpoint, .. } => endpoint,
+                    TranslatorDraftKind::OpenAi { base_url, .. } => base_url,
+                    TranslatorDraftKind::Mock { .. } => &mut d.name,
+                },
+                DraftField::ApiKey => match &mut d.kind {
+                    TranslatorDraftKind::DeepL { api_key, .. }
+                    | TranslatorDraftKind::OpenAi { api_key, .. } => api_key,
+                    TranslatorDraftKind::Google { .. } | TranslatorDraftKind::Mock { .. } => {
+                        &mut d.name
+                    }
+                },
+                DraftField::Model => match &mut d.kind {
+                    TranslatorDraftKind::OpenAi { model, .. } => model,
+                    _ => &mut d.name,
+                },
+            };
+        }
+        &mut self.scratch_edit
+    }
+
+    pub fn toggle_draft_provider_flag(&mut self, provider_id: &str) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+        if let Some(d) = self
+            .draft_translators
+            .iter_mut()
+            .find(|item| item.id == provider_id)
+        {
+            match &mut d.kind {
+                TranslatorDraftKind::DeepL { is_deeplx, .. } => *is_deeplx = !*is_deeplx,
+                TranslatorDraftKind::OpenAi { stream, .. } => *stream = !*stream,
+                TranslatorDraftKind::Google { .. } | TranslatorDraftKind::Mock { .. } => {}
+            }
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn add_openai_provider(&mut self) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再添加来源".into());
+            return;
+        }
+        let mut idx = 1usize;
+        let id = loop {
+            let candidate = format!("openai_custom_{idx}");
+            if !self.draft_translators.iter().any(|d| d.id == candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.draft_translators.push(TranslatorDraft {
+            id: id.clone(),
+            name: TextEdit::new(format!("OpenAI #{idx}")),
+            enabled: true,
+            kind: TranslatorDraftKind::OpenAi {
+                base_url: TextEdit::new("https://api.openai.com/v1"),
+                api_key: TextEdit::new(""),
+                model: TextEdit::new("gpt-4o-mini"),
+                system_prompt: "You are a professional, concise translator. Output only the translated text without explanations or markdown wrappers.".into(),
+                user_prompt_template: "Translate the following text from {source} to {target}:\n\n{text}".into(),
+                temperature: 0.2,
+                stream: true,
+            },
+        });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.editing_translator_id = Some(id);
+        self.settings_notice =
+            Some("已添加 OpenAI 兼容来源草稿，填写密钥后点击「保存配置」生效".into());
+    }
+
+    pub fn add_deepl_provider(&mut self) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再添加来源".into());
+            return;
+        }
+        let mut idx = 1usize;
+        let id = loop {
+            let candidate = format!("deepl_{idx}");
+            if !self.draft_translators.iter().any(|d| d.id == candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.draft_translators.push(TranslatorDraft {
+            id: id.clone(),
+            name: TextEdit::new(format!("DeepL #{idx}")),
+            enabled: true,
+            kind: TranslatorDraftKind::DeepL {
+                endpoint: TextEdit::new("https://api-free.deepl.com/v2/translate"),
+                api_key: TextEdit::new(""),
+                is_deeplx: false,
+            },
+        });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.editing_translator_id = Some(id);
+        self.settings_notice = Some("已添加 DeepL 来源草稿，填写密钥后点击「保存配置」生效".into());
+    }
+
+    pub fn delete_draft_provider(&mut self, provider_id: &str) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再删除来源".into());
+            return;
+        }
+        if self.draft_translators.len() <= 1 {
+            self.settings_notice = Some("至少需要保留一个翻译来源".into());
+            return;
+        }
+        self.draft_translators.retain(|d| d.id != provider_id);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if self.editing_translator_id.as_deref() == Some(provider_id) {
+            self.editing_translator_id = None;
+        }
+    }
+
+    pub fn move_draft_provider(&mut self, provider_id: &str, delta: isize) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+        let Some(pos) = self
+            .draft_translators
+            .iter()
+            .position(|d| d.id == provider_id)
+        else {
+            return;
+        };
+        let target = pos.checked_add_signed(delta);
+        if let Some(new_pos) = target
+            && new_pos < self.draft_translators.len()
+        {
+            self.draft_translators.swap(pos, new_pos);
+            self.draft_revision = self.draft_revision.wrapping_add(1);
         }
     }
 
@@ -1166,20 +1610,66 @@ impl SlexAppState {
         } else {
             OcrMode::SilentCopyToClipboard
         };
-        cfg.network.proxy_url = match self.proxy_mode_idx {
-            2 => self
-                .custom_proxy_url
-                .clone()
-                .or_else(|| Some("http://127.0.0.1:7890".into())),
-            _ => None,
+        if self.ocr_backend_dirty || self.reset_to_default_pending {
+            cfg.ocr.backend = if self.ocr_backend_mode_idx == 1 {
+                OcrBackendConfig::VlmOpenAi {
+                    base_url: self.ocr_vlm_base_url.text.trim().to_string(),
+                    api_key: self.ocr_vlm_api_key.text.trim().to_string(),
+                    model: self.ocr_vlm_model.text.trim().to_string(),
+                    prompt: self.ocr_vlm_prompt.text.trim().to_string(),
+                }
+            } else {
+                let lang_hint = SETTINGS_OCR_NATIVE_LANG_CHOICES
+                    .get(self.ocr_native_lang_idx)
+                    .and_then(|(code, _)| code.map(str::to_string));
+                OcrBackendConfig::SystemNative {
+                    language_hint: lang_hint,
+                }
+            };
+        }
+        cfg.network.proxy_mode = match self.proxy_mode_idx {
+            1 => ProxyMode::Direct,
+            2 => ProxyMode::Custom,
+            _ => ProxyMode::System,
         };
-        if !self.reset_to_default_pending {
-            for cfg_t in &mut cfg.translators {
-                if let Some(ui_p) = self.providers.iter().find(|p| p.id == cfg_t.id) {
-                    cfg_t.enabled = ui_p.enabled;
+        cfg.network.proxy_url = match self.proxy_mode_idx {
+            2 => {
+                let trimmed = self.proxy_url_edit.text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
                 }
             }
+            _ => None,
+        };
+        cfg.translators = self
+            .draft_translators
+            .iter()
+            .map(TranslatorDraft::to_config)
+            .collect();
+        cfg.hotkeys.translate_input = self.hk_input_edit.text.trim().to_string();
+        cfg.hotkeys.translate_selection = self.hk_selection_edit.text.trim().to_string();
+        cfg.hotkeys.ocr_translate = self.hk_ocr_edit.text.trim().to_string();
+        cfg.hotkeys.ocr_silent_copy = self.hk_ocr_silent_edit.text.trim().to_string();
+
+        cfg.ui.theme = match self.appearance_theme_idx {
+            1 => ThemePreference::Light,
+            2 => ThemePreference::Dark,
+            _ => ThemePreference::System,
+        };
+        if self.ui_font_dirty || self.reset_to_default_pending {
+            cfg.ui.font_size = idx_to_font_size(self.font_size_idx);
         }
+        if self.ui_width_dirty || self.reset_to_default_pending {
+            cfg.ui.mini_width = idx_to_mini_width(self.mini_width_idx);
+        }
+        if self.ui_opacity_dirty || self.reset_to_default_pending {
+            cfg.ui.window_opacity_pct = idx_to_opacity_pct(self.window_opacity_idx);
+        }
+        cfg.ui.default_pinned = self.default_window_pinned;
+        cfg.ui.auto_copy_result = self.auto_copy_result;
+        cfg.ui.auto_hide_on_blur = self.auto_hide_on_blur;
         cfg
     }
 
@@ -1600,6 +2090,95 @@ pub const fn language_label(lang: &Language) -> &str {
 
 pub fn choice_index_for_language(choices: &[(Language, &str)], lang: &Language) -> usize {
     choices.iter().position(|(l, _)| l == lang).unwrap_or(0)
+}
+
+fn hydrate_ocr_draft(backend: &OcrBackendConfig) -> (usize, usize, String, String, String, String) {
+    let default_prompt = "Extract all visible text from this image accurately. Preserve line structure and output only the extracted text.".to_string();
+    match backend {
+        OcrBackendConfig::VlmOpenAi {
+            base_url,
+            api_key,
+            model,
+            prompt,
+        } => (
+            1,
+            0,
+            base_url.clone(),
+            api_key.clone(),
+            model.clone(),
+            prompt.clone(),
+        ),
+        OcrBackendConfig::SystemNative { language_hint } => {
+            let lang_idx = SETTINGS_OCR_NATIVE_LANG_CHOICES
+                .iter()
+                .position(|(code, _)| code.map(str::to_string) == *language_hint)
+                .unwrap_or(0);
+            (
+                0,
+                lang_idx,
+                "https://api.openai.com/v1".into(),
+                String::new(),
+                "gpt-4o-mini".into(),
+                default_prompt,
+            )
+        }
+        OcrBackendConfig::Mock { .. } => (
+            0,
+            0,
+            "https://api.openai.com/v1".into(),
+            String::new(),
+            "gpt-4o-mini".into(),
+            default_prompt,
+        ),
+    }
+}
+
+const fn font_size_to_idx(size: u16) -> usize {
+    match size {
+        ..=13 => 0,
+        14..=15 => 1,
+        16.. => 2,
+    }
+}
+
+const fn idx_to_font_size(idx: usize) -> u16 {
+    match idx {
+        0 => 13,
+        2 => 16,
+        _ => 14,
+    }
+}
+
+const fn mini_width_to_idx(width: u16) -> usize {
+    match width {
+        ..=560 => 0,
+        561..=640 => 1,
+        641.. => 2,
+    }
+}
+
+const fn idx_to_mini_width(idx: usize) -> u16 {
+    match idx {
+        0 => 540,
+        2 => 680,
+        _ => 600,
+    }
+}
+
+const fn opacity_pct_to_idx(pct: u8) -> usize {
+    match pct {
+        ..=76 => 0,
+        77..=89 => 1,
+        90.. => 2,
+    }
+}
+
+const fn idx_to_opacity_pct(idx: usize) -> u8 {
+    match idx {
+        0 => 70,
+        2 => 95,
+        _ => 84,
+    }
 }
 
 fn first_enabled_provider_id(providers: &[ProviderItem]) -> Option<String> {

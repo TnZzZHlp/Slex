@@ -107,27 +107,27 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         &icons::PUSH_PIN
     };
 
-    let mut right_actions = row()
-        .items_center()
-        .gap(4.0)
-        .child(icon_button(
+    let mut right_actions = row().items_center().gap(4.0);
+    if s.is_demo_scene {
+        right_actions = right_actions.child(icon_button(
             "mini-speak-source",
             &icons::VOLUME_UP,
             16.0,
             "朗读原文",
             false,
             t,
-            |st| st.mini_notice = Some("当前平台暂未启用朗读服务".into()),
-        ))
-        .child(icon_button(
-            "mini-clear-source",
-            &icons::CLOSE,
-            16.0,
-            "清空",
-            false,
-            t,
-            SlexAppState::clear_source,
+            |_| {},
         ));
+    }
+    right_actions = right_actions.child(icon_button(
+        "mini-clear-source",
+        &icons::CLOSE,
+        16.0,
+        "清空",
+        false,
+        t,
+        SlexAppState::clear_source,
+    ));
 
     if s.is_demo_scene {
         right_actions = right_actions
@@ -207,6 +207,25 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             },
         );
 
+    let mut result_actions = row().items_center().gap(4.0);
+    if s.is_demo_scene {
+        result_actions = result_actions.child(icon_button(
+            "mini-speak-target",
+            &icons::VOLUME_UP,
+            16.0,
+            "朗读译文",
+            false,
+            t,
+            |_| {},
+        ));
+    }
+    result_actions = result_actions.child(copy_button(
+        "mini-copy-result",
+        s.copied_feedback,
+        t,
+        SlexAppState::trigger_copy_mini,
+    ));
+
     let result_pane = row()
         .w_full()
         .min_h(156.0)
@@ -217,26 +236,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .justify_between()
         .fill(t.window_bg)
         .child(result_content)
-        .child(
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(icon_button(
-                    "mini-speak-target",
-                    &icons::VOLUME_UP,
-                    16.0,
-                    "朗读译文",
-                    false,
-                    t,
-                    |st| st.mini_notice = Some("当前平台暂未启用朗读服务".into()),
-                ))
-                .child(copy_button(
-                    "mini-copy-result",
-                    s.copied_feedback,
-                    t,
-                    SlexAppState::trigger_copy_mini,
-                )),
-        );
+        .child(result_actions);
 
     // Band 4 — Bottom Source Switcher Bar
     let visible_providers = s.enabled_providers();

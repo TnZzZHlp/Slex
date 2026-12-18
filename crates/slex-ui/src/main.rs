@@ -290,6 +290,7 @@ mod tests {
         original.language.default_source = Language::Ja;
         original.language.default_target = Language::En;
         original.text_clean.merge_line_breaks = false;
+        original.network.proxy_mode = slex_core::ProxyMode::Custom;
         original.network.proxy_url = Some("http://127.0.0.1:9999".into());
         ConfigStore::save_atomic(&path, &original).unwrap();
 
@@ -844,5 +845,105 @@ mod tests {
             on_mini_close_request(&mut st, &mut tx),
             CloseResponse::Defer
         );
+    }
+
+    #[test]
+    fn settings_editable_forms_and_ui_preferences_persist_full_roundtrip() {
+        let path = temp_config_path("step3-full-settings");
+        let mock = MockPlatform::new();
+        let mut st =
+            SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+
+        // Edit UI preferences
+        st.apply_appearance_theme_idx(2); // Dark
+        st.font_size_idx = 2;
+        st.ui_font_dirty = true;
+        st.mini_width_idx = 2;
+        st.ui_width_dirty = true;
+        st.window_opacity_idx = 0;
+        st.ui_opacity_dirty = true;
+        st.default_window_pinned = false;
+        st.auto_copy_result = true;
+        st.auto_hide_on_blur = false;
+
+        // Edit custom proxy URL
+        st.proxy_mode_idx = 2;
+        st.proxy_url_edit = TextEdit::new("http://127.0.0.1:7890");
+
+        // Toggling a provider only changes draft, NOT live providers until saved (P1-2)
+        let live_google_before = st.providers[0].enabled;
+        st.toggle_provider_enabled(&st.draft_translators[0].id.clone());
+        assert_eq!(st.providers[0].enabled, live_google_before);
+        st.toggle_provider_enabled(&st.draft_translators[0].id.clone());
+
+        // Add & reorder custom provider
+        let initial_len = st.draft_translators.len();
+        st.add_deepl_provider();
+        assert_eq!(st.draft_translators.len(), initial_len + 1);
+        let added_id = st.draft_translators.last().unwrap().id.clone();
+        st.move_draft_provider(&added_id, -1);
+        assert_eq!(st.draft_translators[initial_len - 1].id, added_id);
+
+        // Edit OCR VLM config & Hotkeys
+        st.ocr_backend_mode_idx = 1;
+        st.ocr_backend_dirty = true;
+        st.ocr_vlm_base_url = TextEdit::new("https://vlm.example.com/v1");
+        st.ocr_vlm_api_key = TextEdit::new("sk-vlm-12345678");
+        st.ocr_vlm_model = TextEdit::new("qwen-vl-max");
+        st.hk_input_edit = TextEdit::new("Ctrl+Alt+T");
+
+        st.save_config();
+        assert_eq!(st.config_save_state, ConfigSaveState::Saved);
+
+        // Reload fresh state from disk and verify every single setting hydrated identically
+        let mut reloaded =
+            SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+        assert_eq!(reloaded.appearance_theme_idx, 2);
+        assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(reloaded.font_size_idx, 2);
+        assert_eq!(reloaded.mini_width_idx, 2);
+        assert_eq!(reloaded.window_opacity_idx, 0);
+        assert!(!reloaded.default_window_pinned);
+        assert!(!reloaded.mini_pinned);
+        assert!(reloaded.auto_copy_result);
+        assert!(!reloaded.auto_hide_on_blur);
+        assert_eq!(reloaded.proxy_mode_idx, 2);
+        assert_eq!(reloaded.proxy_url_edit.text, "http://127.0.0.1:7890");
+        assert_eq!(reloaded.draft_translators.len(), initial_len + 1);
+        assert_eq!(reloaded.draft_translators[initial_len - 1].id, added_id);
+        assert_eq!(reloaded.ocr_backend_mode_idx, 1);
+        assert_eq!(reloaded.ocr_vlm_model.text, "qwen-vl-max");
+        assert_eq!(reloaded.hk_input_edit.text, "Ctrl+Alt+T");
+
+        // P1-4: Direct proxy mode persists across restart
+        reloaded.proxy_mode_idx = 1;
+        reloaded.save_config();
+        let direct_reloaded =
+            SlexAppState::from_config_and_platform(path, mock.clone().into_services());
+        assert_eq!(direct_reloaded.proxy_mode_idx, 1);
+        assert_eq!(
+            direct_reloaded.config.network.proxy_mode,
+            slex_core::ProxyMode::Direct
+        );
+
+        // P1-1: Accessing deleted provider field via draft_edit_field_mut never panics
+        let _ = reloaded.draft_edit_field_mut("nonexistent_id", crate::state::DraftField::Name);
+
+        // P2-1 & P2-2: Custom non-preset font_size & Mock OCR preserved when saving unrelated hotkey
+        let custom_path = temp_config_path("step3-preserve-custom");
+        let mut custom_cfg = AppConfig::default();
+        custom_cfg.ui.font_size = 20;
+        custom_cfg.ocr.backend = slex_core::config::OcrBackendConfig::Mock {
+            fixed_text: "custom".into(),
+        };
+        ConfigStore::save_atomic(&custom_path, &custom_cfg).unwrap();
+        let mut custom_st =
+            SlexAppState::from_config_and_platform(custom_path.clone(), mock.into_services());
+        custom_st.hk_ocr_edit = TextEdit::new("Alt+K");
+        custom_st.save_config();
+        let preserved = ConfigStore::load_or_default(&custom_path).unwrap();
+        assert_eq!(preserved.ui.font_size, 20);
+        assert_eq!(preserved.ocr.backend, custom_cfg.ocr.backend);
+        assert_eq!(preserved.hotkeys.ocr_translate, "Alt+K");
     }
 }

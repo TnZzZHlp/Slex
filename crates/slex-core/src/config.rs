@@ -31,14 +31,31 @@ pub struct AppConfig {
     pub ocr: OcrConfig,
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 impl AppConfig {
-    /// Validates structural invariants (unique non-empty provider IDs, sane timeouts).
+    /// Validates structural invariants (unique non-empty provider IDs, sane timeouts, UI bounds).
     pub fn validate(&self) -> CoreResult<()> {
         if self.network.timeout_secs == 0 {
             return Err(CoreError::Config(
                 "network.timeout_secs must be greater than 0".into(),
+            ));
+        }
+        if !(10..=28).contains(&self.ui.font_size) {
+            return Err(CoreError::Config(
+                "ui.font_size must be between 10 and 28".into(),
+            ));
+        }
+        if !(460..=1200).contains(&self.ui.mini_width) {
+            return Err(CoreError::Config(
+                "ui.mini_width must be between 460 and 1200".into(),
+            ));
+        }
+        if !(50..=100).contains(&self.ui.window_opacity_pct) {
+            return Err(CoreError::Config(
+                "ui.window_opacity_pct must be between 50 and 100".into(),
             ));
         }
 
@@ -72,6 +89,7 @@ impl Default for AppConfig {
             translators: default_translators(),
             ocr: OcrConfig::default(),
             hotkeys: HotkeyConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -107,6 +125,15 @@ impl Default for LanguageConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    #[default]
+    System,
+    Direct,
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkConfig {
     /// Idle read timeout per chunk / response in seconds (does not prematurely kill long streams).
@@ -115,7 +142,31 @@ pub struct NetworkConfig {
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
     #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
     pub proxy_url: Option<String>,
+}
+
+impl NetworkConfig {
+    /// Resolves effective proxy mode while keeping legacy configs (which set `proxy_url` without
+    /// `proxy_mode`) backward compatible.
+    pub fn effective_proxy_mode(&self) -> ProxyMode {
+        match self.proxy_mode {
+            ProxyMode::Direct => ProxyMode::Direct,
+            ProxyMode::Custom => ProxyMode::Custom,
+            ProxyMode::System => {
+                if self
+                    .proxy_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                {
+                    ProxyMode::Custom
+                } else {
+                    ProxyMode::System
+                }
+            }
+        }
+    }
 }
 
 fn default_timeout_secs() -> u64 {
@@ -131,6 +182,7 @@ impl Default for NetworkConfig {
         Self {
             timeout_secs: default_timeout_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            proxy_mode: ProxyMode::System,
             proxy_url: None,
         }
     }
@@ -341,6 +393,60 @@ impl Default for HotkeyConfig {
             translate_selection: default_hk_selection(),
             ocr_translate: default_hk_ocr(),
             ocr_silent_copy: default_hk_ocr_silent(),
+        }
+    }
+}
+
+/// UI appearance & window behavior preferences persisted alongside backend settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default = "default_ui_font_size")]
+    pub font_size: u16,
+    #[serde(default = "default_ui_mini_width")]
+    pub mini_width: u16,
+    #[serde(default = "default_enabled")]
+    pub default_pinned: bool,
+    #[serde(default)]
+    pub auto_copy_result: bool,
+    #[serde(default = "default_enabled")]
+    pub auto_hide_on_blur: bool,
+    #[serde(default = "default_ui_opacity_pct")]
+    pub window_opacity_pct: u8,
+}
+
+const fn default_ui_font_size() -> u16 {
+    14
+}
+
+const fn default_ui_mini_width() -> u16 {
+    600
+}
+
+const fn default_ui_opacity_pct() -> u8 {
+    84
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::System,
+            font_size: default_ui_font_size(),
+            mini_width: default_ui_mini_width(),
+            default_pinned: true,
+            auto_copy_result: false,
+            auto_hide_on_blur: true,
+            window_opacity_pct: default_ui_opacity_pct(),
         }
     }
 }

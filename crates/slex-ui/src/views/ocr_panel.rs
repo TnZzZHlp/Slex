@@ -273,6 +273,25 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         },
     );
 
+    let mut ocr_actions = row().w_full().items_center().justify_end().gap(4.0);
+    if s.is_demo_scene {
+        ocr_actions = ocr_actions.child(icon_button(
+            "ocr-speak",
+            &icons::VOLUME_UP,
+            16.0,
+            "朗读",
+            false,
+            t,
+            |_| {},
+        ));
+    }
+    ocr_actions = ocr_actions.child(copy_button(
+        "ocr-copy",
+        s.ocr_copied_feedback,
+        t,
+        SlexAppState::trigger_copy_ocr,
+    ));
+
     let right_body = col()
         .w_full()
         .grow(1.0)
@@ -283,28 +302,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         .gap(12.0)
         .fill(t.window_bg)
         .child(result_content)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_end()
-                .gap(4.0)
-                .child(icon_button(
-                    "ocr-speak",
-                    &icons::VOLUME_UP,
-                    16.0,
-                    "朗读",
-                    false,
-                    t,
-                    |st| st.ocr_notice = Some("当前平台暂未启用朗读服务".into()),
-                ))
-                .child(copy_button(
-                    "ocr-copy",
-                    s.ocr_copied_feedback,
-                    t,
-                    SlexAppState::trigger_copy_ocr,
-                )),
-        );
+        .child(ocr_actions);
 
     let right_pane = col()
         .grow(1.0)

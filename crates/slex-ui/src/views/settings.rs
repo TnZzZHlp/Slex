@@ -1,5 +1,5 @@
 use rune::tok::motion;
-use rune::{Color, El, ScrollSpec, SystemMaterial, col, el, icon, row, text};
+use rune::{Color, El, ScrollSpec, SystemMaterial, col, el, icon, row, text, text_input};
 
 use crate::components::{
     h_divider, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row,
@@ -8,10 +8,11 @@ use crate::components::{
 use crate::icons;
 use crate::shell;
 use crate::state::{
-    ActiveScreen, ConfigSaveState, SETTINGS_DEFAULT_SOURCE_CHOICES,
-    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOCAL_OCR_OPTS,
-    SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_COMBO_OPTS, SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS,
-    SettingsTab, SlexAppState, choice_index_for_language, language_label,
+    ActiveScreen, ConfigSaveState, DraftField, SETTINGS_DEFAULT_SOURCE_CHOICES,
+    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_MINI_WIDTH_OPTS,
+    SETTINGS_OCR_BACKEND_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS,
+    SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind,
+    choice_index_for_language, language_label,
 };
 use crate::theme::{SlexTheme, typo};
 
@@ -360,18 +361,6 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         "小窗与交互",
         vec![
             setting_row(
-                "划词后自动弹出小窗",
-                Some("选中文本后在光标旁显示轻量翻译浮窗"),
-                toggle_switch(
-                    "set-auto-popup",
-                    "划词后自动弹出小窗",
-                    s.auto_popup_on_select,
-                    t,
-                    |st| st.auto_popup_on_select = !st.auto_popup_on_select,
-                ),
-                t,
-            ),
-            setting_row(
                 "翻译完成后自动复制译文",
                 Some("将默认首选来源的翻译结果写入系统剪贴板"),
                 toggle_switch(
@@ -385,7 +374,7 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
             ),
             setting_row(
                 "失焦自动收起窗口",
-                Some("未开启置顶时，点击外部区域自动隐藏小窗"),
+                Some("未开启置顶且存在托盘/热键恢复入口时，点击外部自动隐藏小窗"),
                 toggle_switch(
                     "set-auto-hide",
                     "失焦自动收起窗口",
@@ -399,30 +388,45 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         t,
     );
 
-    let network_group = settings_group(
-        "网络与代理",
-        vec![setting_row(
-            "代理模式",
-            Some("用于请求海外翻译引擎与 AI 模型接口"),
-            select_dropdown(
-                "set-proxy-mode",
-                SETTINGS_PROXY_OPTS,
-                s.proxy_mode_idx,
-                true,
-                s.settings_dropdown == Some("set-proxy-mode"),
+    let mut network_rows = vec![setting_row(
+        "代理模式",
+        Some("用于请求海外翻译引擎与 AI 模型接口"),
+        select_dropdown(
+            "set-proxy-mode",
+            SETTINGS_PROXY_OPTS,
+            s.proxy_mode_idx,
+            true,
+            s.settings_dropdown == Some("set-proxy-mode"),
+            t,
+            layer,
+            |st| toggle_dropdown(st, "set-proxy-mode"),
+            |st| st.settings_dropdown = None,
+            |st, idx| {
+                st.proxy_mode_idx = idx;
+                st.settings_dropdown = None;
+            },
+        ),
+        t,
+    )];
+
+    if s.proxy_mode_idx == 2 {
+        network_rows.push(setting_row(
+            "代理地址",
+            Some("支持 http:// 或 https:// 代理地址"),
+            styled_text_input(
+                "set-proxy-url",
+                "代理地址",
+                "http://127.0.0.1:7890",
+                &s.proxy_url_edit,
+                260.0,
                 t,
-                layer,
-                |st| toggle_dropdown(st, "set-proxy-mode"),
-                |st| st.settings_dropdown = None,
-                |st, idx| {
-                    st.proxy_mode_idx = idx;
-                    st.settings_dropdown = None;
-                },
+                |st| &mut st.proxy_url_edit,
             ),
             t,
-        )],
-        t,
-    );
+        ));
+    }
+
+    let network_group = settings_group("网络与代理", network_rows, t);
 
     col()
         .w_full()
@@ -433,17 +437,17 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
 }
 
 fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
-    let enabled_count = s.providers.iter().filter(|p| p.enabled).count();
-    let total_count = s.providers.len();
+    let enabled_count = s.draft_translators.iter().filter(|p| p.enabled).count();
+    let total_count = s.draft_translators.len();
 
     let top_bar = row()
         .w_full()
         .items_center()
         .justify_between()
-        .gap(16.0)
+        .gap(12.0)
         .child(
             text(format!(
-                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。开关以控制小窗底栏启用的翻译来源。"
+                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可编辑密钥、调整顺序或添加新接口，点击右上角「保存配置」生效。"
             ))
             .font(typo::BODY_MD)
             .color(t.text_secondary)
@@ -453,27 +457,20 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
         )
         .child(
             row()
-                .key("settings-add-source")
-                .role("button")
-                .label("添加自定义来源")
-                .focusable(true)
                 .items_center()
                 .gap(6.0)
-                .px(12.0)
-                .py(6.0)
-                .radius(4.0)
-                .fill(t.toolbar_bg)
-                .hover_fill(t.hover_bg)
-                .border(1.0, t.border)
-                .motion(motion::SNAPPY)
-                .on_press(|st: &mut SlexAppState| {
-                    let path_str = st.config_path.display().to_string();
-                    st.settings_notice = Some(format!(
-                        "自定义来源可在 {path_str} 的 [[translators]] 中配置"
-                    ));
-                })
-                .child(icon(&icons::ADD, 15.0).color(t.text_primary))
-                .child(text("添加自定义来源").font(typo::LABEL_LG).color(t.text_primary)),
+                .child(small_action_btn(
+                    "settings-add-openai",
+                    "+ OpenAI / LLM",
+                    t,
+                    SlexAppState::add_openai_provider,
+                ))
+                .child(small_action_btn(
+                    "settings-add-deepl",
+                    "+ DeepL",
+                    t,
+                    SlexAppState::add_deepl_provider,
+                )),
         );
 
     let mut card = col()
@@ -483,218 +480,578 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
         .border(1.0, t.border)
         .clip_rounded(8.0);
 
-    // In headless Stitch demo scene, display the 5 canonical featured rows; in production, render ALL configured providers.
-    let demo_featured = ["deepl", "google", "openai", "claude", "deepseek"];
-    let mut rendered = 0usize;
-
-    for p in &s.providers {
-        if s.is_demo_scene && !demo_featured.contains(&p.id.as_str()) {
-            continue;
+    // In headless Stitch demo scene, display canonical featured providers; in production render ALL draft_translators.
+    if s.is_demo_scene {
+        let demo_featured = ["deepl", "google", "openai", "claude", "deepseek"];
+        let mut rendered = 0usize;
+        for p in &s.providers {
+            if !demo_featured.contains(&p.id.as_str()) {
+                continue;
+            }
+            if rendered > 0 {
+                card = card.child(h_divider(t));
+            }
+            rendered += 1;
+            let dot_color = if p.enabled { t.primary } else { t.border };
+            let display_name = if p.id == "google" {
+                "Google Translate"
+            } else {
+                p.name.as_str()
+            };
+            let pid = p.id.clone();
+            let switch_el = build_provider_switch(
+                format!("src-toggle-{}", p.id),
+                display_name,
+                p.enabled,
+                t,
+                move |st| st.toggle_provider_enabled(&pid),
+            );
+            card = card.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(16.0)
+                    .px(16.0)
+                    .py(12.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(12.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+                            .child(
+                                col()
+                                    .gap(2.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(
+                                        text(display_name)
+                                            .font(typo::TITLE_SM)
+                                            .color(t.text_primary),
+                                    )
+                                    .child(
+                                        text(&p.meta).font(typo::LABEL_SM).color(t.text_secondary),
+                                    ),
+                            ),
+                    )
+                    .child(switch_el),
+            );
         }
-        if rendered > 0 {
+        return col().w_full().gap(16.0).child(top_bar).child(card);
+    }
+
+    for (idx, draft) in s.draft_translators.iter().enumerate() {
+        if idx > 0 {
             card = card.child(h_divider(t));
         }
-        rendered += 1;
 
-        let dot_color = if p.enabled { t.primary } else { t.border };
-        let display_name = if s.is_demo_scene && p.id == "google" {
-            "Google Translate"
+        let dot_color = if draft.enabled { t.primary } else { t.border };
+        let display_name = if draft.name.text.trim().is_empty() {
+            draft.id.as_str()
         } else {
-            p.name.as_str()
+            draft.name.text.as_str()
         };
-        let pid = p.id.clone();
-        let switch_key = format!("src-toggle-{}", p.id);
+        let meta = draft.summary_meta();
+        let is_editing = s.editing_translator_id.as_deref() == Some(draft.id.as_str());
 
-        let track_bg = if p.enabled { t.primary } else { t.hover_bg };
-        let knob_bg = if p.enabled { t.on_primary } else { t.window_bg };
-        let knob_x = if p.enabled { 18.0 } else { 2.0 };
-        let mut knob = el()
-            .key(format!("{switch_key}-knob"))
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .fill(knob_bg)
-            .absolute(knob_x, 2.0)
-            .motion(motion::SNAPPY);
-        if !p.enabled {
-            knob = knob.border(1.0, t.border);
+        let pid_toggle = draft.id.clone();
+        let pid_edit = draft.id.clone();
+        let pid_up = draft.id.clone();
+        let pid_down = draft.id.clone();
+        let pid_del = draft.id.clone();
+
+        let switch_el = build_provider_switch(
+            format!("src-toggle-{}", draft.id),
+            display_name,
+            draft.enabled,
+            t,
+            move |st| st.toggle_provider_enabled(&pid_toggle),
+        );
+
+        let mut controls = row().items_center().gap(6.0);
+        if idx > 0 {
+            controls = controls.child(small_action_btn(
+                format!("src-up-{}", draft.id),
+                "↑",
+                t,
+                move |st| st.move_draft_provider(&pid_up, -1),
+            ));
         }
-        let switch_el = el()
-            .key(switch_key)
-            .role("switch")
-            .label(display_name)
-            .checked(p.enabled)
-            .focusable(true)
-            .size(40.0, 24.0)
-            .radius(12.0)
-            .fill(track_bg)
-            .motion(motion::SNAPPY)
-            .on_press(move |st: &mut SlexAppState| st.toggle_provider_enabled(&pid))
-            .child(knob);
+        if idx + 1 < total_count {
+            controls = controls.child(small_action_btn(
+                format!("src-down-{}", draft.id),
+                "↓",
+                t,
+                move |st| st.move_draft_provider(&pid_down, 1),
+            ));
+        }
+        controls = controls
+            .child(small_action_btn(
+                format!("src-edit-{}", draft.id),
+                if is_editing { "收起" } else { "配置" },
+                t,
+                move |st| {
+                    st.editing_translator_id =
+                        if st.editing_translator_id.as_deref() == Some(pid_edit.as_str()) {
+                            None
+                        } else {
+                            Some(pid_edit.clone())
+                        };
+                },
+            ))
+            .child(switch_el);
 
-        card = card.child(
-            row()
+        let header_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(12.0)
+            .px(16.0)
+            .py(12.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(12.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(display_name)
+                                    .font(typo::TITLE_SM)
+                                    .color(t.text_primary),
+                            )
+                            .child(text(meta).font(typo::LABEL_SM).color(t.text_secondary)),
+                    ),
+            )
+            .child(controls);
+
+        card = card.child(header_row);
+
+        if is_editing {
+            let pid_name = draft.id.clone();
+            let mut form = col()
                 .w_full()
-                .items_center()
-                .justify_between()
-                .gap(16.0)
                 .px(16.0)
                 .py(12.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(12.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    text(display_name)
-                                        .font(typo::TITLE_SM)
-                                        .color(t.text_primary),
-                                )
-                                .child(text(&p.meta).font(typo::LABEL_SM).color(t.text_secondary)),
+                .gap(10.0)
+                .fill(t.toolbar_bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                .child(form_field_row(
+                    "显示名称",
+                    styled_text_input(
+                        format!("src-name-{}", draft.id),
+                        "显示名称",
+                        "例如：DeepSeek / OpenAI",
+                        &draft.name,
+                        320.0,
+                        t,
+                        move |st| st.draft_edit_field_mut(&pid_name, DraftField::Name),
+                    ),
+                    t,
+                ));
+
+            match &draft.kind {
+                TranslatorDraftKind::Google { endpoint } => {
+                    let pid_ep = draft.id.clone();
+                    form = form.child(form_field_row(
+                        "接口地址",
+                        styled_text_input(
+                            format!("src-google-ep-{}", draft.id),
+                            "Google 接口地址",
+                            "https://translate.googleapis.com/translate_a/single",
+                            endpoint,
+                            360.0,
+                            t,
+                            move |st| st.draft_edit_field_mut(&pid_ep, DraftField::EndpointOrUrl),
                         ),
-                )
-                .child(switch_el),
-        );
+                        t,
+                    ));
+                }
+                TranslatorDraftKind::DeepL {
+                    endpoint,
+                    api_key,
+                    is_deeplx,
+                } => {
+                    let deeplx_on = *is_deeplx;
+                    let pid_ep = draft.id.clone();
+                    let pid_key = draft.id.clone();
+                    let pid_flag = draft.id.clone();
+                    form = form
+                        .child(form_field_row(
+                            "Endpoint",
+                            styled_text_input(
+                                format!("src-deepl-ep-{}", draft.id),
+                                "DeepL Endpoint",
+                                "https://api-free.deepl.com/v2/translate",
+                                endpoint,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.draft_edit_field_mut(&pid_ep, DraftField::EndpointOrUrl)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "API Key",
+                            styled_secret_input(
+                                format!("src-deepl-key-{}", draft.id),
+                                "DeepL API Key",
+                                "输入 DeepL Auth Key（DeepLX 可留空）",
+                                api_key,
+                                360.0,
+                                t,
+                                move |st| st.draft_edit_field_mut(&pid_key, DraftField::ApiKey),
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "DeepLX 模式",
+                            toggle_switch(
+                                "src-deeplx-toggle",
+                                "DeepLX 兼容协议",
+                                deeplx_on,
+                                t,
+                                move |st| st.toggle_draft_provider_flag(&pid_flag),
+                            ),
+                            t,
+                        ));
+                }
+                TranslatorDraftKind::OpenAi {
+                    base_url,
+                    api_key,
+                    model,
+                    stream,
+                    ..
+                } => {
+                    let stream_on = *stream;
+                    let pid_url = draft.id.clone();
+                    let pid_key = draft.id.clone();
+                    let pid_model = draft.id.clone();
+                    let pid_flag = draft.id.clone();
+                    form = form
+                        .child(form_field_row(
+                            "Base URL",
+                            styled_text_input(
+                                format!("src-oai-url-{}", draft.id),
+                                "OpenAI Base URL",
+                                "https://api.openai.com/v1",
+                                base_url,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.draft_edit_field_mut(&pid_url, DraftField::EndpointOrUrl)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "API Key",
+                            styled_secret_input(
+                                format!("src-oai-key-{}", draft.id),
+                                "OpenAI API Key",
+                                "sk-...",
+                                api_key,
+                                360.0,
+                                t,
+                                move |st| st.draft_edit_field_mut(&pid_key, DraftField::ApiKey),
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "模型名称",
+                            styled_text_input(
+                                format!("src-oai-model-{}", draft.id),
+                                "模型名称",
+                                "gpt-4o-mini / deepseek-chat",
+                                model,
+                                360.0,
+                                t,
+                                move |st| st.draft_edit_field_mut(&pid_model, DraftField::Model),
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "流式输出",
+                            toggle_switch(
+                                "src-oai-stream-toggle",
+                                "启用流式输出",
+                                stream_on,
+                                t,
+                                move |st| st.toggle_draft_provider_flag(&pid_flag),
+                            ),
+                            t,
+                        ));
+                }
+                TranslatorDraftKind::Mock { .. } => {}
+            }
+
+            if total_count > 1 {
+                form = form.child(row().w_full().justify_end().child(small_action_btn(
+                    format!("src-delete-{}", draft.id),
+                    "删除此来源",
+                    t,
+                    move |st| st.delete_draft_provider(&pid_del),
+                )));
+            }
+
+            card = card.child(form);
+        }
     }
 
     col().w_full().gap(16.0).child(top_bar).child(card)
 }
 
 fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
-    let local_group = settings_group(
-        "本地识别引擎",
-        vec![
-            setting_row(
-                "默认本地 OCR 引擎",
-                Some("离线识别截图文本，零延迟响应"),
-                select_dropdown(
-                    "set-ocr-local",
-                    SETTINGS_LOCAL_OCR_OPTS,
-                    s.ocr_default_local_idx,
-                    true,
-                    s.settings_dropdown == Some("set-ocr-local"),
-                    t,
-                    layer,
-                    |st| toggle_dropdown(st, "set-ocr-local"),
-                    |st| st.settings_dropdown = None,
-                    |st, idx| {
-                        st.ocr_default_local_idx = idx;
-                        st.settings_dropdown = None;
-                    },
-                ),
+    let mut engine_rows = vec![
+        setting_row(
+            "OCR 识别后端",
+            Some("选择离线系统原生 OCR 或云端视觉大模型（VLM）"),
+            select_dropdown(
+                "set-ocr-backend",
+                SETTINGS_OCR_BACKEND_OPTS,
+                s.ocr_backend_mode_idx,
+                true,
+                s.settings_dropdown == Some("set-ocr-backend"),
                 t,
+                layer,
+                |st| toggle_dropdown(st, "set-ocr-backend"),
+                |st| st.settings_dropdown = None,
+                |st, idx| {
+                    st.ocr_backend_mode_idx = idx;
+                    st.ocr_backend_dirty = true;
+                    st.draft_revision = st.draft_revision.wrapping_add(1);
+                    st.settings_dropdown = None;
+                },
             ),
-            setting_row(
+            t,
+        ),
+        setting_row(
+            "识别后自动翻译",
+            Some("截图识别完成后自动切换至译文视图"),
+            toggle_switch(
+                "set-ocr-auto-translate",
                 "识别后自动翻译",
-                Some("截图识别完成后自动切换至译文视图"),
-                toggle_switch(
-                    "set-ocr-auto-translate",
-                    "识别后自动翻译",
-                    s.ocr_auto_translate,
-                    t,
-                    |st| st.ocr_auto_translate = !st.ocr_auto_translate,
-                ),
+                s.ocr_auto_translate,
                 t,
+                |st| st.ocr_auto_translate = !st.ocr_auto_translate,
             ),
-            setting_row(
+            t,
+        ),
+        setting_row(
+            "智能合并换行段落",
+            Some("去除 PDF 与网页截图中的多余硬换行"),
+            toggle_switch(
+                "set-ocr-merge-lines",
                 "智能合并换行段落",
-                Some("去除 PDF 与网页截图中的多余硬换行"),
-                toggle_switch(
-                    "set-ocr-merge-lines",
-                    "智能合并换行段落",
-                    s.ocr_merge_lines,
-                    t,
-                    |st| st.ocr_merge_lines = !st.ocr_merge_lines,
-                ),
+                s.ocr_merge_lines,
                 t,
+                |st| st.ocr_merge_lines = !st.ocr_merge_lines,
             ),
-        ],
-        t,
-    );
+            t,
+        ),
+    ];
 
-    let cloud_group = settings_group(
-        "云端高精度兜底",
-        vec![
-            setting_row(
-                "低置信度自动切换云端 OCR",
-                Some("当本地识别结果包含较多生僻字或公式时自动启用"),
-                toggle_switch(
-                    "set-ocr-cloud-fallback",
-                    "低置信度自动切换云端 OCR",
-                    s.ocr_cloud_fallback,
-                    t,
-                    |st| st.ocr_cloud_fallback = !st.ocr_cloud_fallback,
-                ),
+    if s.ocr_backend_mode_idx == 0 {
+        engine_rows.push(setting_row(
+            "系统 OCR 语种提示",
+            Some("传递给 Windows OCR / Apple Vision 的首选识别语言"),
+            select_dropdown(
+                "set-ocr-native-lang",
+                SETTINGS_OCR_NATIVE_LANG_LABELS,
+                s.ocr_native_lang_idx,
+                true,
+                s.settings_dropdown == Some("set-ocr-native-lang"),
                 t,
+                layer,
+                |st| toggle_dropdown(st, "set-ocr-native-lang"),
+                |st| st.settings_dropdown = None,
+                |st, idx| {
+                    st.ocr_native_lang_idx = idx;
+                    st.ocr_backend_dirty = true;
+                    st.draft_revision = st.draft_revision.wrapping_add(1);
+                    st.settings_dropdown = None;
+                },
             ),
-            setting_row(
-                "默认识别语种组合",
-                Some("用于优化混排文本与竖排日文识别准确率"),
-                select_dropdown(
-                    "set-ocr-combo",
-                    SETTINGS_OCR_COMBO_OPTS,
-                    s.ocr_combo_idx,
-                    true,
-                    s.settings_dropdown == Some("set-ocr-combo"),
-                    t,
-                    layer,
-                    |st| toggle_dropdown(st, "set-ocr-combo"),
-                    |st| st.settings_dropdown = None,
-                    |st, idx| {
-                        st.ocr_combo_idx = idx;
-                        st.settings_dropdown = None;
-                    },
-                ),
-                t,
-            ),
-        ],
-        t,
-    );
+            t,
+        ));
+    }
 
-    col()
-        .w_full()
-        .gap(24.0)
-        .child(local_group)
-        .child(cloud_group)
+    let primary_group = settings_group("OCR 引擎与行为", engine_rows, t);
+
+    let mut content = col().w_full().gap(24.0).child(primary_group);
+
+    if s.ocr_backend_mode_idx == 1 {
+        let vlm_group = settings_group(
+            "视觉大模型 VLM 接口（OpenAI 兼容）",
+            vec![
+                setting_row(
+                    "Base URL",
+                    Some("支持 OpenAI / OpenRouter / 本地 Ollama 等视觉接口"),
+                    styled_text_input(
+                        "set-ocr-vlm-url",
+                        "VLM Base URL",
+                        "https://api.openai.com/v1",
+                        &s.ocr_vlm_base_url,
+                        280.0,
+                        t,
+                        |st| {
+                            st.ocr_backend_dirty = true;
+                            st.draft_revision = st.draft_revision.wrapping_add(1);
+                            &mut st.ocr_vlm_base_url
+                        },
+                    ),
+                    t,
+                ),
+                setting_row(
+                    "API Key",
+                    Some("接口鉴权密钥"),
+                    styled_secret_input(
+                        "set-ocr-vlm-key",
+                        "VLM API Key",
+                        "sk-...",
+                        &s.ocr_vlm_api_key,
+                        280.0,
+                        t,
+                        |st| {
+                            st.ocr_backend_dirty = true;
+                            st.draft_revision = st.draft_revision.wrapping_add(1);
+                            &mut st.ocr_vlm_api_key
+                        },
+                    ),
+                    t,
+                ),
+                setting_row(
+                    "视觉模型",
+                    Some("例如 gpt-4o-mini、qwen-vl-max、claude-3-5-sonnet"),
+                    styled_text_input(
+                        "set-ocr-vlm-model",
+                        "VLM 模型",
+                        "gpt-4o-mini",
+                        &s.ocr_vlm_model,
+                        280.0,
+                        t,
+                        |st| {
+                            st.ocr_backend_dirty = true;
+                            st.draft_revision = st.draft_revision.wrapping_add(1);
+                            &mut st.ocr_vlm_model
+                        },
+                    ),
+                    t,
+                ),
+                setting_row(
+                    "提取提示词",
+                    Some("指导视觉模型如何还原文本排版"),
+                    styled_text_input(
+                        "set-ocr-vlm-prompt",
+                        "VLM Prompt",
+                        "Extract all visible text...",
+                        &s.ocr_vlm_prompt,
+                        280.0,
+                        t,
+                        |st| {
+                            st.ocr_backend_dirty = true;
+                            st.draft_revision = st.draft_revision.wrapping_add(1);
+                            &mut st.ocr_vlm_prompt
+                        },
+                    ),
+                    t,
+                ),
+            ],
+            t,
+        );
+        content = content.child(vlm_group);
+    }
+
+    content
 }
 
 fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
-    let hk_sel = shell::format_hotkey_display(&s.config.hotkeys.translate_selection);
-    let hk_ocr = shell::format_hotkey_display(&s.config.hotkeys.ocr_translate);
-    let hk_ocr_silent = shell::format_hotkey_display(&s.config.hotkeys.ocr_silent_copy);
-    let hk_input = shell::format_hotkey_display(&s.config.hotkeys.translate_input);
+    let hk_sel_preview = shell::format_hotkey_display(&s.hk_selection_edit.text);
+    let hk_ocr_preview = shell::format_hotkey_display(&s.hk_ocr_edit.text);
+    let hk_ocr_silent_preview = shell::format_hotkey_display(&s.hk_ocr_silent_edit.text);
+    let hk_input_preview = shell::format_hotkey_display(&s.hk_input_edit.text);
 
     let global_group = settings_group(
-        "全局热键",
+        "全局热键（修改后点击右上角「保存配置」立即生效）",
         vec![
+            setting_row(
+                "呼出 / 隐藏翻译小窗",
+                Some("快速聚焦输入框开始键入文本（如 Alt+A、Ctrl+Alt+Space）"),
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(styled_text_input(
+                        "set-hk-input",
+                        "呼出翻译小窗热键",
+                        "Alt+A",
+                        &s.hk_input_edit,
+                        140.0,
+                        t,
+                        |st| &mut st.hk_input_edit,
+                    ))
+                    .child(kbd_pill(&hk_input_preview, t)),
+                t,
+            ),
             setting_row(
                 "划词翻译",
                 Some("选中任意文本后直接呼出翻译结果"),
-                kbd_pill(&hk_sel, t),
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(styled_text_input(
+                        "set-hk-selection",
+                        "划词翻译热键",
+                        "Alt+D",
+                        &s.hk_selection_edit,
+                        140.0,
+                        t,
+                        |st| &mut st.hk_selection_edit,
+                    ))
+                    .child(kbd_pill(&hk_sel_preview, t)),
                 t,
             ),
             setting_row(
                 "截图 OCR 识别",
                 Some("捕获屏幕并打开独立 OCR 窗口识别翻译"),
-                kbd_pill(&hk_ocr, t),
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(styled_text_input(
+                        "set-hk-ocr",
+                        "截图 OCR 热键",
+                        "Alt+S",
+                        &s.hk_ocr_edit,
+                        140.0,
+                        t,
+                        |st| &mut st.hk_ocr_edit,
+                    ))
+                    .child(kbd_pill(&hk_ocr_preview, t)),
                 t,
             ),
             setting_row(
                 "静默截图 OCR 复制",
                 Some("直接识别并将结果写入系统剪贴板"),
-                kbd_pill(&hk_ocr_silent, t),
-                t,
-            ),
-            setting_row(
-                "呼出 / 隐藏翻译小窗",
-                Some("快速聚焦输入框开始键入文本"),
-                kbd_pill(&hk_input, t),
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(styled_text_input(
+                        "set-hk-ocr-silent",
+                        "静默 OCR 热键",
+                        "Alt+Shift+S",
+                        &s.hk_ocr_silent_edit,
+                        140.0,
+                        t,
+                        |st| &mut st.hk_ocr_silent_edit,
+                    ))
+                    .child(kbd_pill(&hk_ocr_silent_preview, t)),
                 t,
             ),
         ],
@@ -746,7 +1103,7 @@ fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
 
 fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let theme_group = settings_group(
-        "主题与层级",
+        "主题与半透明材质",
         vec![
             setting_row(
                 "主题外观",
@@ -769,8 +1126,30 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                 t,
             ),
             setting_row(
+                "窗口半透明度",
+                Some("调整无边框毛玻璃窗口的通透程度"),
+                select_dropdown(
+                    "set-window-opacity",
+                    SETTINGS_OPACITY_OPTS,
+                    s.window_opacity_idx,
+                    true,
+                    s.settings_dropdown == Some("set-window-opacity"),
+                    t,
+                    layer,
+                    |st| toggle_dropdown(st, "set-window-opacity"),
+                    |st| st.settings_dropdown = None,
+                    |st, idx| {
+                        st.window_opacity_idx = idx;
+                        st.ui_opacity_dirty = true;
+                        st.draft_revision = st.draft_revision.wrapping_add(1);
+                        st.settings_dropdown = None;
+                    },
+                ),
+                t,
+            ),
+            setting_row(
                 "默认窗口置顶",
-                Some("启动翻译小窗与 OCR 面板时默认保持置顶"),
+                Some("启动翻译小窗时默认保持置顶"),
                 toggle_switch(
                     "set-default-pinned",
                     "默认窗口置顶",
@@ -808,6 +1187,8 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.font_size_idx = idx;
+                        st.ui_font_dirty = true;
+                        st.draft_revision = st.draft_revision.wrapping_add(1);
                         st.settings_dropdown = None;
                     },
                 ),
@@ -828,6 +1209,8 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
                     |st| st.settings_dropdown = None,
                     |st, idx| {
                         st.mini_width_idx = idx;
+                        st.ui_width_dirty = true;
+                        st.draft_revision = st.draft_revision.wrapping_add(1);
                         st.settings_dropdown = None;
                     },
                 ),
@@ -842,6 +1225,134 @@ fn view_appearance_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> 
         .gap(24.0)
         .child(theme_group)
         .child(typo_group)
+}
+
+fn styled_text_input<F>(
+    key: impl rune::IntoMemoKey,
+    label: &str,
+    placeholder: &str,
+    edit: &rune::TextEdit,
+    width: f32,
+    t: &SlexTheme,
+    on_edit: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) -> &mut rune::TextEdit + 'static,
+{
+    row()
+        .w(width)
+        .px(8.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .child(
+            text_input(edit, typo::LABEL_LG)
+                .key(key)
+                .label(label)
+                .placeholder(placeholder, t.text_secondary)
+                .color(t.text_primary)
+                .w_full()
+                .on_edit(on_edit),
+        )
+}
+
+fn styled_secret_input<F>(
+    key: impl rune::IntoMemoKey,
+    label: &str,
+    placeholder: &str,
+    edit: &rune::TextEdit,
+    width: f32,
+    t: &SlexTheme,
+    on_edit: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) -> &mut rune::TextEdit + 'static,
+{
+    row()
+        .w(width)
+        .px(8.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .child(
+            text_input(edit, typo::LABEL_LG)
+                .key(key)
+                .label(label)
+                .placeholder(placeholder, t.text_secondary)
+                .color(t.text_primary)
+                .secure()
+                .w_full()
+                .on_edit(on_edit),
+        )
+}
+
+fn small_action_btn<F>(key: impl rune::IntoMemoKey, label: &str, t: &SlexTheme, on_press: F) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .items_center()
+        .px(8.0)
+        .py(4.0)
+        .radius(4.0)
+        .fill(t.toolbar_bg)
+        .hover_fill(t.hover_bg)
+        .border(1.0, t.border)
+        .motion(motion::SNAPPY)
+        .on_press(move |st: &mut SlexAppState| on_press(st))
+        .child(text(label).font(typo::LABEL_SM).color(t.text_primary))
+}
+
+fn build_provider_switch<F>(
+    key: String,
+    label: &str,
+    enabled: bool,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
+    let track_bg = if enabled { t.primary } else { t.hover_bg };
+    let knob_bg = if enabled { t.on_primary } else { t.window_bg };
+    let knob_x = if enabled { 18.0 } else { 2.0 };
+    let mut knob = el()
+        .key(format!("{key}-knob"))
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .fill(knob_bg)
+        .absolute(knob_x, 2.0)
+        .motion(motion::SNAPPY);
+    if !enabled {
+        knob = knob.border(1.0, t.border);
+    }
+    el().key(key)
+        .role("switch")
+        .label(label)
+        .checked(enabled)
+        .focusable(true)
+        .size(40.0, 24.0)
+        .radius(12.0)
+        .fill(track_bg)
+        .motion(motion::SNAPPY)
+        .on_press(move |st: &mut SlexAppState| on_press(st))
+        .child(knob)
+}
+
+fn form_field_row(label: &str, control: El, t: &SlexTheme) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(text(label).font(typo::LABEL_LG).color(t.text_secondary))
+        .child(control)
 }
 
 fn toggle_dropdown(st: &mut SlexAppState, key: &'static str) {

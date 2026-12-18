@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use reqwest::{Client, Response};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::NetworkConfig;
+use crate::config::{NetworkConfig, ProxyMode};
 use crate::error::{CoreError, CoreResult};
 
 /// Maximum error response body bytes read for diagnostics (prevents OOM from misbehaving proxies).
@@ -19,18 +19,26 @@ pub fn build_http_client(cfg: &NetworkConfig) -> CoreResult<Client> {
         .read_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
         .user_agent("Slex/0.1");
 
-    if let Some(proxy_url) = cfg
-        .proxy_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
-            // Avoid leaking proxy credentials in error messages.
-            let sanitized = sanitize_url_for_log(proxy_url);
-            CoreError::Config(format!("invalid proxy url '{sanitized}': {e}"))
-        })?;
-        builder = builder.proxy(proxy);
+    match cfg.effective_proxy_mode() {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Custom => {
+            if let Some(proxy_url) = cfg
+                .proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+                    // Avoid leaking proxy credentials in error messages.
+                    let sanitized = sanitize_url_for_log(proxy_url);
+                    CoreError::Config(format!("invalid proxy url '{sanitized}': {e}"))
+                })?;
+                builder = builder.proxy(proxy);
+            }
+        }
+        ProxyMode::System => {}
     }
 
     builder
