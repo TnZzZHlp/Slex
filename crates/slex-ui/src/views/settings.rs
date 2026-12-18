@@ -444,10 +444,10 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme) -> El {
                 .border(1.0, t.border)
                 .motion(motion::SNAPPY)
                 .on_press(|st: &mut SlexAppState| {
-                    st.status_notice = Some(
-                        "自定义来源可在 ~/.config/slex/config.toml 的 [[translators]] 中配置"
-                            .into(),
-                    );
+                    let path_str = st.config_path.display().to_string();
+                    st.status_notice = Some(format!(
+                        "自定义来源可在 {path_str} 的 [[translators]] 中配置"
+                    ));
                 })
                 .child(icon(&icons::ADD, 15.0).color(t.text_primary))
                 .child(text("添加自定义来源").font(typo::LABEL_LG).color(t.text_primary)),

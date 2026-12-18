@@ -1424,10 +1424,57 @@ const fn expire_flag(flag: &mut bool, clear_at: &mut Option<f64>, now: f64) -> b
 }
 
 fn default_config_path() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(
-        || PathBuf::from("slex-config.toml"),
-        |home| Path::new(&home).join(".config").join("slex").join("config.toml"),
-    )
+    if let Some(override_path) = std::env::var_os("SLEX_CONFIG_PATH")
+        && !override_path.is_empty()
+    {
+        return PathBuf::from(override_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return Path::new(&appdata).join("Slex").join("config.toml");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return Path::new(&profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("Slex")
+                .join("config.toml");
+        }
+        PathBuf::from("slex-config.toml")
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return Path::new(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("Slex")
+                .join("config.toml");
+        }
+        PathBuf::from("slex-config.toml")
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Path::new(&xdg).join("slex").join("config.toml");
+        }
+        std::env::var_os("HOME").map_or_else(
+            || PathBuf::from("slex-config.toml"),
+            |home| Path::new(&home).join(".config").join("slex").join("config.toml"),
+        )
+    }
 }
 
 fn production_ocr_engines_from_config(backend: &OcrBackendConfig) -> Vec<OcrEngineItem> {
