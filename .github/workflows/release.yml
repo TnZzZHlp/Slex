@@ -3,7 +3,8 @@ name: Release Windows Installer
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v*.*.*"
+      - "!v*-*"
   workflow_dispatch:
 
 concurrency:
