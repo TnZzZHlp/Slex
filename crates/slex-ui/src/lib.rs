@@ -6,6 +6,7 @@ pub mod logging;
 pub mod shell;
 pub mod state;
 pub mod theme;
+pub mod updater;
 pub mod views;
 pub mod windows;
 

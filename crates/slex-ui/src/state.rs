@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, WindowHandle};
+use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, Waker, WindowHandle};
+use rune_update::machine::View as UpdateView;
+use rune_update::service::{Answer as UpdateAnswer, Ticket as UpdateTicket, UpdaterService};
 use slex_core::config::{
     OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind, default_system_ocr_name,
     default_vlm_ocr_prompt,
@@ -14,6 +16,7 @@ use slex_core::{
 use slex_platform::{PlatformServices, ScreenFrame};
 
 use crate::shell::{self, RegisteredHotkeys, ShellLifecycle};
+use crate::updater::{self, UpdateUiStatus};
 use crate::windows;
 
 const AUTO_SAVE_DEBOUNCE_SECS: f64 = 0.85;
@@ -872,6 +875,11 @@ pub struct SlexAppState {
     pub selection_capture_in_flight: bool,
     /// True once a confirmed tray icon or `toggle_mini` global hotkey can recover a hidden Mini window.
     pub has_global_recovery_entry: bool,
+    pub updater: Option<UpdaterService>,
+    pub update_status: UpdateUiStatus,
+    pub updater_ticket: Option<UpdateTicket>,
+    pub updater_opening_external: bool,
+    pub updater_feedback_error: Option<&'static str>,
 
     // Translator Mini state
     pub source_lang: Language,
@@ -1101,6 +1109,11 @@ impl SlexAppState {
             shortcut_errors: Vec::new(),
             selection_capture_in_flight: false,
             has_global_recovery_entry: false,
+            updater: None,
+            update_status: UpdateUiStatus::Idle,
+            updater_ticket: None,
+            updater_opening_external: false,
+            updater_feedback_error: None,
 
             source_lang,
             target_lang,
@@ -1341,6 +1354,179 @@ impl SlexAppState {
         self.tray = None;
         self.tray_host_shown = None;
         self.has_global_recovery_entry = false;
+    }
+
+    pub fn init_updater(&mut self, waker: Waker) {
+        if self.updater.is_some() || self.is_demo_scene {
+            return;
+        }
+        let service = updater::start_updater(waker);
+        self.update_status = UpdateUiStatus::from_snapshot(service.snapshot(), false);
+        self.updater = Some(service);
+    }
+
+    pub fn check_for_updates(&mut self) {
+        self.updater_feedback_error = None;
+        self.updater_opening_external = false;
+        if self.is_demo_scene {
+            self.update_status = UpdateUiStatus::UpToDate;
+            return;
+        }
+        if let Some(service) = self.updater.as_mut() {
+            if let Some(old) = self.updater_ticket.take() {
+                service.forget(old);
+            }
+            self.updater_ticket = Some(service.check());
+            self.update_status = UpdateUiStatus::from_snapshot(service.snapshot(), false);
+        }
+    }
+
+    pub fn install_update(&mut self) {
+        self.updater_feedback_error = None;
+        if self.is_demo_scene {
+            return;
+        }
+        let opening_external = matches!(self.update_status, UpdateUiStatus::DownloadRequired { .. });
+        self.updater_opening_external = opening_external;
+        if let Some(service) = self.updater.as_mut() {
+            if let Some(old) = self.updater_ticket.take() {
+                service.forget(old);
+            }
+            self.updater_ticket = Some(service.install());
+            self.update_status =
+                UpdateUiStatus::from_snapshot(service.snapshot(), self.updater_opening_external);
+        }
+    }
+
+    pub fn restart_for_installed_update(&mut self, tx: &mut Tx) {
+        self.updater_feedback_error = None;
+        if self.is_demo_scene {
+            return;
+        }
+        self.flush_pending_auto_save_on_quit();
+        if self.pending_config_op.is_some()
+            || self.config_save_state == ConfigSaveState::Applying
+            || self.config_save_state == ConfigSaveState::Failed
+            || self.config_rollback_failed
+        {
+            self.updater_feedback_error = Some("配置尚未保存，已取消重启");
+            return;
+        }
+        match updater::relaunch_current_app() {
+            Ok(()) => tx.quit(),
+            Err(err) => {
+                tracing::warn!("failed to relaunch installed update: {err}");
+                self.updater_feedback_error = Some("重启应用失败");
+            }
+        }
+    }
+
+    pub fn poll_updater(&mut self, tx: Option<&mut Tx>) -> bool {
+        if self.updater.is_none() {
+            return false;
+        }
+        let (mut dirty, pending_attempt, answer, raw_error, next_status, handoff_quit) = {
+            let Some(service) = self.updater.as_mut() else {
+                return false;
+            };
+            let dirty = service.poll();
+            let pending_attempt = service.pending_quit_consent();
+            let answer = self
+                .updater_ticket
+                .and_then(|ticket| service.take_answer(ticket));
+            if answer.is_some() {
+                self.updater_ticket = None;
+            }
+            let snapshot = service.snapshot();
+            let raw_error = match &snapshot.state {
+                UpdateView::Error(msg) => Some(msg.clone()),
+                _ => None,
+            };
+            let next_status =
+                UpdateUiStatus::from_snapshot(snapshot, self.updater_opening_external);
+            let handoff_quit = service.take_handoff_quit();
+            (
+                dirty,
+                pending_attempt,
+                answer,
+                raw_error,
+                next_status,
+                handoff_quit,
+            )
+        };
+
+        if let Some(attempt) = pending_attempt {
+            self.flush_pending_auto_save_on_quit();
+            let in_flight = self.pending_config_op.is_some()
+                || self.config_save_state == ConfigSaveState::Applying;
+            let save_failed =
+                self.config_save_state == ConfigSaveState::Failed || self.config_rollback_failed;
+            if let Some(service) = self.updater.as_mut() {
+                if in_flight {
+                    service.defer_quit(attempt);
+                } else if save_failed {
+                    service.cancel_quit(attempt);
+                    self.updater_feedback_error = Some("配置尚未保存，已取消重启");
+                } else {
+                    service.approve_quit(attempt);
+                }
+            }
+            dirty = true;
+        }
+
+        if let Some(ans) = answer {
+            dirty = true;
+            match ans {
+                UpdateAnswer::Installed(Ok(())) => {
+                    self.updater_feedback_error = None;
+                    self.updater_opening_external = false;
+                }
+                UpdateAnswer::Installed(Err(err)) => {
+                    tracing::warn!("update install rejected/failed: {err}");
+                    self.updater_feedback_error = Some(updater::classify_error_summary(&err));
+                    self.updater_opening_external = false;
+                }
+                UpdateAnswer::Checked(UpdateView::Error(err)) => {
+                    tracing::warn!("update check failed: {err}");
+                    self.updater_feedback_error = Some(updater::classify_error_summary(&err));
+                }
+                UpdateAnswer::Checked(_) => {
+                    self.updater_feedback_error = None;
+                }
+            }
+        }
+
+        if next_status != self.update_status {
+            if let Some(err) = raw_error {
+                tracing::warn!("updater entered error state: {err}");
+            }
+            if !matches!(
+                next_status,
+                UpdateUiStatus::Installing { .. } | UpdateUiStatus::OpeningDownload { .. }
+            ) {
+                self.updater_opening_external = false;
+            }
+            self.update_status = next_status;
+            dirty = true;
+        }
+
+        if handoff_quit {
+            dirty = true;
+            if let Some(tx) = tx {
+                tx.quit();
+            }
+        }
+        dirty
+    }
+
+    pub fn shutdown_updater(&mut self) {
+        if let Some(service) = self.updater.as_mut() {
+            if let Some(ticket) = self.updater_ticket.take() {
+                service.forget(ticket);
+            }
+            let _ = service.quitting();
+            service.finish_quit();
+        }
     }
 
     pub fn enabled_providers(&self) -> Vec<&ProviderItem> {
@@ -3922,6 +4108,7 @@ impl SlexAppState {
             now,
         );
         dirty |= self.math_client.changed();
+        dirty |= self.poll_updater(tx.as_deref_mut());
         if let Some(until) = self.saved_clear_at
             && now >= until
         {

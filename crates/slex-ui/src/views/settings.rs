@@ -18,6 +18,7 @@ use crate::state::{
     target_language_label,
 };
 use crate::theme::{SlexTheme, typo};
+use crate::updater::UpdateUiStatus;
 
 /// Screens 4–8: Slex — 配置与设置中心 (General, Sources, OCR, Shortcuts, Appearance).
 pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &mut Vec<El>) -> El {
@@ -42,11 +43,6 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
                         .child(icon(&icons::APP_LOGO, 18.0).color(t.on_primary)),
                 )
                 .child(text("Slex").font(typo::TITLE_MD).color(t.text_primary)),
-        )
-        .child(
-            text(concat!("v", env!("CARGO_PKG_VERSION")))
-                .font(typo::LABEL_SM)
-                .color(t.text_secondary),
         );
 
     let mut nav_list = col().w_full().gap(4.0);
@@ -112,7 +108,8 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
         .justify_between()
         .fill(t.toolbar_bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
-        .child(col().w_full().gap(16.0).child(brand_header).child(nav_list));
+        .child(col().w_full().gap(16.0).child(brand_header).child(nav_list))
+        .child(view_sidebar_update_footer(s, t));
 
     // Right Content Area
     let mut header_actions = row().items_center().gap(8.0);
@@ -1715,4 +1712,190 @@ fn toggle_dropdown(st: &mut SlexAppState, key: &'static str) {
     } else {
         Some(key)
     };
+}
+
+fn view_sidebar_update_footer(s: &SlexAppState, t: &SlexTheme) -> El {
+    let (status_label, status_color) = match &s.update_status {
+        UpdateUiStatus::Starting => ("初始化中".to_owned(), t.text_secondary),
+        UpdateUiStatus::Disabled => ("未启用更新".to_owned(), t.text_secondary),
+        UpdateUiStatus::Idle => ("稳定版".to_owned(), t.text_secondary),
+        UpdateUiStatus::Checking => ("检查中...".to_owned(), t.text_secondary),
+        UpdateUiStatus::Downloading {
+            percent: Some(p), ..
+        } => (format!("下载中 {p}%"), t.text_primary),
+        UpdateUiStatus::Downloading { percent: None, .. } => {
+            ("下载中...".to_owned(), t.text_primary)
+        }
+        UpdateUiStatus::UpToDate => ("已是最新".to_owned(), t.text_secondary),
+        UpdateUiStatus::Ready { version } | UpdateUiStatus::DownloadRequired { version } => {
+            (format!("v{version} 可用"), t.text_primary)
+        }
+        UpdateUiStatus::Installed { version } => (format!("已安装 v{version}"), t.text_primary),
+        UpdateUiStatus::OpeningDownload { .. } => ("打开下载页...".to_owned(), t.text_primary),
+        UpdateUiStatus::Installing { .. } => ("正在更新...".to_owned(), t.text_primary),
+        UpdateUiStatus::Error { summary } => ((*summary).to_owned(), t.error),
+    };
+
+    let version_row = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(6.0)
+        .child(
+            text(concat!("v", env!("CARGO_PKG_VERSION")))
+                .font(typo::LABEL_SM)
+                .color(t.text_primary),
+        )
+        .child(text(status_label).font(typo::LABEL_SM).color(status_color));
+
+    let mut card = col()
+        .key("settings-sidebar-update-footer")
+        .w_full()
+        .gap(8.0)
+        .px(10.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(t.active_tab_bg)
+        .border(1.0, t.border)
+        .child(version_row);
+
+    if let UpdateUiStatus::Downloading {
+        percent: Some(p), ..
+    } = &s.update_status
+    {
+        let filled = u32::from(*p);
+        let remaining = 100_u32.saturating_sub(filled);
+        let mut bar = row()
+            .w_full()
+            .h(3.0)
+            .radius(2.0)
+            .fill(t.surface_container);
+        if filled > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let flex_fill = filled as f32;
+            bar = bar.child(el().h(3.0).grow(flex_fill).radius(2.0).fill(t.primary));
+        }
+        if remaining > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let flex_rem = remaining as f32;
+            bar = bar.child(el().h(3.0).grow(flex_rem));
+        }
+        card = card.child(bar);
+    }
+
+    if let Some(feedback) = s.updater_feedback_error {
+        card = card.child(text(feedback).font(typo::LABEL_SM).color(t.error));
+    }
+
+    match &s.update_status {
+        UpdateUiStatus::Idle | UpdateUiStatus::UpToDate | UpdateUiStatus::Error { .. } => {
+            let label = if matches!(s.update_status, UpdateUiStatus::Error { .. }) {
+                "重试检查"
+            } else {
+                "检查更新"
+            };
+            card = card.child(
+                row()
+                    .key("settings-check-update")
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .w_full()
+                    .center()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(t.surface_container)
+                    .hover_fill(t.hover_bg)
+                    .border(1.0, t.border)
+                    .motion(motion::SNAPPY)
+                    .on_press(SlexAppState::check_for_updates)
+                    .child(text(label).font(typo::LABEL_LG).color(t.text_primary)),
+            );
+        }
+        UpdateUiStatus::Ready { .. } => {
+            card = card.child(
+                row()
+                    .key("settings-install-update")
+                    .role("button")
+                    .label("重启以更新")
+                    .focusable(true)
+                    .w_full()
+                    .center()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(t.primary)
+                    .hover_fill(t.primary_hover)
+                    .motion(motion::SNAPPY)
+                    .on_press(SlexAppState::install_update)
+                    .child(text("重启以更新").font(typo::LABEL_LG).color(t.on_primary)),
+            );
+        }
+        UpdateUiStatus::Installed { .. } => {
+            card = card.child(
+                row()
+                    .key("settings-restart-installed-update")
+                    .role("button")
+                    .label("立即重启应用")
+                    .focusable(true)
+                    .w_full()
+                    .center()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(t.primary)
+                    .hover_fill(t.primary_hover)
+                    .motion(motion::SNAPPY)
+                    .on_press(|st: &mut SlexAppState, tx: &mut rune::Tx| {
+                        st.restart_for_installed_update(tx);
+                    })
+                    .child(text("立即重启应用").font(typo::LABEL_LG).color(t.on_primary)),
+            );
+        }
+        UpdateUiStatus::DownloadRequired { .. } => {
+            card = card.child(
+                row()
+                    .key("settings-download-update")
+                    .role("button")
+                    .label("前往下载")
+                    .focusable(true)
+                    .w_full()
+                    .center()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(t.primary)
+                    .hover_fill(t.primary_hover)
+                    .motion(motion::SNAPPY)
+                    .on_press(SlexAppState::install_update)
+                    .child(text("前往下载").font(typo::LABEL_LG).color(t.on_primary)),
+            );
+        }
+        UpdateUiStatus::Checking
+        | UpdateUiStatus::Downloading { .. }
+        | UpdateUiStatus::OpeningDownload { .. }
+        | UpdateUiStatus::Installing { .. }
+        | UpdateUiStatus::Starting => {
+            let hint = match s.update_status {
+                UpdateUiStatus::Installing { .. } => "正在准备重启...",
+                UpdateUiStatus::OpeningDownload { .. } => "正在打开下载页...",
+                UpdateUiStatus::Downloading { .. } => "正在下载更新包...",
+                _ => "请稍候...",
+            };
+            card = card.child(
+                row()
+                    .w_full()
+                    .center()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(t.surface_container)
+                    .child(text(hint).font(typo::LABEL_SM).color(t.text_secondary)),
+            );
+        }
+        UpdateUiStatus::Disabled => {}
+    }
+
+    card
 }

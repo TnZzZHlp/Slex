@@ -1,2 +1,4 @@
 /target
+/dist
+/secrets
 /.agents/skills/windows-remote-debug/

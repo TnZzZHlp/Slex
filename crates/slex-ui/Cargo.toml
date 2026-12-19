@@ -7,10 +7,17 @@ license.workspace = true
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["markdown", "math"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29" }
 slex-core = { path = "../slex-core" }
 slex-platform = { path = "../slex-platform" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", features = ["win-install"] }
+
+[build-dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["win-resources"] }
 
 [lints]
 workspace = true

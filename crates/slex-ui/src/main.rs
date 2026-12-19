@@ -9,6 +9,9 @@ use slex_ui::{logging, on_mini_close_request, poll, state, windows};
 
 fn setup_backend(s: &mut SlexAppState, waker: Waker) {
     s.math_client.set_waker(waker.clone());
+    if !s.is_demo_scene {
+        s.init_updater(waker.clone());
+    }
     let system_ocr = s.platform.core_ocr_engine(None);
     match BackendHandle::spawn(s.config.clone(), Some(system_ocr), Some(waker)) {
         Ok(handle) => {
@@ -37,6 +40,7 @@ fn on_mini_focus(s: &mut SlexAppState, focused: bool, _tx: &mut Tx) {
 fn on_app_quit(s: &mut SlexAppState, _tx: &mut Tx) {
     s.flush_pending_auto_save_on_quit();
     s.flush_window_placements_to_disk();
+    s.shutdown_updater();
     s.shutdown_desktop_shell();
 }
 
@@ -101,6 +105,10 @@ fn scene_settings_appearance(s: &mut SlexAppState) {
 }
 
 fn main() {
+    if let Some(code) = slex_ui::updater::handle_early_cli_flags() {
+        std::process::exit(code);
+    }
+
     // On `x86_64-pc-windows-gnu` (MinGW PE/COFF), Rune's `.init_array` pre-main ctor does not
     // execute; explicitly initializing Rune's hook bootstraps ensures paint/a11y/tooling hooks
     // are always registered before `rune::run`.
