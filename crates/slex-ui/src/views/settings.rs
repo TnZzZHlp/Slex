@@ -1,5 +1,7 @@
 use rune::tok::motion;
-use rune::{Align, Color, El, ScrollSpec, Side, SystemMaterial, col, el, icon, row, text, text_input};
+use rune::{
+    Align, Color, El, ScrollSpec, Side, SystemMaterial, col, el, icon, row, text, text_input,
+};
 
 use crate::components::{
     h_divider, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row,
@@ -102,27 +104,6 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
         nav_list = nav_list.child(btn);
     }
 
-    let platform_name = if cfg!(target_os = "macos") {
-        "macOS"
-    } else if cfg!(target_os = "windows") {
-        "Windows"
-    } else {
-        "Linux"
-    };
-
-    let sidebar_footer = row()
-        .w_full()
-        .items_center()
-        .justify_end()
-        .pt(12.0)
-        .px(4.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .child(
-            text(platform_name)
-                .font(typo::LABEL_SM)
-                .color(t.text_secondary),
-        );
-
     let sidebar = col()
         .w(224.0)
         .h_full()
@@ -131,8 +112,7 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
         .justify_between()
         .fill(t.toolbar_bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border)
-        .child(col().w_full().gap(16.0).child(brand_header).child(nav_list))
-        .child(sidebar_footer);
+        .child(col().w_full().gap(16.0).child(brand_header).child(nav_list));
 
     // Right Content Area
     let mut header_actions = row().items_center().gap(8.0);
@@ -1191,13 +1171,7 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(18.0)
         .child(behavior_group)
-        .child(
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(sources_header)
-                .child(card),
-        )
+        .child(col().w_full().gap(12.0).child(sources_header).child(card))
 }
 
 fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {

@@ -1,10 +1,11 @@
 use rune::tok::motion;
 use rune::{
-    Align, Color, El, ScrollSpec, Side, SystemMaterial, Tx, col, el, icon, row, text, text_input,
+    Align, Color, El, ScrollSpec, Side, SystemMaterial, Transition, Tx, col, el, icon, row, text,
+    text_input,
 };
 
 use crate::components::{
-    ProviderTabStatus, icon_button, icon_button_tx, select_dropdown_labeled,
+    ProviderTabStatus, icon_button, icon_button_tx, select_dropdown_labeled_with_side,
     source_tab_pill_with_status, status_banner, toolbar_copy_button, v_divider,
 };
 use crate::icons;
@@ -18,12 +19,13 @@ use crate::windows;
 /// Screens 1 & 2: Slex — 桌面轻量翻译小窗 (Light & Dark).
 pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
     let body_font = typo::body_lg(s.mini_body_font_size());
+    let show_lower = s.should_show_mini_lower_panel();
 
     // Band 1 — Source Text Input (borderless scrollable textarea)
     let source_input_el = text_input(&s.source_input, body_font)
         .key("mini-source-input")
         .label("输入需要翻译的文本")
-        .placeholder("输入需要翻译的文本，按 Enter 翻译...", t.text_secondary)
+        .placeholder("输入或粘贴需要翻译的文本...", t.text_secondary)
         .color(t.text_primary)
         .w_full()
         .min_h(if s.is_demo_scene { 104.0 } else { 44.0 })
@@ -40,36 +42,40 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                 .child(source_input_el),
         )
     } else {
-        col()
+        let mut pane = col()
             .w_full()
             .grow(1.0)
             .min_h(64.0)
-            .max_h(132.0)
             .px(20.0)
             .py(12.0)
-            .fill(t.window_bg)
-            .child(
-                col()
-                    .key("mini-source-scroll")
-                    .w_full()
-                    .h_full()
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(source_input_el),
-            )
+            .fill(t.window_bg);
+        if show_lower {
+            pane = pane.max_h(132.0);
+        }
+        pane.child(
+            col()
+                .key("mini-source-scroll")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(source_input_el),
+        )
     };
 
     // Band 2 — Middle Language & Utility Bar
+    let lang_dropdown_side = if show_lower { Side::Bottom } else { Side::Top };
     let src_labels: Vec<&str> = SOURCE_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
     let src_display = s.source_lang_display();
     let src_idx = choice_index_for_language(SOURCE_LANG_CHOICES, &s.source_lang);
-    let src_select = select_dropdown_labeled(
+    let src_select = select_dropdown_labeled_with_side(
         "mini-source-lang",
         &src_display,
         &src_labels,
         src_idx,
         false,
         s.mini_dropdown == Some("mini-source-lang"),
+        lang_dropdown_side,
         t,
         layer,
         |st| {
@@ -102,13 +108,14 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
     let dst_labels: Vec<&str> = TARGET_LANG_CHOICES.iter().map(|(_, l)| *l).collect();
     let dst_display = s.target_lang_display();
     let dst_idx = choice_index_for_language(TARGET_LANG_CHOICES, &s.target_lang);
-    let dst_select = select_dropdown_labeled(
+    let dst_select = select_dropdown_labeled_with_side(
         "mini-target-lang",
         &dst_display,
         &dst_labels,
         dst_idx,
         false,
         s.mini_dropdown == Some("mini-target-lang"),
+        lang_dropdown_side,
         t,
         layer,
         |st| {
@@ -199,6 +206,12 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             ));
     }
 
+    let middle_border = if show_lower {
+        [1.0, 0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    };
+
     let middle_bar = row()
         .w_full()
         .items_center()
@@ -207,7 +220,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .px(20.0)
         .py(8.0)
         .fill(t.toolbar_bg)
-        .border_sides([1.0, 0.0, 1.0, 0.0], t.border)
+        .border_sides(middle_border, t.border)
         .child(
             row()
                 .items_center()
@@ -229,6 +242,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                         if !p.translation.is_empty() {
                             (p.translation.as_str(), false)
                         } else if p.streaming
+                            || s.auto_translate_due_at.is_some()
                             || matches!(
                                 s.translation_phase,
                                 TranslationPhase::Submitting | TranslationPhase::Streaming
@@ -393,7 +407,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         |st| st.sources_popover_open = !st.sources_popover_open,
     );
 
-    if s.sources_popover_open {
+    if show_lower && s.sources_popover_open {
         layer.push(
             el().key("mini-sources-popover-backdrop")
                 .w_full()
@@ -511,11 +525,23 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             surface = surface.child(status_banner(notice, t, SlexAppState::dismiss_mini_notice));
         }
 
-        return surface
-            .child(source_pane)
-            .child(middle_bar)
-            .child(result_pane)
-            .child(bottom_bar);
+        surface = surface.child(source_pane).child(middle_bar);
+        if show_lower {
+            let lower_panel = col()
+                .key("mini-lower-panel")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .transition(
+                    Transition::offset(0.0, -8.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::pair::SNAP),
+                )
+                .child(result_pane)
+                .child(bottom_bar);
+            surface = surface.child(lower_panel);
+        }
+        return surface;
     }
 
     // Headless Stitch demo scene layout

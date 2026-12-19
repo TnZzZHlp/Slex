@@ -17,6 +17,9 @@ pub const WINDOW_KEY_CAPTURE: &str = "capture";
 
 pub const MINI_DEFAULT_SIZE: (f32, f32) = (600.0, 420.0);
 pub const MINI_MIN_SIZE: (f32, f32) = (460.0, 320.0);
+pub const MINI_COMPACT_HEIGHT: f32 = 200.0;
+pub const MINI_COMPACT_DEFAULT_SIZE: (f32, f32) = (MINI_DEFAULT_SIZE.0, MINI_COMPACT_HEIGHT);
+pub const MINI_COMPACT_MIN_SIZE: (f32, f32) = (MINI_MIN_SIZE.0, 176.0);
 
 pub const OCR_DEFAULT_SIZE: (f32, f32) = (840.0, 460.0);
 pub const OCR_MIN_SIZE: (f32, f32) = (700.0, 360.0);
@@ -37,6 +40,7 @@ pub const fn platform_window_backdrop() -> WindowBackdrop {
 }
 
 /// Whether per-element `El::system_material` should be attached on the window card.
+///
 /// On Windows/Linux the window-level `WindowBackdrop` (Acrylic/Blur) already provides native
 /// translucency; stacking a second `WinRT` `SystemMaterial` layer on top of DWM Acrylic causes
 /// composition flicker when overlays mount or animate.
@@ -113,6 +117,20 @@ pub fn to_rune_placement(
         display: None,
         work_area: None,
     }
+}
+
+/// Converts a persisted `SavedWindowPlacement` into a compact startup `WindowPlacement`
+/// (preserving saved x, y, width, and display scale while using `MINI_COMPACT_HEIGHT`).
+pub fn to_rune_compact_mini_placement(saved: &SavedWindowPlacement) -> WindowPlacement {
+    let mut placement = to_rune_placement(saved, MINI_COMPACT_MIN_SIZE);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let compact_h = (f64::from(MINI_COMPACT_HEIGHT) * placement.scale)
+        .ceil()
+        .max(1.0) as u32;
+    placement.content_size.1 = compact_h;
+    placement.maximized = false;
+    placement.restore = None;
+    placement
 }
 
 pub fn on_placement_mini(s: &mut SlexAppState, p: WindowPlacement, tx: &mut Tx) -> bool {

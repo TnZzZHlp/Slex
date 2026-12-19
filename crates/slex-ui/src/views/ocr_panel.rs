@@ -390,15 +390,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             OcrOutputMode::Translated,
         ));
 
-    let mut output_actions = row().items_center().gap(4.0).child(icon_button_tx(
-        "ocr-send-to-translator",
-        &icons::TRANSLATE,
-        16.0,
-        "发送到翻译窗口",
-        false,
-        t,
-        SlexAppState::send_ocr_to_translator,
-    ));
+    let mut output_actions = row().items_center().gap(4.0);
 
     if s.is_demo_scene {
         output_actions = output_actions

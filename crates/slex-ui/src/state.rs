@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, WindowHandle};
 use slex_core::config::{
@@ -18,6 +18,8 @@ use crate::windows;
 
 const AUTO_SAVE_DEBOUNCE_SECS: f64 = 0.85;
 const PLACEMENT_SAVE_DEBOUNCE_SECS: f64 = 0.50;
+pub const AUTO_TRANSLATE_DEBOUNCE_SECS: f64 = 0.45;
+const MINI_RESIZE_IGNORE_SECS: f64 = 0.65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowSlot {
@@ -350,7 +352,7 @@ impl OcrPreset {
         }
     }
 
-    pub fn default_name(self) -> &'static str {
+    pub const fn default_name(self) -> &'static str {
         match self {
             Self::SystemNative => default_system_ocr_name(),
             Self::OpenAiVlm => "OpenAI Vision",
@@ -855,6 +857,14 @@ pub struct SlexAppState {
     pub target_lang: Language,
     pub source_input: TextEdit,
     pub last_submitted_text: String,
+    pub last_observed_source_text: String,
+    pub auto_translate_due_at: Option<f64>,
+    pub mini_result_expanded: bool,
+    pub mini_window_expanded: bool,
+    pub mini_logical_width: f32,
+    pub mini_expanded_height_logical: f32,
+    pub mini_resize_ignore_until: Option<Instant>,
+    pub mini_height_animation_pending: bool,
     pub mini_submit_seq: u64,
     pub mini_dropdown: Option<&'static str>,
     pub providers: Vec<ProviderItem>,
@@ -1009,6 +1019,20 @@ impl SlexAppState {
         let hk_ocr_silent_edit = TextEdit::new(&config.hotkeys.ocr_silent_copy);
         let disable_hotkeys_in_fullscreen = config.hotkeys.disable_in_fullscreen;
 
+        let (mini_logical_width, mini_expanded_height_logical) =
+            config.ui.mini_window.map_or(windows::MINI_DEFAULT_SIZE, |saved| {
+                let scale = if saved.scale.is_finite() && saved.scale > 0.0 {
+                    saved.scale
+                } else {
+                    1.0
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let w = ((f64::from(saved.width) / scale) as f32).max(windows::MINI_MIN_SIZE.0);
+                #[allow(clippy::cast_possible_truncation)]
+                let h = ((f64::from(saved.height) / scale) as f32).max(windows::MINI_MIN_SIZE.1);
+                (w, h)
+            });
+
         let mut st = Self {
             screen: ActiveScreen::TranslatorMini,
             settings_tab: SettingsTab::General,
@@ -1037,6 +1061,14 @@ impl SlexAppState {
             target_lang,
             source_input: TextEdit::new(""),
             last_submitted_text: String::new(),
+            last_observed_source_text: String::new(),
+            auto_translate_due_at: None,
+            mini_result_expanded: false,
+            mini_window_expanded: false,
+            mini_logical_width,
+            mini_expanded_height_logical,
+            mini_resize_ignore_until: None,
+            mini_height_animation_pending: false,
             mini_submit_seq: 0,
             mini_dropdown: None,
             providers,
@@ -1132,6 +1164,10 @@ impl SlexAppState {
         let sample = "Design systems work best when every surface, border, and typographic step serves clarity rather than decoration.";
         self.source_input = TextEdit::new(sample);
         self.last_submitted_text = sample.into();
+        self.last_observed_source_text = sample.into();
+        self.auto_translate_due_at = None;
+        self.mini_result_expanded = true;
+        self.mini_window_expanded = true;
         self.providers = demo_provider_items();
         self.active_provider_id = Some("deepl".into());
         self.translation_phase = TranslationPhase::Completed;
@@ -1433,7 +1469,13 @@ impl SlexAppState {
         if let Some(translated) = active_translation {
             self.source_input = TextEdit::new(translated);
         }
-        if !self.source_input.text.trim().is_empty() {
+        self.auto_translate_due_at = None;
+        self.last_observed_source_text = self.source_input.text.trim().to_string();
+        if self.last_observed_source_text.is_empty() {
+            self.mini_result_expanded = false;
+            self.sources_popover_open = false;
+            self.sync_mini_window_height_if_changed(false, None);
+        } else {
             self.trigger_translate();
         }
     }
@@ -1492,7 +1534,6 @@ impl SlexAppState {
         }
     }
 
-    #[cfg(test)]
     pub fn cancel_pending_mini_translation(&mut self) {
         self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
         self.active_request_id = None;
@@ -1522,12 +1563,89 @@ impl SlexAppState {
         }
     }
 
+    pub fn should_show_mini_lower_panel(&self) -> bool {
+        if self.is_demo_scene {
+            return true;
+        }
+        if self.source_input.text.trim().is_empty() {
+            return false;
+        }
+        self.mini_result_expanded
+            || !matches!(
+                self.translation_phase,
+                TranslationPhase::Idle | TranslationPhase::Cancelled
+            )
+            || self
+                .providers
+                .iter()
+                .any(|p| p.streaming || !p.translation.is_empty() || p.error.is_some())
+    }
+
+    pub fn sync_mini_window_height(&mut self, instant: bool) {
+        if self.is_demo_scene {
+            return;
+        }
+        let expanded = self.should_show_mini_lower_panel();
+        self.mini_window_expanded = expanded;
+        let Some(w) = &self.mini_window else {
+            return;
+        };
+        let width = w
+            .outer_size()
+            .map(|(ow, _)| ow)
+            .filter(|ow| ow.is_finite() && *ow >= windows::MINI_MIN_SIZE.0)
+            .unwrap_or(self.mini_logical_width)
+            .max(windows::MINI_MIN_SIZE.0);
+        let (min_size, target_height) = if expanded {
+            (
+                windows::MINI_MIN_SIZE,
+                self.mini_expanded_height_logical
+                    .max(windows::MINI_MIN_SIZE.1),
+            )
+        } else {
+            (windows::MINI_COMPACT_MIN_SIZE, windows::MINI_COMPACT_HEIGHT)
+        };
+        self.mini_resize_ignore_until =
+            Some(Instant::now() + Duration::from_secs_f64(MINI_RESIZE_IGNORE_SECS));
+        w.set_size_limits(Some(min_size), None);
+        if instant {
+            w.resize_instant((width, target_height));
+        } else {
+            w.resize((width, target_height));
+        }
+    }
+
+    fn sync_mini_window_height_if_changed(&mut self, instant: bool, tx: Option<&mut Tx>) -> bool {
+        if self.is_demo_scene {
+            return false;
+        }
+        let expanded = self.should_show_mini_lower_panel();
+        if expanded == self.mini_window_expanded {
+            return false;
+        }
+        self.sync_mini_window_height(instant);
+        if !instant {
+            if let Some(tx) = tx {
+                tx.animated();
+                self.mini_height_animation_pending = false;
+            } else {
+                self.mini_height_animation_pending = true;
+            }
+        }
+        true
+    }
+
     pub fn clear_source(&mut self) {
         self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
         self.source_input = TextEdit::new("");
         self.last_submitted_text.clear();
+        self.last_observed_source_text.clear();
+        self.auto_translate_due_at = None;
+        self.mini_result_expanded = false;
+        self.sources_popover_open = false;
         self.invalidate_translations();
         self.translation_phase = TranslationPhase::Cancelled;
+        self.sync_mini_window_height_if_changed(false, None);
         let _ = self.send_backend_cmd_to(BackendCommand::CancelTranslation, NoticeTarget::Mini);
     }
 
@@ -1900,7 +2018,6 @@ impl SlexAppState {
             .and_then(|opt| opt.map(str::to_string))
     }
 
-    #[cfg(test)]
     pub fn import_clipboard_image_for_ocr(&mut self) {
         match self.platform.clipboard.read_image() {
             Ok(Some(img)) => {
@@ -1919,7 +2036,6 @@ impl SlexAppState {
         }
     }
 
-    #[cfg(test)]
     pub fn run_ocr_with_image(&mut self, image: ImageData) {
         let mode = if self.ocr_auto_translate {
             OcrMode::TranslateAndShow
@@ -1929,7 +2045,6 @@ impl SlexAppState {
         self.run_ocr_with_image_mode(image, mode);
     }
 
-    #[cfg(test)]
     pub fn run_ocr_with_image_mode(&mut self, image: ImageData, mode: OcrMode) {
         self.run_ocr_with_image_and_scale(image, mode, 1.0, None);
     }
@@ -2052,14 +2167,18 @@ impl SlexAppState {
 
     pub fn trigger_translate_with_source(&mut self, trigger: TriggerSource) {
         let text = self.source_input.text.trim().to_string();
+        self.auto_translate_due_at = None;
         if text.is_empty() {
             self.clear_source();
             return;
         }
+        self.last_observed_source_text.clone_from(&text);
+        self.mini_result_expanded = true;
         if self.enabled_providers().is_empty() {
             self.invalidate_translations();
             self.translation_phase = TranslationPhase::Failed;
             self.mini_notice = Some("未启用任何翻译来源，请先在「设置 → 翻译来源」中启用".into());
+            self.sync_mini_window_height_if_changed(false, None);
             return;
         }
 
@@ -2069,6 +2188,7 @@ impl SlexAppState {
         self.invalidate_translations();
         self.translation_phase = TranslationPhase::Submitting;
         self.mini_notice = None;
+        self.sync_mini_window_height_if_changed(false, None);
 
         if !self.send_backend_cmd_to(
             BackendCommand::Translate {
@@ -2509,7 +2629,6 @@ impl SlexAppState {
         self.settings_notice = None;
     }
 
-    #[cfg(test)]
     pub fn add_deepl_provider(&mut self) {
         self.add_translator_from_preset(TranslatorPreset::DeepL);
     }
@@ -2821,27 +2940,61 @@ impl SlexAppState {
         if self.is_demo_scene {
             return;
         }
+        let persisted = if slot == WindowSlot::Mini {
+            let scale = if saved.scale.is_finite() && saved.scale > 0.0 {
+                saved.scale
+            } else {
+                1.0
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let logical_w = ((f64::from(saved.width) / scale) as f32).max(windows::MINI_MIN_SIZE.0);
+            self.mini_logical_width = logical_w;
+            let in_programmatic_resize = self
+                .mini_resize_ignore_until
+                .is_some_and(|until| Instant::now() < until);
+            if self.should_show_mini_lower_panel() && !in_programmatic_resize {
+                #[allow(clippy::cast_possible_truncation)]
+                let logical_h =
+                    ((f64::from(saved.height) / scale) as f32).max(windows::MINI_MIN_SIZE.1);
+                self.mini_expanded_height_logical = logical_h;
+                saved
+            } else {
+                let mut adjusted = saved;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let expanded_phys_h = (f64::from(
+                    self.mini_expanded_height_logical
+                        .max(windows::MINI_MIN_SIZE.1),
+                ) * scale)
+                    .ceil()
+                    .max(1.0) as u32;
+                adjusted.height = expanded_phys_h;
+                adjusted
+            }
+        } else {
+            saved
+        };
+
         let target = match slot {
             WindowSlot::Mini => &mut self.saved_mini_placement,
             WindowSlot::Ocr => &mut self.saved_ocr_placement,
             WindowSlot::Settings => &mut self.saved_settings_placement,
         };
-        if *target == Some(saved) {
+        if *target == Some(persisted) {
             return;
         }
-        *target = Some(saved);
+        *target = Some(persisted);
         match slot {
             WindowSlot::Mini => {
-                self.config.ui.mini_window = Some(saved);
-                self.last_observed_candidate.ui.mini_window = Some(saved);
+                self.config.ui.mini_window = Some(persisted);
+                self.last_observed_candidate.ui.mini_window = Some(persisted);
             }
             WindowSlot::Ocr => {
-                self.config.ui.ocr_window = Some(saved);
-                self.last_observed_candidate.ui.ocr_window = Some(saved);
+                self.config.ui.ocr_window = Some(persisted);
+                self.last_observed_candidate.ui.ocr_window = Some(persisted);
             }
             WindowSlot::Settings => {
-                self.config.ui.settings_window = Some(saved);
-                self.last_observed_candidate.ui.settings_window = Some(saved);
+                self.config.ui.settings_window = Some(persisted);
+                self.last_observed_candidate.ui.settings_window = Some(persisted);
             }
         }
         if self.config_load_error.is_none() {
@@ -3331,7 +3484,12 @@ impl SlexAppState {
     }
 
     pub fn poll_tick(&mut self, now: f64) -> bool {
+        self.poll_tick_with_tx(now, None)
+    }
+
+    pub fn poll_tick_with_tx(&mut self, now: f64, mut tx: Option<&mut Tx>) -> bool {
         self.clock_now = now;
+        let was_expanded = self.mini_window_expanded;
         let mut dirty = expire_flag(&mut self.copied_feedback, &mut self.copied_clear_at, now);
         dirty |= expire_flag(
             &mut self.ocr_copied_feedback,
@@ -3348,14 +3506,63 @@ impl SlexAppState {
             }
         }
 
-        // Invalidate stale translation results immediately if the user edited the source input.
-        if !self.is_demo_scene
-            && !self.last_submitted_text.is_empty()
-            && self.source_input.text.trim() != self.last_submitted_text
-        {
-            self.last_submitted_text.clear();
-            self.invalidate_translations();
-            dirty = true;
+        // Detect live edits to the Mini source input:
+        // - Invalidate stale translation results immediately when text diverges.
+        // - Schedule debounced auto-translation when non-empty so Enter is not required.
+        // - Collapse and cancel immediately when cleared to empty.
+        if !self.is_demo_scene {
+            let trimmed_is_empty = self.source_input.text.trim().is_empty();
+            let text_diverged_from_submitted = !self.last_submitted_text.is_empty()
+                && self.source_input.text.trim() != self.last_submitted_text;
+            let text_changed_since_observed =
+                self.source_input.text.trim() != self.last_observed_source_text;
+            let had_inflight = self.active_request_id.is_some()
+                || !matches!(
+                    self.translation_phase,
+                    TranslationPhase::Idle | TranslationPhase::Cancelled
+                );
+
+            if text_diverged_from_submitted {
+                self.last_submitted_text.clear();
+                self.invalidate_translations();
+                dirty = true;
+            }
+
+            if text_changed_since_observed {
+                self.last_observed_source_text = self.source_input.text.trim().to_string();
+                if trimmed_is_empty {
+                    self.auto_translate_due_at = None;
+                    self.mini_result_expanded = false;
+                    self.sources_popover_open = false;
+                    if had_inflight {
+                        self.mini_submit_seq = self.mini_submit_seq.wrapping_add(1);
+                        self.invalidate_translations();
+                        self.translation_phase = TranslationPhase::Cancelled;
+                        let _ = self.send_backend_cmd_to(
+                            BackendCommand::CancelTranslation,
+                            NoticeTarget::Mini,
+                        );
+                    }
+                    dirty = true;
+                } else if self.last_observed_source_text != self.last_submitted_text {
+                    self.auto_translate_due_at = Some(now + AUTO_TRANSLATE_DEBOUNCE_SECS);
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after(Duration::from_secs_f64(AUTO_TRANSLATE_DEBOUNCE_SECS + 0.02));
+                    }
+                    dirty = true;
+                }
+            }
+
+            if let Some(due) = self.auto_translate_due_at
+                && now >= due
+            {
+                self.auto_translate_due_at = None;
+                let trimmed = self.source_input.text.trim();
+                if !trimmed.is_empty() && trimmed != self.last_submitted_text {
+                    self.trigger_translate();
+                    dirty = true;
+                }
+            }
         }
 
         let events = self
@@ -3366,6 +3573,20 @@ impl SlexAppState {
             if self.apply_backend_event(ev) {
                 dirty = true;
             }
+        }
+
+        let changed_now = self.sync_mini_window_height_if_changed(false, tx.as_deref_mut());
+        if changed_now
+            || self.mini_window_expanded != was_expanded
+            || self.mini_height_animation_pending
+        {
+            if self.mini_height_animation_pending
+                && let Some(tx) = tx
+            {
+                tx.animated();
+                self.mini_height_animation_pending = false;
+            }
+            dirty = true;
         }
 
         // Automatic debounced settings persistence: detects any edit across toggles, dropdowns,
