@@ -5,8 +5,8 @@ use rune::{
 };
 
 use crate::components::{
-    icon_button, icon_button_tx, select_dropdown_with_side, source_tab_pill, status_banner,
-    toolbar_copy_button, v_divider,
+    icon_button, icon_button_tx, select_dropdown_labeled_with_side, select_dropdown_with_side,
+    source_tab_pill, status_banner, toolbar_copy_button, v_divider,
 };
 use crate::icons;
 use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState};
@@ -192,14 +192,18 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
     };
 
     // Right Pane — Clean full-height OCR / Translation Result Area
-    let result_content = s.ocr_session.error.as_deref().map_or_else(
+    let result_content = s.current_ocr_display_error().map_or_else(
         || {
             let raw = s.current_ocr_display_text();
             let (display, muted) = if raw.is_empty() {
-                if s.ocr_session.running {
-                    let has_recognized = s
-                        .active_ocr_engine()
-                        .is_some_and(|e| !e.recognized_text.is_empty());
+                let has_recognized = s
+                    .active_ocr_engine()
+                    .is_some_and(|e| !e.recognized_text.is_empty());
+                if s.ocr_session.running
+                    && (s.ocr_mode == OcrOutputMode::Original
+                        || !has_recognized
+                        || s.is_active_ocr_translation_streaming())
+                {
                     let loading = if has_recognized && s.ocr_mode == OcrOutputMode::Translated {
                         "正在翻译识别文本..."
                     } else {
@@ -421,16 +425,57 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
         SlexAppState::trigger_copy_ocr,
     ));
 
+    let provider_options = s.ocr_translation_provider_options();
+    let provider_select = if provider_options.is_empty() {
+        None
+    } else {
+        let active_pid = s.active_ocr_translation_provider_id();
+        let selected_idx = active_pid
+            .as_deref()
+            .and_then(|id| provider_options.iter().position(|(opt_id, _)| opt_id == id))
+            .unwrap_or(0);
+        let option_labels: Vec<&str> = provider_options
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let trigger_label = option_labels.get(selected_idx).copied().unwrap_or("");
+        Some(select_dropdown_labeled_with_side(
+            "ocr-provider-select",
+            trigger_label,
+            &option_labels,
+            selected_idx,
+            false,
+            s.ocr_dropdown == Some("ocr-provider-select"),
+            Side::Top,
+            t,
+            layer,
+            |st| {
+                st.ocr_dropdown = if st.ocr_dropdown == Some("ocr-provider-select") {
+                    None
+                } else {
+                    Some("ocr-provider-select")
+                };
+            },
+            |st| st.ocr_dropdown = None,
+            |st, idx| {
+                st.select_ocr_translation_provider(idx);
+            },
+        ))
+    };
+
+    let mut mode_and_lang = row()
+        .items_center()
+        .gap(6.0)
+        .child(lang_select)
+        .child(mode_segmented);
+    if let Some(ps) = provider_select {
+        mode_and_lang = mode_and_lang.child(ps);
+    }
+
     let result_controls = row()
         .items_center()
         .gap(8.0)
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(lang_select)
-                .child(mode_segmented),
-        )
+        .child(mode_and_lang)
         .child(v_divider(14.0, t))
         .child(output_actions);
 

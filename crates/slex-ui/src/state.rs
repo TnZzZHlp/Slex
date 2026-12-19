@@ -202,6 +202,16 @@ impl OcrGroup {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OcrTranslationResult {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub text: String,
+    pub error: Option<String>,
+    pub streaming: bool,
+    pub completed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct OcrEngineItem {
     pub id: String,
@@ -209,6 +219,7 @@ pub struct OcrEngineItem {
     pub group: OcrGroup,
     pub recognized_text: String,
     pub translated_text: String,
+    pub translations: Vec<OcrTranslationResult>,
     pub recognized_for_image_seq: Option<u64>,
     pub error: Option<String>,
 }
@@ -888,6 +899,7 @@ pub struct SlexAppState {
     // OCR Panel state
     pub ocr_lang_idx: usize,
     pub ocr_mode: OcrOutputMode,
+    pub ocr_translation_provider_id: Option<String>,
     pub ocr_dropdown: Option<&'static str>,
     pub ocr_submit_seq: u64,
     pub ocr_engines: Vec<OcrEngineItem>,
@@ -1111,6 +1123,7 @@ impl SlexAppState {
 
             ocr_lang_idx,
             ocr_mode,
+            ocr_translation_provider_id: None,
             ocr_dropdown: None,
             ocr_submit_seq: 0,
             ocr_engines,
@@ -1203,6 +1216,7 @@ impl SlexAppState {
         self.translation_phase = TranslationPhase::Completed;
         self.ocr_engines = demo_ocr_engines();
         self.active_ocr_engine_idx = 0;
+        self.ocr_translation_provider_id = Some("deepl".into());
         self.ocr_session = OcrSession {
             image_size: Some((842, 236)),
             ..OcrSession::default()
@@ -1344,14 +1358,140 @@ impl SlexAppState {
         self.ocr_engines.get(self.active_ocr_engine_idx)
     }
 
+    /// Returns `(provider_id, provider_name)` choices available for OCR translation output.
+    #[must_use]
+    pub fn ocr_translation_provider_options(&self) -> Vec<(String, String)> {
+        let mut options: Vec<(String, String)> = self
+            .enabled_providers()
+            .into_iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        if let Some(engine) = self.active_ocr_engine() {
+            for tr in &engine.translations {
+                if !options.iter().any(|(id, _)| id == &tr.provider_id) {
+                    let name = if tr.provider_name.is_empty() {
+                        tr.provider_id.clone()
+                    } else {
+                        tr.provider_name.clone()
+                    };
+                    options.push((tr.provider_id.clone(), name));
+                }
+            }
+        }
+        options
+    }
+
+    #[must_use]
+    pub fn active_ocr_translation_provider_id(&self) -> Option<String> {
+        let options = self.ocr_translation_provider_options();
+        if options.is_empty() {
+            return self
+                .ocr_translation_provider_id
+                .clone()
+                .or_else(|| self.ocr_session.translation_provider_id.clone())
+                .or_else(|| self.active_provider_id.clone());
+        }
+        let has = |id: &str| options.iter().any(|(opt_id, _)| opt_id == id);
+        if let Some(id) = self.ocr_translation_provider_id.as_deref()
+            && has(id)
+        {
+            return Some(id.to_string());
+        }
+        if let Some(id) = self.ocr_session.translation_provider_id.as_deref()
+            && has(id)
+        {
+            return Some(id.to_string());
+        }
+        if let Some(id) = self.active_provider_id.as_deref()
+            && has(id)
+        {
+            return Some(id.to_string());
+        }
+        options.first().map(|(id, _)| id.clone())
+    }
+
+    fn active_ocr_translation_entry<'a>(
+        &self,
+        engine: &'a OcrEngineItem,
+    ) -> Option<&'a OcrTranslationResult> {
+        let active_id = self.active_ocr_translation_provider_id()?;
+        engine
+            .translations
+            .iter()
+            .find(|tr| tr.provider_id == active_id)
+    }
+
+    pub fn select_ocr_translation_provider(&mut self, idx: usize) {
+        let options = self.ocr_translation_provider_options();
+        if let Some((id, _)) = options.get(idx) {
+            self.select_ocr_translation_provider_by_id(id);
+        } else {
+            self.ocr_dropdown = None;
+        }
+    }
+
+    pub fn select_ocr_translation_provider_by_id(&mut self, id: &str) {
+        self.ocr_translation_provider_id = Some(id.to_string());
+        self.ocr_session.translation_provider_id = Some(id.to_string());
+        self.ocr_dropdown = None;
+        if let Some(eng) = self.ocr_engines.get_mut(self.active_ocr_engine_idx)
+            && !eng.translations.is_empty()
+        {
+            eng.translated_text = eng
+                .translations
+                .iter()
+                .find(|tr| tr.provider_id == id)
+                .map_or_else(String::new, |tr| tr.text.clone());
+        }
+    }
+
     pub fn current_ocr_display_text(&self) -> &str {
         let Some(engine) = self.active_ocr_engine() else {
             return "";
         };
         match self.ocr_mode {
             OcrOutputMode::Original => &engine.recognized_text,
-            OcrOutputMode::Translated => &engine.translated_text,
+            OcrOutputMode::Translated => {
+                if engine.translations.is_empty() {
+                    &engine.translated_text
+                } else {
+                    self.active_ocr_translation_entry(engine)
+                        .map_or("", |tr| tr.text.as_str())
+                }
+            }
         }
+    }
+
+    /// Returns the error relevant to the currently visible OCR output view.
+    /// OCR recognition errors apply to both Original and Translated views;
+    /// translation provider errors only apply to the Translated view for that provider.
+    #[must_use]
+    pub fn current_ocr_display_error(&self) -> Option<&str> {
+        if let Some(err) = self.ocr_session.error.as_deref() {
+            return Some(err);
+        }
+        if self.ocr_mode == OcrOutputMode::Translated {
+            return self
+                .active_ocr_engine()
+                .and_then(|e| self.active_ocr_translation_entry(e))
+                .and_then(|tr| tr.error.as_deref());
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn is_active_ocr_translation_streaming(&self) -> bool {
+        if !self.ocr_session.running {
+            return false;
+        }
+        let Some(engine) = self.active_ocr_engine() else {
+            return false;
+        };
+        if engine.translations.is_empty() {
+            return true;
+        }
+        self.active_ocr_translation_entry(engine)
+            .is_none_or(|tr| tr.streaming)
     }
 
     pub fn select_provider_by_id(&mut self, id: &str) {
@@ -1624,6 +1764,7 @@ impl SlexAppState {
             && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == target_id)
         {
             eng.translated_text.clear();
+            eng.translations.clear();
         }
     }
 
@@ -1829,7 +1970,9 @@ impl SlexAppState {
     }
 
     pub fn trigger_copy_ocr(&mut self) {
-        if self.ocr_session.running || self.ocr_session.error.is_some() {
+        if self.current_ocr_display_error().is_some()
+            || (self.ocr_session.running && self.ocr_mode == OcrOutputMode::Translated)
+        {
             self.ocr_copied_feedback = false;
             self.ocr_notice = Some("当前没有可复制的 OCR 结果".into());
             return;
@@ -2175,6 +2318,7 @@ impl SlexAppState {
         {
             eng.recognized_text.clear();
             eng.translated_text.clear();
+            eng.translations.clear();
             eng.recognized_for_image_seq = None;
             eng.error = None;
         }
@@ -2228,6 +2372,7 @@ impl SlexAppState {
         for eng in &mut self.ocr_engines {
             eng.recognized_text.clear();
             eng.translated_text.clear();
+            eng.translations.clear();
             eng.recognized_for_image_seq = None;
             eng.error = None;
         }
@@ -2403,6 +2548,13 @@ impl SlexAppState {
         {
             self.active_provider_id = first_enabled_provider_id(&self.providers);
         }
+        if !self
+            .ocr_translation_provider_id
+            .as_ref()
+            .is_some_and(|id| self.providers.iter().any(|p| p.id == *id && p.enabled))
+        {
+            self.ocr_translation_provider_id = None;
+        }
 
         let prev_active_ocr_id = self.active_ocr_engine().map(|e| e.id.clone());
         let prev_ocr_engines = std::mem::take(&mut self.ocr_engines);
@@ -2411,6 +2563,7 @@ impl SlexAppState {
             if let Some(old) = prev_ocr_engines.iter().find(|e| e.id == item.id) {
                 item.recognized_text.clone_from(&old.recognized_text);
                 item.translated_text.clone_from(&old.translated_text);
+                item.translations.clone_from(&old.translations);
                 item.recognized_for_image_seq = old.recognized_for_image_seq;
                 item.error.clone_from(&old.error);
             }
@@ -3188,16 +3341,33 @@ impl SlexAppState {
                         return false;
                     }
                     let chosen_id = self
-                        .active_provider_id
+                        .ocr_translation_provider_id
                         .as_ref()
                         .filter(|id| providers.iter().any(|d| d.id == **id))
                         .cloned()
+                        .or_else(|| {
+                            self.active_provider_id
+                                .as_ref()
+                                .filter(|id| providers.iter().any(|d| d.id == **id))
+                                .cloned()
+                        })
                         .or_else(|| providers.first().map(|d| d.id.clone()));
                     self.ocr_session.translation_provider_id = chosen_id;
                     if let Some(tid) = self.ocr_session.target_engine_id.as_deref()
                         && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == tid)
                     {
                         eng.translated_text.clear();
+                        eng.translations = providers
+                            .iter()
+                            .map(|d| OcrTranslationResult {
+                                provider_id: d.id.clone(),
+                                provider_name: d.name.clone(),
+                                text: String::new(),
+                                error: None,
+                                streaming: true,
+                                completed: false,
+                            })
+                            .collect();
                     }
                     return true;
                 }
@@ -3278,19 +3448,47 @@ impl SlexAppState {
                 ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
-                    return self.ocr_session.translation_provider_id.as_deref()
-                        == Some(provider_id.as_str())
-                        && self.ocr_session.target_engine_id.as_deref().is_some_and(
-                            |tid| {
-                                self.ocr_engines
-                                    .iter_mut()
-                                    .find(|e| e.id == tid)
-                                    .is_some_and(|eng| {
+                    let active_pid = self.active_ocr_translation_provider_id();
+                    let is_active = active_pid.as_deref() == Some(provider_id.as_str());
+                    let fallback_name = self
+                        .providers
+                        .iter()
+                        .find(|p| p.id == provider_id)
+                        .map_or_else(|| provider_id.clone(), |p| p.name.clone());
+                    let updated = self
+                        .ocr_session
+                        .target_engine_id
+                        .as_deref()
+                        .is_some_and(|tid| {
+                            self.ocr_engines
+                                .iter_mut()
+                                .find(|e| e.id == tid)
+                                .is_some_and(|eng| {
+                                    if let Some(tr) = eng
+                                        .translations
+                                        .iter_mut()
+                                        .find(|t| t.provider_id == provider_id)
+                                    {
+                                        tr.text.push_str(&delta);
+                                        tr.streaming = true;
+                                        tr.error = None;
+                                    } else {
+                                        eng.translations.push(OcrTranslationResult {
+                                            provider_id: provider_id.clone(),
+                                            provider_name: fallback_name,
+                                            text: delta.clone(),
+                                            error: None,
+                                            streaming: true,
+                                            completed: false,
+                                        });
+                                    }
+                                    if is_active {
                                         eng.translated_text.push_str(&delta);
-                                        true
-                                    })
-                            },
-                        );
+                                    }
+                                    true
+                                })
+                        });
+                    return updated && is_active;
                 }
                 if self.active_request_id == Some(request_id) {
                     return self
@@ -3312,19 +3510,47 @@ impl SlexAppState {
                 ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
-                    return self.ocr_session.translation_provider_id.as_deref()
-                        == Some(provider_id.as_str())
-                        && self.ocr_session.target_engine_id.as_deref().is_some_and(
-                            |tid| {
-                                self.ocr_engines
-                                    .iter_mut()
-                                    .find(|e| e.id == tid)
-                                    .is_some_and(|eng| {
+                    let active_pid = self.active_ocr_translation_provider_id();
+                    let is_active = active_pid.as_deref() == Some(provider_id.as_str());
+                    let fallback_name = self
+                        .providers
+                        .iter()
+                        .find(|p| p.id == provider_id)
+                        .map_or_else(|| provider_id.clone(), |p| p.name.clone());
+                    return self
+                        .ocr_session
+                        .target_engine_id
+                        .as_deref()
+                        .is_some_and(|tid| {
+                            self.ocr_engines
+                                .iter_mut()
+                                .find(|e| e.id == tid)
+                                .is_some_and(|eng| {
+                                    if let Some(tr) = eng
+                                        .translations
+                                        .iter_mut()
+                                        .find(|t| t.provider_id == provider_id)
+                                    {
+                                        tr.text.clone_from(&full_text);
+                                        tr.streaming = false;
+                                        tr.completed = true;
+                                        tr.error = None;
+                                    } else {
+                                        eng.translations.push(OcrTranslationResult {
+                                            provider_id: provider_id.clone(),
+                                            provider_name: fallback_name,
+                                            text: full_text.clone(),
+                                            error: None,
+                                            streaming: false,
+                                            completed: true,
+                                        });
+                                    }
+                                    if is_active {
                                         eng.translated_text = full_text;
-                                        true
-                                    })
-                            },
-                        );
+                                    }
+                                    true
+                                })
+                        });
                 }
                 if self.active_request_id == Some(request_id) {
                     return self
@@ -3349,13 +3575,47 @@ impl SlexAppState {
                 ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
-                    if self.ocr_session.translation_provider_id.as_deref()
-                        == Some(provider_id.as_str())
-                    {
-                        self.ocr_session.error = Some(format!("OCR 译文失败：{error}"));
-                        return true;
-                    }
-                    return false;
+                    let active_pid = self.active_ocr_translation_provider_id();
+                    let is_active = active_pid.as_deref() == Some(provider_id.as_str());
+                    let fallback_name = self
+                        .providers
+                        .iter()
+                        .find(|p| p.id == provider_id)
+                        .map_or_else(|| provider_id.clone(), |p| p.name.clone());
+                    let formatted_err = format!("OCR 译文失败：{error}");
+                    return self
+                        .ocr_session
+                        .target_engine_id
+                        .as_deref()
+                        .is_some_and(|tid| {
+                            self.ocr_engines
+                                .iter_mut()
+                                .find(|e| e.id == tid)
+                                .is_some_and(|eng| {
+                                    if let Some(tr) = eng
+                                        .translations
+                                        .iter_mut()
+                                        .find(|t| t.provider_id == provider_id)
+                                    {
+                                        tr.streaming = false;
+                                        tr.completed = false;
+                                        tr.error = Some(formatted_err);
+                                    } else {
+                                        eng.translations.push(OcrTranslationResult {
+                                            provider_id: provider_id.clone(),
+                                            provider_name: fallback_name,
+                                            text: String::new(),
+                                            error: Some(formatted_err),
+                                            streaming: false,
+                                            completed: false,
+                                        });
+                                    }
+                                    if is_active {
+                                        eng.translated_text.clear();
+                                    }
+                                    true
+                                })
+                        });
                 }
                 if self.active_request_id == Some(request_id)
                     && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
@@ -3371,6 +3631,13 @@ impl SlexAppState {
             BackendEvent::TranslationFinished { request_id } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
                     self.ocr_session.running = false;
+                    if let Some(tid) = self.ocr_session.target_engine_id.as_deref()
+                        && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == tid)
+                    {
+                        for tr in &mut eng.translations {
+                            tr.streaming = false;
+                        }
+                    }
                     return true;
                 }
                 if self.active_request_id != Some(request_id) {
@@ -4024,6 +4291,7 @@ fn production_ocr_engines_from_config(engines: &[OcrEngineConfig]) -> Vec<OcrEng
                 group,
                 recognized_text: String::new(),
                 translated_text: String::new(),
+                translations: Vec::new(),
                 recognized_for_image_seq: None,
                 error: None,
             }
@@ -4155,6 +4423,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Local,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4164,6 +4433,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Local,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4173,6 +4443,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Local,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4182,6 +4453,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Local,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4191,6 +4463,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Vlm,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4200,6 +4473,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Vlm,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4209,6 +4483,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Vlm,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },
@@ -4218,6 +4493,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             group: OcrGroup::Vlm,
             recognized_text: original.into(),
             translated_text: translated.into(),
+            translations: Vec::new(),
             recognized_for_image_seq: Some(0),
             error: None,
         },

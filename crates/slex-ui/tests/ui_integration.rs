@@ -1569,15 +1569,13 @@ fn ocr_footer_houses_result_controls_and_lang_dropdown_opens_upward() {
         let lang = rt.find("ocr-lang-select").expect("lang select");
         let orig = rt.find("ocr-mode-original").expect("original tab");
         let trans = rt.find("ocr-mode-translated").expect("translated tab");
-        let send = rt
-            .find("ocr-send-to-translator")
-            .expect("send to translator");
+        let provider = rt.find("ocr-provider-select").expect("provider select");
         let copy = rt.find("ocr-copy").expect("copy button");
         let more = rt.find("ocr-more-engines").expect("more engines");
 
         // All moved controls sit in the bottom footer row, well below the right pane center
         // and aligned on the same horizontal centerline as the engine tabs.
-        for pt in [lang, orig, trans, send, copy, more] {
+        for pt in [lang, orig, trans, provider, copy, more] {
             assert!(
                 pt.1 > right_pane.1 && (pt.1 - engine_tabs.1).abs() <= 4.0,
                 "control should align in bottom footer (size={size:?}): {pt:?} vs engine_tabs={engine_tabs:?}"
@@ -1592,8 +1590,8 @@ fn ocr_footer_houses_result_controls_and_lang_dropdown_opens_upward() {
         assert!(engine_tabs.0 < lang.0);
         assert!(lang.0 < orig.0);
         assert!(orig.0 < trans.0);
-        assert!(trans.0 < send.0);
-        assert!(send.0 < copy.0);
+        assert!(trans.0 < provider.0);
+        assert!(provider.0 < copy.0);
         assert!(copy.0 < more.0);
 
         // Opening language dropdown anchors upward above the footer trigger.
@@ -1606,6 +1604,23 @@ fn ocr_footer_houses_result_controls_and_lang_dropdown_opens_upward() {
         assert!(
             menu.1 > 0.0 && menu.1 < size.1,
             "lang menu must remain inside window: {menu:?}"
+        );
+
+        // Close language dropdown before opening translation provider dropdown.
+        tap_key(&mut rt, "ocr-lang-select");
+
+        // Opening translation provider dropdown also anchors upward above the footer trigger.
+        tap_key(&mut rt, "ocr-provider-select");
+        let prov_menu = rt
+            .find("ocr-provider-select-menu")
+            .expect("provider dropdown menu");
+        assert!(
+            prov_menu.1 < provider.1,
+            "provider menu must open upward above footer trigger: menu={prov_menu:?}, trigger={provider:?}"
+        );
+        assert!(
+            prov_menu.1 > 0.0 && prov_menu.1 < size.1,
+            "provider menu must remain inside window: {prov_menu:?}"
         );
     }
 }
@@ -2319,4 +2334,211 @@ fn quick_translator_and_ocr_selections_persist_across_restart() {
     let after_swap = SlexAppState::from_config_and_platform(path, mock.into_services());
     assert_eq!(after_swap.source_lang, Language::Ja);
     assert_eq!(after_swap.target_lang, Language::En);
+}
+
+#[test]
+fn ocr_translation_failure_preserves_original_and_supports_provider_switching() {
+    let path = temp_config_path("ocr-translation-isolation");
+    let cfg = AppConfig {
+        translators: vec![
+            slex_core::config::TranslatorConfig {
+                id: "google".into(),
+                name: "Google 翻译".into(),
+                enabled: true,
+                kind: slex_core::config::TranslatorKind::Mock {
+                    latency_ms: 1,
+                    chunk_delay_ms: 1,
+                    simulate_error: None,
+                },
+            },
+            slex_core::config::TranslatorConfig {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                enabled: true,
+                kind: slex_core::config::TranslatorKind::Mock {
+                    latency_ms: 1,
+                    chunk_delay_ms: 1,
+                    simulate_error: None,
+                },
+            },
+        ],
+        ocr: slex_core::config::OcrConfig {
+            default_mode: OcrMode::TranslateAndShow,
+            output_view: slex_core::config::OcrOutputView::Original,
+            engines: vec![slex_core::config::OcrEngineConfig {
+                id: "vlm_ocr".into(),
+                name: "VLM OCR".into(),
+                enabled: true,
+                kind: slex_core::config::OcrBackendConfig::Mock {
+                    fixed_text: "Recognized OCR text".into(),
+                },
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = slex_platform::MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path, mock.clone().into_services());
+    st.active_provider_id = Some("google".into());
+    st.ocr_submit_seq = 1;
+    st.ocr_session.running = true;
+    st.ocr_session.request_id = Some(RequestId(100));
+    st.ocr_session.target_engine_id = Some("vlm_ocr".into());
+
+    // 1. OCR succeeds and translation starts for both google and openai.
+    assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+        request_id: RequestId(100),
+        client_seq: 1,
+        engine_id: "vlm_ocr".into(),
+        text: "Recognized OCR text".into(),
+        latency_ms: 12,
+        mode: OcrMode::TranslateAndShow,
+    }));
+    assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
+        request_id: RequestId(100),
+        client_seq: 1,
+        slot: OperationSlot::Ocr,
+        raw_text: "Recognized OCR text".into(),
+        cleaned_text: "Recognized OCR text".into(),
+        source_lang: Language::Auto,
+        target_lang: Language::ZhCn,
+        trigger: TriggerSource::OcrCapture,
+        providers: vec![
+            ProviderDescriptor {
+                id: "google".into(),
+                name: "Google 翻译".into(),
+                supports_streaming: false,
+            },
+            ProviderDescriptor {
+                id: "openai".into(),
+                name: "OpenAI".into(),
+                supports_streaming: true,
+            },
+        ],
+    }));
+
+    // 2. Primary provider (google) fails with HTTP 500 while secondary (openai) succeeds.
+    assert!(st.apply_backend_event(BackendEvent::ProviderFailed {
+        request_id: RequestId(100),
+        provider_id: "google".into(),
+        attempt_id: AttemptId(1),
+        error: "http status 500: server error".into(),
+    }));
+    assert!(st.apply_backend_event(BackendEvent::ProviderCompleted {
+        request_id: RequestId(100),
+        provider_id: "openai".into(),
+        attempt_id: AttemptId(1),
+        full_text: "OpenAI 译文结果".into(),
+        latency_ms: 42,
+    }));
+    assert!(st.apply_backend_event(BackendEvent::TranslationFinished {
+        request_id: RequestId(100),
+    }));
+
+    // 3. Original view MUST remain intact, error-free, renderable, and copyable.
+    assert!(
+        st.ocr_session.error.is_none(),
+        "translation failure must not populate OCR-level session error"
+    );
+    assert_eq!(st.ocr_mode, state::OcrOutputMode::Original);
+    assert_eq!(st.current_ocr_display_error(), None);
+    assert_eq!(st.current_ocr_display_text(), "Recognized OCR text");
+    st.trigger_copy_ocr();
+    assert_eq!(
+        mock.read_text().unwrap().as_deref(),
+        Some("Recognized OCR text")
+    );
+
+    // 4. Translated view shows google's error when google is selected, and blocks copying.
+    st.set_ocr_output_mode(state::OcrOutputMode::Translated);
+    assert!(
+        st.current_ocr_display_error()
+            .is_some_and(|e| e.contains("http status 500")),
+        "failed provider must surface error in Translated view"
+    );
+    st.trigger_copy_ocr();
+    assert!(!st.ocr_copied_feedback);
+
+    // 5. Switching translation provider via the UI dropdown reveals OpenAI's cached translation.
+    let env = rune::Env {
+        scale: 1.0,
+        system_dark: true,
+    };
+    let mut rt = Runtime::new(st, windows::view_ocr_window, windows::OCR_DEFAULT_SIZE, env);
+    rt.frame(0.0);
+    // In Translated mode with failed google, ocr-result-text is replaced by the error box.
+    assert!(rt.find("ocr-result-text").is_none());
+
+    tap_key(&mut rt, "ocr-provider-select");
+    tap_key(&mut rt, "ocr-provider-select-opt-1");
+    assert_eq!(
+        rt.state.active_ocr_translation_provider_id().as_deref(),
+        Some("openai")
+    );
+    assert_eq!(rt.state.current_ocr_display_error(), None);
+    assert_eq!(rt.state.current_ocr_display_text(), "OpenAI 译文结果");
+    assert!(
+        rt.find("ocr-result-text").is_some(),
+        "switching to healthy translation provider must render translated text"
+    );
+
+    rt.state.trigger_copy_ocr();
+    assert_eq!(
+        mock.read_text().unwrap().as_deref(),
+        Some("OpenAI 译文结果")
+    );
+
+    // 6. Selected OCR translation provider sticks for subsequent OCR runs.
+    rt.state.ocr_submit_seq = 2;
+    rt.state.ocr_session.running = true;
+    rt.state.ocr_session.request_id = Some(RequestId(101));
+    rt.state.ocr_session.target_engine_id = Some("vlm_ocr".into());
+    assert!(
+        rt.state
+            .apply_backend_event(BackendEvent::TranslationStarted {
+                request_id: RequestId(101),
+                client_seq: 2,
+                slot: OperationSlot::Ocr,
+                raw_text: "Next".into(),
+                cleaned_text: "Next".into(),
+                source_lang: Language::Auto,
+                target_lang: Language::ZhCn,
+                trigger: TriggerSource::OcrCapture,
+                providers: vec![
+                    ProviderDescriptor {
+                        id: "google".into(),
+                        name: "Google 翻译".into(),
+                        supports_streaming: false,
+                    },
+                    ProviderDescriptor {
+                        id: "openai".into(),
+                        name: "OpenAI".into(),
+                        supports_streaming: true,
+                    },
+                ],
+            })
+    );
+    assert_eq!(
+        rt.state.ocr_session.translation_provider_id.as_deref(),
+        Some("openai"),
+        "next OCR run must keep user's chosen OCR translation provider"
+    );
+
+    // 7. True OCR recognition failure still reports an error in both Original and Translated views.
+    rt.state.ocr_submit_seq = 3;
+    rt.state.ocr_session.running = true;
+    rt.state.ocr_session.request_id = Some(RequestId(102));
+    assert!(rt.state.apply_backend_event(BackendEvent::OcrFailed {
+        request_id: RequestId(102),
+        client_seq: 3,
+        engine_id: "vlm_ocr".into(),
+        error: "VLM timeout".into(),
+    }));
+    rt.state.set_ocr_output_mode(state::OcrOutputMode::Original);
+    assert_eq!(rt.state.current_ocr_display_error(), Some("VLM timeout"));
+    rt.state
+        .set_ocr_output_mode(state::OcrOutputMode::Translated);
+    assert_eq!(rt.state.current_ocr_display_error(), Some("VLM timeout"));
 }
