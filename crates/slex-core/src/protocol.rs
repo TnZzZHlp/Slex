@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::cache::CacheStats;
 use crate::config::AppConfig;
 use crate::text::TextCleanOptions;
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
@@ -10,6 +11,14 @@ use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
 pub enum OperationSlot {
     Translation,
     Ocr,
+}
+
+/// Which cache management operation triggered a response or error event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheOpKind {
+    QueryStats,
+    Clear,
 }
 
 /// Origin of a translation request.
@@ -58,7 +67,12 @@ pub enum BackendCommand {
         language_hint: Option<String>,
         engine_id: Option<String>,
         client_seq: u64,
+        bypass_cache: bool,
     },
+    /// Clear all persisted translation and OCR cache entries.
+    ClearCache,
+    /// Query current cache entry counts and database storage size.
+    QueryCacheStats,
     /// Transactionally validate and hot-reload backend configuration.
     /// On failure, the existing configuration remains active and `ConfigUpdateFailed` is emitted.
     UpdateConfig(Box<AppConfig>),
@@ -107,6 +121,8 @@ pub enum BackendEvent {
         attempt_id: AttemptId,
         full_text: String,
         latency_ms: u64,
+        #[serde(default)]
+        from_cache: bool,
     },
     ProviderFailed {
         request_id: RequestId,
@@ -134,6 +150,8 @@ pub enum BackendEvent {
         text: String,
         latency_ms: u64,
         mode: OcrMode,
+        #[serde(default)]
+        from_cache: bool,
     },
     OcrFailed {
         request_id: RequestId,
@@ -145,6 +163,22 @@ pub enum BackendEvent {
     },
     ConfigUpdated,
     ConfigUpdateFailed {
+        error: String,
+    },
+    CacheStatsUpdated {
+        stats: CacheStats,
+        #[serde(default)]
+        seq: u64,
+    },
+    CacheCleared {
+        stats: CacheStats,
+        #[serde(default)]
+        seq: u64,
+    },
+    CacheError {
+        op: CacheOpKind,
+        #[serde(default)]
+        seq: u64,
         error: String,
     },
 }

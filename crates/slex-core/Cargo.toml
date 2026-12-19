@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+blake3.workspace = true
 futures-util.workspace = true
 png.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -109,6 +109,7 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+            bypass_cache: false,
         })
         .unwrap();
 
@@ -181,6 +182,7 @@ async fn p0_01_ocr_and_manual_translation_run_in_independent_concurrent_slots() 
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -267,6 +269,7 @@ async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -388,6 +391,7 @@ async fn p0_08_drop_is_non_blocking_even_with_slow_native_ocr() {
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -457,6 +461,7 @@ async fn ocr_silent_copy_does_not_trigger_translation() {
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -651,6 +656,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             language_hint: None,
             engine_id: None,
             client_seq: 10,
+                    bypass_cache: false,
         })
         .unwrap();
     handle
@@ -695,6 +701,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             language_hint: None,
             engine_id: None,
             client_seq: 11,
+                    bypass_cache: false,
         })
         .unwrap();
     handle
@@ -770,6 +777,7 @@ async fn multi_ocr_engines_dispatch_by_engine_id_and_default_order() {
             language_hint: None,
             engine_id: None,
             client_seq: 1,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -793,6 +801,7 @@ async fn multi_ocr_engines_dispatch_by_engine_id_and_default_order() {
             language_hint: None,
             engine_id: Some("ocr_second".into()),
             client_seq: 2,
+                    bypass_cache: false,
         })
         .unwrap();
 
@@ -803,6 +812,549 @@ async fn multi_ocr_engines_dispatch_by_engine_id_and_default_order() {
         {
             assert_eq!(engine_id, "ocr_second");
             assert_eq!(text, "from second");
+            break;
+        }
+    }
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn translation_and_ocr_cache_hits_bypass_clear_and_config_toggle() {
+    use slex_core::{CacheOpKind, CacheStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn next_ev(handle: &mut BackendHandle) -> BackendEvent {
+        tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .expect("timed out waiting for BackendEvent")
+            .expect("backend event stream closed unexpectedly")
+    }
+
+    async fn sync_stats(handle: &mut BackendHandle) -> slex_core::CacheStats {
+        handle.send(BackendCommand::QueryCacheStats).unwrap();
+        loop {
+            match next_ev(handle).await {
+                BackendEvent::CacheStatsUpdated { stats, .. } => return stats,
+                BackendEvent::CacheError { error, .. } => {
+                    panic!("unexpected CacheError: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct CountingOcr {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl slex_core::OcrEngine for CountingOcr {
+        fn id(&self) -> &'static str {
+            "system_native"
+        }
+
+        fn name(&self) -> &'static str {
+            "Counting OCR"
+        }
+
+        async fn recognize(
+            &self,
+            _image: &slex_core::ImageData,
+            _language_hint: Option<&str>,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> slex_core::CoreResult<slex_core::OcrResult> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(slex_core::OcrResult {
+                text: format!("OCR pass #{n}"),
+                blocks: Vec::new(),
+                detected_language: Some("en".into()),
+                latency_ms: 5,
+            })
+        }
+    }
+
+    let ocr_calls = Arc::new(AtomicUsize::new(0));
+    let counting_ocr: Arc<dyn slex_core::OcrEngine> = Arc::new(CountingOcr {
+        calls: Arc::clone(&ocr_calls),
+    });
+    let cache = Arc::new(CacheStore::open_in_memory().unwrap());
+
+    let mut cfg = test_config();
+    cfg.cache.enabled = true;
+    cfg.cache.ttl_hours = 168;
+    cfg.translators = vec![TranslatorConfig {
+        id: "mock_fast".into(),
+        name: "Fast".into(),
+        enabled: true,
+        kind: TranslatorKind::Mock {
+            latency_ms: 5,
+            chunk_delay_ms: 0,
+            simulate_error: None,
+        },
+    }];
+
+    let mut handle =
+        BackendHandle::spawn_with_cache_store(cfg.clone(), Some(counting_ocr), Some(cache), None)
+            .unwrap();
+
+    // 1. First translation misses cache and enqueues ordered SQLite write.
+    handle
+        .send(BackendCommand::Translate {
+            text: "Hello cache".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+            client_seq: 1,
+        })
+        .unwrap();
+    let mut first_req_id = None;
+    let mut first_from_cache = None;
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::ProviderCompleted {
+                request_id,
+                from_cache,
+                ..
+            } => {
+                first_req_id = Some(request_id);
+                first_from_cache = Some(from_cache);
+            }
+            BackendEvent::TranslationFinished { .. } => break,
+            BackendEvent::ProviderFailed { error, .. } => panic!("unexpected failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(first_from_cache, Some(false));
+
+    // 2. RetryProvider MUST bypass cache (from_cache == false).
+    handle
+        .send(BackendCommand::RetryProvider {
+            request_id: first_req_id.unwrap(),
+            provider_id: "mock_fast".into(),
+        })
+        .unwrap();
+    let mut retry_from_cache = None;
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::ProviderCompleted { from_cache, .. } => {
+                retry_from_cache = Some(from_cache);
+            }
+            BackendEvent::TranslationFinished { .. } => break,
+            BackendEvent::ProviderFailed { error, .. } => panic!("unexpected failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(retry_from_cache, Some(false));
+
+    // 3. Second identical translation immediately after retry MUST hit cache via ordered read queue.
+    handle
+        .send(BackendCommand::Translate {
+            text: "Hello cache".into(),
+            source: Language::En,
+            target: Language::ZhCn,
+            trigger: TriggerSource::ManualInput,
+            clean_options: None,
+            client_seq: 2,
+        })
+        .unwrap();
+    let mut second_from_cache = None;
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::ProviderCompleted { from_cache, .. } => {
+                second_from_cache = Some(from_cache);
+            }
+            BackendEvent::TranslationFinished { .. } => break,
+            BackendEvent::ProviderFailed { error, .. } => panic!("unexpected failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(second_from_cache, Some(true));
+
+    // 4. First OCR misses cache; second identical image hits cache without invoking engine.
+    let img = slex_core::ImageData::new_rgba(2, 2, vec![42; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 10,
+            bypass_cache: false,
+        })
+        .unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "OCR pass #1");
+                assert!(!from_cache);
+                break;
+            }
+            BackendEvent::OcrFailed { error, .. } => panic!("unexpected OCR failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+
+    // Immediately re-running OCR without an intermediate stats sync MUST still see the ordered write.
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 11,
+            bypass_cache: false,
+        })
+        .unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "OCR pass #1");
+                assert!(from_cache);
+                break;
+            }
+            BackendEvent::OcrFailed { error, .. } => panic!("unexpected OCR failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+
+    // 5. RunOcr with bypass_cache = true invokes OCR engine again and overwrites cached text.
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 12,
+            bypass_cache: true,
+        })
+        .unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "OCR pass #2");
+                assert!(!from_cache);
+                break;
+            }
+            BackendEvent::OcrFailed { error, .. } => panic!("unexpected OCR failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 2);
+
+    // Subsequent normal RunOcr immediately sees updated cached text ("OCR pass #2") without extra sync.
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img.clone(),
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 13,
+            bypass_cache: false,
+        })
+        .unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "OCR pass #2");
+                assert!(from_cache);
+                break;
+            }
+            BackendEvent::OcrFailed { error, .. } => panic!("unexpected OCR failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 2);
+
+    // 6. QueryCacheStats & ClearCache work in strict FIFO order.
+    let before_clear = sync_stats(&mut handle).await;
+    assert_eq!(before_clear.translation_entries, 1);
+    assert_eq!(before_clear.ocr_entries, 1);
+
+    handle.send(BackendCommand::ClearCache).unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::CacheCleared { stats, seq } => {
+                assert!(seq > 0);
+                assert_eq!(stats.translation_entries, 0);
+                assert_eq!(stats.ocr_entries, 0);
+                break;
+            }
+            BackendEvent::CacheError { error, .. } => panic!("unexpected clear error: {error}"),
+            _ => {}
+        }
+    }
+
+    // 7. Disabling cache via UpdateConfig prevents caching.
+    cfg.cache.enabled = false;
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(cfg)))
+        .unwrap();
+    loop {
+        if matches!(next_ev(&mut handle).await, BackendEvent::ConfigUpdated) {
+            break;
+        }
+    }
+
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 14,
+            bypass_cache: false,
+        })
+        .unwrap();
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "OCR pass #3");
+                assert!(!from_cache);
+                break;
+            }
+            BackendEvent::OcrFailed { error, .. } => panic!("unexpected OCR failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(ocr_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(sync_stats(&mut handle).await.ocr_entries, 0);
+
+    // 8. Verify ClearCache / QueryCacheStats fail honestly when cache DB failed to open.
+    let bad_path = std::env::temp_dir().join(format!(
+        "slex-corrupt-cache-{}.db",
+        std::process::id()
+    ));
+    std::fs::write(&bad_path, b"not a valid sqlite database file").unwrap();
+    let mut degraded = BackendHandle::spawn_with_cache(
+        test_config(),
+        None,
+        Some(bad_path.clone()),
+        None,
+    )
+    .unwrap();
+    degraded.send(BackendCommand::ClearCache).unwrap();
+    match next_ev(&mut degraded).await {
+        BackendEvent::CacheError { op, seq, error } => {
+            assert_eq!(op, CacheOpKind::Clear);
+            assert!(seq > 0);
+            assert!(error.contains("不可用"));
+        }
+        other => panic!("expected CacheError on degraded DB ClearCache, got {other:?}"),
+    }
+    degraded.send(BackendCommand::QueryCacheStats).unwrap();
+    match next_ev(&mut degraded).await {
+        BackendEvent::CacheError { op, .. } => {
+            assert_eq!(op, CacheOpKind::QueryStats);
+        }
+        other => panic!("expected CacheError on degraded DB QueryCacheStats, got {other:?}"),
+    }
+    assert!(degraded.shutdown_and_wait(Duration::from_secs(2)));
+    let _ = std::fs::remove_file(&bad_path);
+
+    assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
+}
+
+#[tokio::test]
+async fn cache_clear_barrier_blocks_inflight_ocr_from_repopulating_cleared_db() {
+    use slex_core::CacheStore;
+
+    struct DelayedOcr;
+
+    #[async_trait::async_trait]
+    impl slex_core::OcrEngine for DelayedOcr {
+        fn id(&self) -> &'static str {
+            "system_native"
+        }
+
+        fn name(&self) -> &'static str {
+            "Delayed OCR"
+        }
+
+        async fn recognize(
+            &self,
+            _image: &slex_core::ImageData,
+            _language_hint: Option<&str>,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> slex_core::CoreResult<slex_core::OcrResult> {
+            tokio::select! {
+                () = cancel.cancelled() => Err(slex_core::CoreError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(80)) => Ok(slex_core::OcrResult {
+                    text: "Sensitive OCR text".into(),
+                    blocks: Vec::new(),
+                    detected_language: Some("en".into()),
+                    latency_ms: 80,
+                }),
+            }
+        }
+    }
+
+    let cache = Arc::new(CacheStore::open_in_memory().unwrap());
+    let ocr: Arc<dyn slex_core::OcrEngine> = Arc::new(DelayedOcr);
+    let mut cfg = test_config();
+    cfg.cache.enabled = true;
+
+    let mut handle =
+        BackendHandle::spawn_with_cache_store(cfg, Some(ocr), Some(cache), None).unwrap();
+
+    let img = slex_core::ImageData::new_rgba(2, 2, vec![99; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img,
+            crop: None,
+            mode: OcrMode::TranslateAndShow,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 1,
+            bypass_cache: false,
+        })
+        .unwrap();
+
+    // Wait for OcrStarted, then immediately ClearCache while OCR is still in flight.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(ev, BackendEvent::OcrStarted { .. }) {
+            break;
+        }
+    }
+    handle.send(BackendCommand::ClearCache).unwrap();
+
+    let mut saw_cleared = false;
+    let mut saw_ocr_completed = false;
+    let mut saw_translation_finished = false;
+    while !saw_cleared || !saw_ocr_completed || !saw_translation_finished {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            BackendEvent::CacheCleared { .. } => saw_cleared = true,
+            BackendEvent::OcrCompleted {
+                text, from_cache, ..
+            } => {
+                assert_eq!(text, "Sensitive OCR text");
+                assert!(!from_cache);
+                saw_ocr_completed = true;
+            }
+            BackendEvent::TranslationFinished { .. } => saw_translation_finished = true,
+            _ => {}
+        }
+    }
+
+    // Because ClearCache advanced cache_generation, NEITHER the in-flight OCR NOR its chained
+    // auto-translation may write back to the cleared database!
+    handle.send(BackendCommand::QueryCacheStats).unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if let BackendEvent::CacheStatsUpdated { stats, .. } = ev {
+            assert_eq!(
+                stats.ocr_entries, 0,
+                "in-flight OCR started before ClearCache must not repopulate cleared cache"
+            );
+            assert_eq!(
+                stats.translation_entries, 0,
+                "chained translation from pre-ClearCache OCR must not repopulate cleared cache"
+            );
+            break;
+        }
+    }
+
+    // Reverse transition test: OCR started while cache is DISABLED must NOT persist its chained
+    // translation even if cache is re-ENABLED while OCR is still in flight.
+    let mut disabled_cfg = test_config();
+    disabled_cfg.cache.enabled = false;
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(disabled_cfg.clone())))
+        .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(ev, BackendEvent::ConfigUpdated) {
+            break;
+        }
+    }
+
+    let img2 = slex_core::ImageData::new_rgba(2, 2, vec![77; 16]).unwrap();
+    handle
+        .send(BackendCommand::RunOcr {
+            image: img2,
+            crop: None,
+            mode: OcrMode::TranslateAndShow,
+            language_hint: None,
+            engine_id: None,
+            client_seq: 2,
+            bypass_cache: false,
+        })
+        .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(ev, BackendEvent::OcrStarted { .. }) {
+            break;
+        }
+    }
+
+    // Re-enable cache while OCR is still in flight.
+    let mut enabled_cfg = disabled_cfg;
+    enabled_cfg.cache.enabled = true;
+    handle
+        .send(BackendCommand::UpdateConfig(Box::new(enabled_cfg)))
+        .unwrap();
+
+    let mut saw_cfg = false;
+    let mut saw_trans_done = false;
+    while !saw_cfg || !saw_trans_done {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            BackendEvent::ConfigUpdated => saw_cfg = true,
+            BackendEvent::TranslationFinished { .. } => saw_trans_done = true,
+            _ => {}
+        }
+    }
+
+    handle.send(BackendCommand::QueryCacheStats).unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), handle.recv_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if let BackendEvent::CacheStatsUpdated { stats, .. } = ev {
+            assert_eq!(stats.ocr_entries, 0);
+            assert_eq!(
+                stats.translation_entries, 0,
+                "OCR started while cache was disabled must not persist chained translation after re-enable"
+            );
             break;
         }
     }

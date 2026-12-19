@@ -1,16 +1,18 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::cache::CacheStore;
 use crate::config::AppConfig;
 use crate::error::{CoreError, CoreResult};
 use crate::ocr::OcrEngine;
 use crate::protocol::{BackendCommand, BackendEvent};
-use crate::scheduler::{EventQueue, InternalEvent, Scheduler, WakeCallback};
+use crate::scheduler::{CacheBackend, EventQueue, InternalEvent, Scheduler, WakeCallback};
 
 const CMD_CHANNEL_CAPACITY: usize = 256;
 const INTERNAL_CHANNEL_CAPACITY: usize = 2048;
@@ -29,10 +31,57 @@ pub struct BackendHandle {
 }
 
 impl BackendHandle {
-    /// Spawns the dedicated `slex-backend` async worker thread.
+    /// Spawns the dedicated `slex-backend` async worker thread without a persistent disk cache.
     pub fn spawn(
         config: AppConfig,
         system_ocr: Option<Arc<dyn OcrEngine>>,
+        wake: Option<WakeCallback>,
+    ) -> CoreResult<Self> {
+        Self::spawn_with_cache(config, system_ocr, None, wake)
+    }
+
+    /// Spawns the dedicated `slex-backend` async worker thread with an optional SQLite cache path.
+    ///
+    /// The database is opened inside the background worker thread so the UI thread never performs
+    /// blocking disk I/O. If opening the cache database fails, a warning is logged and the backend
+    /// degrades cleanly to running without cache rather than failing startup.
+    pub fn spawn_with_cache(
+        config: AppConfig,
+        system_ocr: Option<Arc<dyn OcrEngine>>,
+        cache_path: Option<PathBuf>,
+        wake: Option<WakeCallback>,
+    ) -> CoreResult<Self> {
+        Self::spawn_inner(config, system_ocr, cache_path, None, None, wake)
+    }
+
+    /// Spawns the dedicated `slex-backend` async worker thread with an injected `CacheStore`.
+    pub fn spawn_with_cache_store(
+        config: AppConfig,
+        system_ocr: Option<Arc<dyn OcrEngine>>,
+        cache: Option<Arc<CacheStore>>,
+        wake: Option<WakeCallback>,
+    ) -> CoreResult<Self> {
+        Self::spawn_inner(config, system_ocr, None, cache, None, wake)
+    }
+
+    /// Spawns the dedicated `slex-backend` async worker thread with cache explicitly marked
+    /// unavailable (e.g. when `config.toml` failed to load and we must fail closed without
+    /// faking `CacheCleared` or writing sensitive text to disk).
+    pub fn spawn_with_cache_unavailable(
+        config: AppConfig,
+        system_ocr: Option<Arc<dyn OcrEngine>>,
+        reason: String,
+        wake: Option<WakeCallback>,
+    ) -> CoreResult<Self> {
+        Self::spawn_inner(config, system_ocr, None, None, Some(reason), wake)
+    }
+
+    fn spawn_inner(
+        config: AppConfig,
+        system_ocr: Option<Arc<dyn OcrEngine>>,
+        cache_path: Option<PathBuf>,
+        injected_cache: Option<Arc<CacheStore>>,
+        unavailable_reason: Option<String>,
         wake: Option<WakeCallback>,
     ) -> CoreResult<Self> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<BackendCommand>(CMD_CHANNEL_CAPACITY);
@@ -45,6 +94,29 @@ impl BackendHandle {
         let worker = thread::Builder::new()
             .name("slex-backend".into())
             .spawn(move || {
+                let cache = unavailable_reason.map_or_else(
+                    || {
+                        injected_cache.map_or_else(
+                            || {
+                                cache_path.map_or(CacheBackend::Unconfigured, |path| {
+                                    match CacheStore::open(&path) {
+                                        Ok(store) => CacheBackend::Ready(Arc::new(store)),
+                                        Err(err) => {
+                                            warn!(
+                                                path = %path.display(),
+                                                error = %err,
+                                                "failed to open cache database; continuing without cache"
+                                            );
+                                            CacheBackend::InitFailed(err.to_string())
+                                        }
+                                    }
+                                })
+                            },
+                            CacheBackend::Ready,
+                        )
+                    },
+                    CacheBackend::InitFailed,
+                );
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -65,6 +137,7 @@ impl BackendHandle {
                     let mut scheduler = match Scheduler::new(
                         config,
                         system_ocr,
+                        cache,
                         internal_tx,
                         Arc::clone(&worker_events),
                         wake,
@@ -134,6 +207,7 @@ impl BackendHandle {
                                         language_hint,
                                         engine_id,
                                         client_seq,
+                                        bypass_cache,
                                     } => {
                                         scheduler.start_ocr(
                                             image,
@@ -142,7 +216,14 @@ impl BackendHandle {
                                             language_hint,
                                             engine_id,
                                             client_seq,
+                                            bypass_cache,
                                         );
+                                    }
+                                    BackendCommand::ClearCache => {
+                                        scheduler.clear_cache();
+                                    }
+                                    BackendCommand::QueryCacheStats => {
+                                        scheduler.query_cache_stats();
                                     }
                                     BackendCommand::UpdateConfig(new_cfg) => {
                                         scheduler.update_config(*new_cfg);

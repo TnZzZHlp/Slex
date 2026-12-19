@@ -152,17 +152,32 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                     .font(typo::LABEL_SM)
                     .color(t.text_secondary),
             );
-        } else if let Some(ms) = active_provider.and_then(|p| {
-            (!p.translation.is_empty())
-                .then_some(p.latency_ms)
-                .flatten()
-        }) {
-            right_actions = right_actions.child(
-                text(format!("{ms} ms"))
-                    .key("mini-latency-badge")
-                    .font(typo::LABEL_SM)
-                    .color(t.text_secondary),
-            );
+        } else if let Some(p) = active_provider.filter(|p| !p.translation.is_empty()) {
+            let badge_text = match (p.from_cache, p.latency_ms) {
+                (true, Some(0) | None) => Some("缓存".to_string()),
+                (true, Some(ms)) => Some(format!("缓存 · {ms} ms")),
+                (false, Some(ms)) => Some(format!("{ms} ms")),
+                (false, None) => None,
+            };
+            if let Some(label) = badge_text {
+                right_actions = right_actions.child(
+                    text(label)
+                        .key("mini-latency-badge")
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                );
+            }
+            if p.from_cache && p.completed && !p.streaming && s.active_request_id.is_some() {
+                right_actions = right_actions.child(icon_button(
+                    "mini-refresh-provider",
+                    &icons::REFRESH,
+                    14.0,
+                    "绕过缓存重新翻译",
+                    false,
+                    t,
+                    SlexAppState::retry_active_provider,
+                ));
+            }
         }
     }
     right_actions = right_actions.child(toolbar_copy_button(

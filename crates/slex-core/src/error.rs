@@ -35,6 +35,9 @@ pub enum CoreError {
 
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    #[error("cache error: {0}")]
+    Cache(String),
 }
 
 impl CoreError {

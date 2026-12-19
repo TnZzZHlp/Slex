@@ -285,6 +285,9 @@ pub fn open_ocr_window(s: &mut SlexAppState, tx: &mut Tx) {
 pub fn open_settings_window(s: &mut SlexAppState, tab: SettingsTab, tx: &mut Tx) {
     s.settings_tab = tab;
     s.settings_dropdown = None;
+    if tab == SettingsTab::General {
+        s.request_cache_stats();
+    }
 
     if let Some(handle) = &s.settings_window
         && !handle.is_closed()

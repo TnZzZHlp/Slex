@@ -101,6 +101,7 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
         language_hint: None,
         engine_id: None,
         client_seq: 1,
+        bypass_cache: false,
     })?;
 
     while let Some(ev) = backend.recv_event().await {

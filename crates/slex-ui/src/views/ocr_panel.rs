@@ -497,6 +497,32 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             );
     }
 
+    if !s.is_demo_scene && s.is_active_ocr_from_cache() {
+        output_actions = output_actions.child(
+            row()
+                .key("ocr-cache-badge")
+                .items_center()
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(t.window_bg)
+                .border(1.0, t.border)
+                .child(text("缓存").font(typo::LABEL_SM).color(t.text_secondary)),
+        );
+    }
+
+    if !s.is_demo_scene && s.ocr_session.last_image.is_some() && !s.ocr_session.running {
+        output_actions = output_actions.child(icon_button(
+            "ocr-rerun",
+            &icons::REFRESH,
+            15.0,
+            "绕过缓存重新识别",
+            false,
+            t,
+            SlexAppState::rerun_active_ocr_bypass_cache,
+        ));
+    }
+
     output_actions = output_actions.child(render_toggle).child(toolbar_copy_button(
         "ocr-copy",
         s.ocr_copied_feedback,

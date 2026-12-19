@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod config;
 pub mod error;
 pub mod http;
@@ -10,15 +11,16 @@ pub mod text;
 pub mod translator;
 pub mod types;
 
+pub use cache::{CacheStats, CacheStore, default_cache_path_for_config};
 pub use config::{
-    AppConfig, ConfigStore, LogLevel, OcrOutputView, ProxyMode, SavedWindowPlacement,
+    AppConfig, CacheConfig, ConfigStore, LogLevel, OcrOutputView, ProxyMode, SavedWindowPlacement,
     ThemePreference, UiConfig,
 };
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
 pub use ocr::OcrEngine;
 pub use protocol::{
-    BackendCommand, BackendEvent, OperationSlot, ProviderDescriptor, TriggerSource,
+    BackendCommand, BackendEvent, CacheOpKind, OperationSlot, ProviderDescriptor, TriggerSource,
 };
 pub use runtime::BackendHandle;
 pub use text::{TextCleanOptions, clean_text};

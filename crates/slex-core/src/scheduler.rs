@@ -1,16 +1,20 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::cache::{
+    CacheStats, CacheStore, CachedOcrEntry, ocr_cache_key, ocr_config_fingerprint,
+    translation_cache_key, translator_config_fingerprint,
+};
 use crate::config::AppConfig;
 use crate::error::CoreResult;
 use crate::http::build_http_client;
 use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine};
-use crate::protocol::{BackendEvent, OperationSlot, TriggerSource};
+use crate::protocol::{BackendEvent, CacheOpKind, OperationSlot, TriggerSource};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
@@ -114,14 +118,90 @@ impl EventQueue {
     }
 }
 
+/// Persistent cache lifecycle state inside `Scheduler`.
+pub enum CacheBackend {
+    /// No persistent cache path was configured (e.g. demo mode, tests, or corrupt config fallback).
+    Unconfigured,
+    /// Persistent SQLite cache is open and operational.
+    Ready(Arc<CacheStore>),
+    /// A persistent cache path was configured, but opening/validating it failed.
+    InitFailed(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingOcrCacheWrite {
+    key: String,
+    engine_id: String,
+    detected_language: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingTranslationCacheWrite {
+    key: String,
+    source_lang: String,
+    target_lang: String,
+}
+
+/// Bounded wait for ordered cache read lookup before gracefully bypassing cache.
+const CACHE_READ_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+enum CacheWorkerOp {
+    GetTranslation {
+        key: String,
+        ttl_hours: u64,
+        reply: oneshot::Sender<CoreResult<Option<String>>>,
+    },
+    PutTranslation {
+        key: String,
+        provider_id: String,
+        source_lang: String,
+        target_lang: String,
+        translated_text: String,
+        ttl_hours: u64,
+        max_entries: u32,
+    },
+    TouchTranslation {
+        key: String,
+    },
+    GetOcr {
+        key: String,
+        ttl_hours: u64,
+        reply: oneshot::Sender<CoreResult<Option<CachedOcrEntry>>>,
+    },
+    PutOcr {
+        key: String,
+        engine_id: String,
+        recognized_text: String,
+        detected_language: Option<String>,
+        ttl_hours: u64,
+        max_entries: u32,
+    },
+    TouchOcr {
+        key: String,
+    },
+    QueryStats {
+        seq: u64,
+        ttl_hours: u64,
+    },
+    Clear {
+        seq: u64,
+    },
+}
+
 /// Internal events emitted by background worker tasks and validated serially by the Scheduler Actor.
-/// Background tasks NEVER emit `BackendEvent` directly, eliminating check-then-send races.
+/// Background tasks NEVER emit `BackendEvent` or mutate persistent cache directly, eliminating
+/// check-then-commit races.
 #[derive(Debug)]
 pub(crate) enum InternalEvent {
     OcrCompleted {
         operation_id: RequestId,
         text: String,
         latency_ms: u64,
+        from_cache: bool,
+        cache_generation: u64,
+        cache_touch_key: Option<String>,
+        pending_cache_write: Option<PendingOcrCacheWrite>,
     },
     OcrFailed {
         operation_id: RequestId,
@@ -144,6 +224,10 @@ pub(crate) enum InternalEvent {
         attempt_id: AttemptId,
         full_text: String,
         latency_ms: u64,
+        from_cache: bool,
+        cache_generation: u64,
+        cache_touch_key: Option<String>,
+        pending_cache_write: Option<PendingTranslationCacheWrite>,
     },
     ProviderFailed {
         operation_id: RequestId,
@@ -151,6 +235,40 @@ pub(crate) enum InternalEvent {
         attempt_id: AttemptId,
         error: String,
     },
+    CacheStatsUpdated {
+        seq: u64,
+        stats: CacheStats,
+    },
+    CacheCleared {
+        seq: u64,
+        stats: CacheStats,
+    },
+    CacheError {
+        op: CacheOpKind,
+        seq: u64,
+        error: String,
+    },
+}
+
+#[derive(Clone)]
+struct BuiltTranslator {
+    translator: Arc<dyn Translator>,
+    fingerprint: Option<String>,
+}
+
+#[derive(Clone)]
+struct ScheduledOcrEngine {
+    built: BuiltOcrEngine,
+    fingerprint: String,
+}
+
+#[derive(Clone)]
+struct TranslationCacheContext {
+    worker_tx: mpsc::UnboundedSender<CacheWorkerOp>,
+    fingerprint: String,
+    ttl_hours: u64,
+    generation: u64,
+    bypass_cache: bool,
 }
 
 struct ProviderRun {
@@ -166,7 +284,14 @@ struct ActiveTranslation {
 }
 
 enum OperationPhase {
-    Recognizing { mode: OcrMode, engine_id: String },
+    Recognizing {
+        mode: OcrMode,
+        engine_id: String,
+        engine_fingerprint: String,
+        effective_lang_hint: Option<String>,
+        had_lang_override: bool,
+        cache_generation: u64,
+    },
     Translating(ActiveTranslation),
     Failed,
 }
@@ -182,9 +307,13 @@ struct ActiveOperation {
 /// OCR-to-translation chaining, and transactional configuration hot-reload.
 pub struct Scheduler {
     config: AppConfig,
-    translators: Vec<Arc<dyn Translator>>,
+    translators: Vec<BuiltTranslator>,
     system_ocr: Option<Arc<dyn OcrEngine>>,
-    ocr_engines: Vec<BuiltOcrEngine>,
+    ocr_engines: Vec<ScheduledOcrEngine>,
+    cache: CacheBackend,
+    cache_writer_tx: Option<mpsc::UnboundedSender<CacheWorkerOp>>,
+    cache_generation: u64,
+    cache_op_seq: u64,
 
     next_id: u64,
     active_translation: Option<ActiveOperation>,
@@ -199,16 +328,27 @@ impl Scheduler {
     pub(crate) fn new(
         config: AppConfig,
         system_ocr: Option<Arc<dyn OcrEngine>>,
+        cache: CacheBackend,
         internal_tx: mpsc::Sender<InternalEvent>,
         event_queue: Arc<EventQueue>,
         wake: Option<WakeCallback>,
     ) -> CoreResult<Self> {
         let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.as_ref())?;
+        let cache_writer_tx = match &cache {
+            CacheBackend::Ready(store) => {
+                Some(spawn_cache_write_worker(Arc::clone(store), internal_tx.clone()))
+            }
+            CacheBackend::Unconfigured | CacheBackend::InitFailed(_) => None,
+        };
         Ok(Self {
             config,
             translators,
             system_ocr,
             ocr_engines,
+            cache,
+            cache_writer_tx,
+            cache_generation: 1,
+            cache_op_seq: 0,
             next_id: 1,
             active_translation: None,
             active_ocr_op: None,
@@ -218,14 +358,130 @@ impl Scheduler {
         })
     }
 
+    const fn next_cache_op_seq(&mut self) -> u64 {
+        self.cache_op_seq = self.cache_op_seq.saturating_add(1);
+        self.cache_op_seq
+    }
+
+    const fn bump_cache_generation(&mut self) {
+        self.cache_generation = self.cache_generation.saturating_add(1);
+    }
+
+    /// Queries current persistent cache entry counts and disk usage via the ordered cache worker.
+    pub fn query_cache_stats(&mut self) {
+        let seq = self.next_cache_op_seq();
+        match &self.cache {
+            CacheBackend::Unconfigured => {
+                self.commit(BackendEvent::CacheStatsUpdated {
+                    stats: CacheStats::default(),
+                    seq,
+                });
+            }
+            CacheBackend::InitFailed(err) => {
+                self.commit(BackendEvent::CacheError {
+                    op: CacheOpKind::QueryStats,
+                    seq,
+                    error: format!("缓存数据库不可用：{err}"),
+                });
+            }
+            CacheBackend::Ready(_) => {
+                if let Some(tx) = &self.cache_writer_tx
+                    && tx
+                        .send(CacheWorkerOp::QueryStats {
+                            seq,
+                            ttl_hours: self.config.cache.ttl_hours,
+                        })
+                        .is_ok()
+                {
+                    return;
+                }
+                self.commit(BackendEvent::CacheError {
+                    op: CacheOpKind::QueryStats,
+                    seq,
+                    error: "缓存后台写入通道已关闭".into(),
+                });
+            }
+        }
+    }
+
+    /// Clears all persisted translation and OCR cache entries via the ordered cache worker
+    /// and advances `cache_generation` so no in-flight operation from before this barrier can
+    /// re-populate cleared data.
+    pub fn clear_cache(&mut self) {
+        self.bump_cache_generation();
+        let seq = self.next_cache_op_seq();
+        match &self.cache {
+            CacheBackend::Unconfigured => {
+                self.commit(BackendEvent::CacheCleared {
+                    stats: CacheStats::default(),
+                    seq,
+                });
+            }
+            CacheBackend::InitFailed(err) => {
+                self.commit(BackendEvent::CacheError {
+                    op: CacheOpKind::Clear,
+                    seq,
+                    error: format!("缓存数据库不可用，无法确认已清空：{err}"),
+                });
+            }
+            CacheBackend::Ready(_) => {
+                if let Some(tx) = &self.cache_writer_tx
+                    && tx.send(CacheWorkerOp::Clear { seq }).is_ok()
+                {
+                    return;
+                }
+                self.commit(BackendEvent::CacheError {
+                    op: CacheOpKind::Clear,
+                    seq,
+                    error: "缓存后台写入通道已关闭".into(),
+                });
+            }
+        }
+    }
+
     /// Transactionally validates and builds new engines before replacing active configuration.
     /// On error, existing config and engines remain untouched and `ConfigUpdateFailed` is emitted.
     pub fn update_config(&mut self, new_config: AppConfig) {
         match build_runtime_engines(&new_config, self.system_ocr.as_ref()) {
             Ok((translators, ocr_engines)) => {
+                if self.config.cache.enabled != new_config.cache.enabled {
+                    // Advance generation on ANY enable/disable transition so operations started
+                    // under the old privacy setting can never cross the boundary.
+                    self.bump_cache_generation();
+                }
+                let invalidated_ocr = self.active_ocr_op.as_ref().and_then(|op| {
+                    let OperationPhase::Recognizing {
+                        engine_id,
+                        engine_fingerprint,
+                        effective_lang_hint,
+                        had_lang_override,
+                        ..
+                    } = &op.phase
+                    else {
+                        return None;
+                    };
+                    let invalidated = ocr_engines
+                        .iter()
+                        .find(|e| e.built.id == *engine_id)
+                        .is_none_or(|updated| {
+                            updated.fingerprint != *engine_fingerprint
+                                || (!*had_lang_override
+                                    && updated.built.default_language_hint != *effective_lang_hint)
+                        });
+                    invalidated.then(|| (op.id, op.client_seq, engine_id.clone()))
+                });
                 self.config = new_config;
                 self.translators = translators;
                 self.ocr_engines = ocr_engines;
+                if let Some((request_id, client_seq, engine_id)) = invalidated_ocr {
+                    self.cancel_ocr();
+                    self.commit(BackendEvent::OcrFailed {
+                        request_id,
+                        client_seq,
+                        engine_id,
+                        error: "OCR 引擎配置已变更，当前识别已取消".into(),
+                    });
+                }
                 self.commit(BackendEvent::ConfigUpdated);
             }
             Err(err) => {
@@ -312,6 +568,11 @@ impl Scheduler {
         self.cancel_translation();
         let op_id = self.alloc_request_id();
         let cancel = CancellationToken::new();
+        let op_cache_generation = if self.config.cache.enabled {
+            self.cache_generation
+        } else {
+            0
+        };
         self.begin_translation_for_operation(
             op_id,
             client_seq,
@@ -322,6 +583,7 @@ impl Scheduler {
             trigger,
             clean_override,
             OperationSlot::Translation,
+            op_cache_generation,
         );
         op_id
     }
@@ -338,6 +600,7 @@ impl Scheduler {
         trigger: TriggerSource,
         clean_override: Option<&TextCleanOptions>,
         slot: OperationSlot,
+        op_cache_generation: u64,
     ) {
         let clean_opts = clean_override.unwrap_or(&self.config.text_clean);
         let cleaned_text = clean_text(&raw_text, clean_opts);
@@ -351,7 +614,10 @@ impl Scheduler {
         );
 
         let providers_snapshot = self.translators.clone();
-        let descriptors: Vec<_> = providers_snapshot.iter().map(|t| t.descriptor()).collect();
+        let descriptors: Vec<_> = providers_snapshot
+            .iter()
+            .map(|t| t.translator.descriptor())
+            .collect();
 
         self.commit(BackendEvent::TranslationStarted {
             request_id: op_id,
@@ -371,12 +637,11 @@ impl Scheduler {
             target_lang,
         };
 
-        let target_slot = match slot {
-            OperationSlot::Ocr => &mut self.active_ocr_op,
-            OperationSlot::Translation => &mut self.active_translation,
-        };
-
         if cleaned_text.is_empty() || providers_snapshot.is_empty() {
+            let target_slot = match slot {
+                OperationSlot::Ocr => &mut self.active_ocr_op,
+                OperationSlot::Translation => &mut self.active_translation,
+            };
             *target_slot = Some(ActiveOperation {
                 id: op_id,
                 client_seq,
@@ -391,16 +656,19 @@ impl Scheduler {
         }
 
         let mut provider_runs = HashMap::with_capacity(providers_snapshot.len());
-        for provider in providers_snapshot {
+        for built in providers_snapshot {
             let attempt_id = AttemptId(1);
             let child_cancel = op_cancel.child_token();
-            let provider_id = provider.id().to_string();
+            let provider_id = built.translator.id().to_string();
+            let cache_ctx =
+                self.translation_cache_context(built.fingerprint, op_cache_generation, false);
 
             spawn_provider_attempt(
                 op_id,
                 attempt_id,
-                Arc::clone(&provider),
+                Arc::clone(&built.translator),
                 translate_req.clone(),
+                cache_ctx,
                 child_cancel.clone(),
                 self.internal_tx.clone(),
             );
@@ -408,7 +676,7 @@ impl Scheduler {
             provider_runs.insert(
                 provider_id,
                 ProviderRun {
-                    translator: provider,
+                    translator: built.translator,
                     attempt_id,
                     cancel: child_cancel,
                     finished: false,
@@ -416,6 +684,10 @@ impl Scheduler {
             );
         }
 
+        let target_slot = match slot {
+            OperationSlot::Ocr => &mut self.active_ocr_op,
+            OperationSlot::Translation => &mut self.active_translation,
+        };
         *target_slot = Some(ActiveOperation {
             id: op_id,
             client_seq,
@@ -444,14 +716,20 @@ impl Scheduler {
             false
         };
 
-        let Some(latest_translator) = self
+        let Some(latest_built) = self
             .translators
             .iter()
-            .find(|t| t.id() == provider_id)
+            .find(|t| t.translator.id() == provider_id)
             .cloned()
         else {
             return reject(self, "该翻译源已在最新设置中移除或禁用");
         };
+        let cache_ctx = self.translation_cache_context(
+            latest_built.fingerprint,
+            self.cache_generation,
+            true,
+        );
+        let latest_translator = latest_built.translator;
 
         let Some(active) = self.operation_by_id_mut(request_id) else {
             return reject(self, "当前翻译会话已结束，请重新发起翻译");
@@ -479,15 +757,37 @@ impl Scheduler {
             next_attempt,
             latest_translator,
             trans.request.clone(),
+            cache_ctx,
             next_cancel,
             internal_tx,
         );
         true
     }
 
+    fn translation_cache_context(
+        &self,
+        fingerprint: Option<String>,
+        generation: u64,
+        bypass_cache: bool,
+    ) -> Option<TranslationCacheContext> {
+        if !self.config.cache.enabled || generation == 0 || generation != self.cache_generation {
+            return None;
+        }
+        let worker_tx = self.cache_writer_tx.clone()?;
+        let fingerprint = fingerprint?;
+        Some(TranslationCacheContext {
+            worker_tx,
+            fingerprint,
+            ttl_hours: self.config.cache.ttl_hours,
+            generation,
+            bypass_cache,
+        })
+    }
+
     /// Starts an OCR operation in its independent slot (cancelling only a prior OCR operation).
     /// When `mode == OcrMode::TranslateAndShow`, successful OCR transitions the SAME `RequestId`
     /// into the translation phase so stale OCR can never overwrite a newer user operation.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_ocr(
         &mut self,
         image: ImageData,
@@ -496,21 +796,25 @@ impl Scheduler {
         language_hint_override: Option<String>,
         requested_engine_id: Option<String>,
         client_seq: u64,
+        bypass_cache: bool,
     ) -> RequestId {
         self.cancel_ocr();
         let op_id = self.alloc_request_id();
 
         let resolved = if let Some(req_id) = requested_engine_id.as_deref() {
-            self.ocr_engines.iter().find(|e| e.id == req_id).cloned()
+            self.ocr_engines
+                .iter()
+                .find(|e| e.built.id == req_id)
+                .cloned()
         } else {
             let preferred_id = self.config.ocr.resolve_default_engine_id();
             preferred_id
-                .and_then(|id| self.ocr_engines.iter().find(|e| e.id == id))
+                .and_then(|id| self.ocr_engines.iter().find(|e| e.built.id == id))
                 .or_else(|| self.ocr_engines.first())
                 .cloned()
         };
 
-        let Some(built) = resolved else {
+        let Some(scheduled) = resolved else {
             let fallback_id = requested_engine_id.clone().unwrap_or_default();
             self.commit(BackendEvent::OcrStarted {
                 request_id: op_id,
@@ -531,9 +835,25 @@ impl Scheduler {
             return op_id;
         };
 
-        let engine_id = built.id.clone();
-        let engine = built.engine;
-        let lang_hint = language_hint_override.or(built.default_language_hint);
+        let engine_id = scheduled.built.id.clone();
+        let engine = scheduled.built.engine;
+        let had_lang_override = language_hint_override.is_some();
+        let lang_hint = language_hint_override.or(scheduled.built.default_language_hint);
+        let engine_fingerprint = scheduled.fingerprint;
+        let cache_worker_tx = self
+            .config
+            .cache
+            .enabled
+            .then(|| self.cache_writer_tx.clone())
+            .flatten();
+        let cache_ttl_hours = self.config.cache.ttl_hours;
+        // Operations started while cache is disabled receive generation 0 (non-cacheable)
+        // so re-enabling cache mid-flight can never persist their OCR or chained translation.
+        let cache_generation = if self.config.cache.enabled {
+            self.cache_generation
+        } else {
+            0
+        };
 
         self.commit(BackendEvent::OcrStarted {
             request_id: op_id,
@@ -547,12 +867,20 @@ impl Scheduler {
             id: op_id,
             client_seq,
             cancel: cancel.clone(),
-            phase: OperationPhase::Recognizing { mode, engine_id },
+            phase: OperationPhase::Recognizing {
+                mode,
+                engine_id: engine_id.clone(),
+                engine_fingerprint: engine_fingerprint.clone(),
+                effective_lang_hint: lang_hint.clone(),
+                had_lang_override,
+                cache_generation,
+            },
         });
 
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let mut guard = OcrPanicGuard::new(op_id, internal_tx.clone(), cancel.clone());
+            let start = Instant::now();
 
             let target_image = match crop {
                 Some(rect) => {
@@ -589,17 +917,100 @@ impl Scheduler {
                 return;
             }
 
+            let mut computed_cache_key: Option<String> = None;
+            if let Some(worker_tx) = cache_worker_tx.as_ref() {
+                let img_for_hash = target_image.clone();
+                let fp = engine_fingerprint;
+                let hint = lang_hint.clone();
+                let key_res = tokio::task::spawn_blocking(move || {
+                    ocr_cache_key(&fp, hint.as_deref(), &img_for_hash)
+                })
+                .await;
+
+                if cancel.is_cancelled() {
+                    guard.disarm();
+                    return;
+                }
+
+                if let Ok(key) = key_res {
+                    if !bypass_cache {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        if worker_tx
+                            .send(CacheWorkerOp::GetOcr {
+                                key: key.clone(),
+                                ttl_hours: cache_ttl_hours,
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                        {
+                            let lookup = tokio::select! {
+                                () = cancel.cancelled() => {
+                                    guard.disarm();
+                                    return;
+                                }
+                                res = tokio::time::timeout(CACHE_READ_TIMEOUT, reply_rx) => res,
+                            };
+                            match lookup {
+                                Ok(Ok(Ok(Some(cached)))) => {
+                                    guard.disarm();
+                                    let _ = internal_tx
+                                        .send(InternalEvent::OcrCompleted {
+                                            operation_id: op_id,
+                                            text: cached.text,
+                                            latency_ms: u64::try_from(start.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX),
+                                            from_cache: true,
+                                            cache_generation,
+                                            cache_touch_key: Some(key),
+                                            pending_cache_write: None,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                Ok(Ok(Ok(None))) => {}
+                                Ok(Ok(Err(err))) => {
+                                    warn!(error = %err, "ocr cache lookup failed; bypassing");
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    warn!("ocr cache lookup timed out or channel closed; bypassing");
+                                }
+                            }
+                        }
+                    }
+                    computed_cache_key = Some(key);
+                } else if let Err(err) = key_res {
+                    warn!(error = %err, "ocr cache key hashing task failed; bypassing");
+                }
+            }
+
             match engine
                 .recognize(&target_image, lang_hint.as_deref(), cancel.clone())
                 .await
             {
                 Ok(result) => {
+                    let pending_cache_write = if !cancel.is_cancelled()
+                        && !result.text.trim().is_empty()
+                        && let Some(key) = computed_cache_key
+                    {
+                        Some(PendingOcrCacheWrite {
+                            key,
+                            engine_id,
+                            detected_language: result.detected_language,
+                        })
+                    } else {
+                        None
+                    };
+
                     guard.disarm();
                     let _ = internal_tx
                         .send(InternalEvent::OcrCompleted {
                             operation_id: op_id,
                             text: result.text,
                             latency_ms: result.latency_ms,
+                            from_cache: false,
+                            cache_generation,
+                            cache_touch_key: None,
+                            pending_cache_write,
                         })
                         .await;
                 }
@@ -630,6 +1041,10 @@ impl Scheduler {
                 operation_id,
                 text,
                 latency_ms,
+                from_cache,
+                cache_generation,
+                cache_touch_key,
+                pending_cache_write,
             } => {
                 let Some(active) = self.active_ocr_op.as_ref() else {
                     return;
@@ -637,10 +1052,37 @@ impl Scheduler {
                 if active.id != operation_id || active.cancel.is_cancelled() {
                     return;
                 }
-                let OperationPhase::Recognizing { mode, ref engine_id } = active.phase else {
+                let OperationPhase::Recognizing {
+                    mode,
+                    ref engine_id,
+                    cache_generation: op_cache_generation,
+                    ..
+                } = active.phase
+                else {
                     return;
                 };
                 let engine_id = engine_id.clone();
+
+                // Only enqueue persistent cache mutations AFTER Actor validation AND generation barrier check.
+                if self.config.cache.enabled
+                    && cache_generation != 0
+                    && cache_generation == self.cache_generation
+                    && op_cache_generation == self.cache_generation
+                    && let Some(tx) = &self.cache_writer_tx
+                {
+                    if let Some(key) = cache_touch_key {
+                        let _ = tx.send(CacheWorkerOp::TouchOcr { key });
+                    } else if let Some(pending) = pending_cache_write {
+                        let _ = tx.send(CacheWorkerOp::PutOcr {
+                            key: pending.key,
+                            engine_id: pending.engine_id,
+                            recognized_text: text.clone(),
+                            detected_language: pending.detected_language,
+                            ttl_hours: self.config.cache.ttl_hours,
+                            max_entries: self.config.cache.max_entries,
+                        });
+                    }
+                }
 
                 let client_seq = active.client_seq;
                 self.commit(BackendEvent::OcrCompleted {
@@ -650,6 +1092,7 @@ impl Scheduler {
                     text: text.clone(),
                     latency_ms,
                     mode,
+                    from_cache,
                 });
 
                 if mode == OcrMode::TranslateAndShow && !text.trim().is_empty() {
@@ -666,6 +1109,7 @@ impl Scheduler {
                         TriggerSource::OcrCapture,
                         None,
                         OperationSlot::Ocr,
+                        op_cache_generation,
                     );
                 } else {
                     self.active_ocr_op = None;
@@ -730,16 +1174,43 @@ impl Scheduler {
                 attempt_id,
                 full_text,
                 latency_ms,
+                from_cache,
+                cache_generation,
+                cache_touch_key,
+                pending_cache_write,
             } => {
                 if !self.mark_attempt_finished(operation_id, &provider_id, attempt_id) {
                     return;
                 }
+
+                // Only enqueue persistent cache mutations AFTER Actor validation AND generation barrier check.
+                if self.config.cache.enabled
+                    && cache_generation != 0
+                    && cache_generation == self.cache_generation
+                    && let Some(tx) = &self.cache_writer_tx
+                {
+                    if let Some(key) = cache_touch_key {
+                        let _ = tx.send(CacheWorkerOp::TouchTranslation { key });
+                    } else if let Some(pending) = pending_cache_write {
+                        let _ = tx.send(CacheWorkerOp::PutTranslation {
+                            key: pending.key,
+                            provider_id: provider_id.clone(),
+                            source_lang: pending.source_lang,
+                            target_lang: pending.target_lang,
+                            translated_text: full_text.clone(),
+                            ttl_hours: self.config.cache.ttl_hours,
+                            max_entries: self.config.cache.max_entries,
+                        });
+                    }
+                }
+
                 self.commit(BackendEvent::ProviderCompleted {
                     request_id: operation_id,
                     provider_id,
                     attempt_id,
                     full_text,
                     latency_ms,
+                    from_cache,
                 });
                 if self.all_providers_finished(operation_id) {
                     self.commit(BackendEvent::TranslationFinished {
@@ -767,6 +1238,15 @@ impl Scheduler {
                         request_id: operation_id,
                     });
                 }
+            }
+            InternalEvent::CacheStatsUpdated { seq, stats } => {
+                self.commit(BackendEvent::CacheStatsUpdated { stats, seq });
+            }
+            InternalEvent::CacheCleared { seq, stats } => {
+                self.commit(BackendEvent::CacheCleared { stats, seq });
+            }
+            InternalEvent::CacheError { op, seq, error } => {
+                self.commit(BackendEvent::CacheError { op, seq, error });
             }
         }
     }
@@ -827,7 +1307,7 @@ impl Scheduler {
     }
 }
 
-type BuiltEngines = (Vec<Arc<dyn Translator>>, Vec<BuiltOcrEngine>);
+type BuiltEngines = (Vec<BuiltTranslator>, Vec<ScheduledOcrEngine>);
 
 fn build_runtime_engines(
     config: &AppConfig,
@@ -839,19 +1319,130 @@ fn build_runtime_engines(
         .translators
         .iter()
         .filter(|t| t.enabled)
-        .map(|t| build_translator(t, http.clone()))
+        .map(|t| BuiltTranslator {
+            translator: build_translator(t, http.clone()),
+            fingerprint: translator_config_fingerprint(t),
+        })
         .collect();
 
     // Only allow skipping `SystemNative` without an injected platform OCR backend;
     // explicit VLM / Mock configuration errors on enabled engines MUST surface and roll back updates.
+    let native_backend = system_ocr.map(|e| (e.id(), e.name()));
     let mut ocr_engines = Vec::new();
     for entry in config.ocr.engines.iter().filter(|e| e.enabled) {
         if let Some(built) = build_ocr_engine(entry, http.clone(), system_ocr.cloned())? {
-            ocr_engines.push(built);
+            ocr_engines.push(ScheduledOcrEngine {
+                built,
+                fingerprint: ocr_config_fingerprint(entry, native_backend),
+            });
         }
     }
 
     Ok((translators, ocr_engines))
+}
+
+fn spawn_cache_write_worker(
+    store: Arc<CacheStore>,
+    internal_tx: mpsc::Sender<InternalEvent>,
+) -> mpsc::UnboundedSender<CacheWorkerOp> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<CacheWorkerOp>();
+    tokio::task::spawn_blocking(move || {
+        while let Some(op) = rx.blocking_recv() {
+            match op {
+                CacheWorkerOp::GetTranslation {
+                    key,
+                    ttl_hours,
+                    reply,
+                } => {
+                    let _ = reply.send(store.get_translation(&key, ttl_hours));
+                }
+                CacheWorkerOp::PutTranslation {
+                    key,
+                    provider_id,
+                    source_lang,
+                    target_lang,
+                    translated_text,
+                    ttl_hours,
+                    max_entries,
+                } => {
+                    if let Err(err) = store.put_translation(
+                        &key,
+                        &provider_id,
+                        &source_lang,
+                        &target_lang,
+                        &translated_text,
+                        ttl_hours,
+                        max_entries,
+                    ) {
+                        warn!(error = %err, %provider_id, "ordered translation cache write failed");
+                    }
+                }
+                CacheWorkerOp::TouchTranslation { key } => {
+                    if let Err(err) = store.touch_translation(&key) {
+                        warn!(error = %err, "ordered translation cache LRU touch failed");
+                    }
+                }
+                CacheWorkerOp::GetOcr {
+                    key,
+                    ttl_hours,
+                    reply,
+                } => {
+                    let _ = reply.send(store.get_ocr(&key, ttl_hours));
+                }
+                CacheWorkerOp::PutOcr {
+                    key,
+                    engine_id,
+                    recognized_text,
+                    detected_language,
+                    ttl_hours,
+                    max_entries,
+                } => {
+                    if let Err(err) = store.put_ocr(
+                        &key,
+                        &engine_id,
+                        &recognized_text,
+                        detected_language.as_deref(),
+                        ttl_hours,
+                        max_entries,
+                    ) {
+                        warn!(error = %err, %engine_id, "ordered ocr cache write failed");
+                    }
+                }
+                CacheWorkerOp::TouchOcr { key } => {
+                    if let Err(err) = store.touch_ocr(&key) {
+                        warn!(error = %err, "ordered ocr cache LRU touch failed");
+                    }
+                }
+                CacheWorkerOp::QueryStats { seq, ttl_hours } => match store.stats(ttl_hours) {
+                    Ok(stats) => {
+                        let _ = internal_tx
+                            .blocking_send(InternalEvent::CacheStatsUpdated { seq, stats });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.blocking_send(InternalEvent::CacheError {
+                            op: CacheOpKind::QueryStats,
+                            seq,
+                            error: err.to_string(),
+                        });
+                    }
+                },
+                CacheWorkerOp::Clear { seq } => match store.clear_all() {
+                    Ok(stats) => {
+                        let _ = internal_tx
+                            .blocking_send(InternalEvent::CacheCleared { seq, stats });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.blocking_send(InternalEvent::CacheError {
+                            op: CacheOpKind::Clear,
+                            seq,
+                            error: err.to_string(),
+                        });
+                    }
+                },
+            }
+        }
+    });
+    tx
 }
 
 fn spawn_provider_attempt(
@@ -859,6 +1450,7 @@ fn spawn_provider_attempt(
     attempt_id: AttemptId,
     provider: Arc<dyn Translator>,
     req: TranslateRequest,
+    cache_ctx: Option<TranslationCacheContext>,
     cancel: CancellationToken,
     internal_tx: mpsc::Sender<InternalEvent>,
 ) {
@@ -885,6 +1477,62 @@ fn spawn_provider_attempt(
             .await;
 
         let start = Instant::now();
+
+        let cache_generation = cache_ctx.as_ref().map_or(0, |ctx| ctx.generation);
+        let cache_key = cache_ctx.as_ref().map(|ctx| {
+            translation_cache_key(&ctx.fingerprint, &req.source_lang, &req.target_lang, &req.text)
+        });
+
+        if let (Some(ctx), Some(key)) = (cache_ctx.as_ref(), cache_key.as_ref())
+            && !ctx.bypass_cache
+        {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if ctx
+                .worker_tx
+                .send(CacheWorkerOp::GetTranslation {
+                    key: key.clone(),
+                    ttl_hours: ctx.ttl_hours,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                let lookup = tokio::select! {
+                    () = cancel.cancelled() => {
+                        guard.disarm();
+                        return;
+                    }
+                    res = tokio::time::timeout(CACHE_READ_TIMEOUT, reply_rx) => res,
+                };
+                match lookup {
+                    Ok(Ok(Ok(Some(cached_text)))) => {
+                        guard.disarm();
+                        let _ = internal_tx
+                            .send(InternalEvent::ProviderCompleted {
+                                operation_id,
+                                provider_id,
+                                attempt_id,
+                                full_text: cached_text,
+                                latency_ms: u64::try_from(start.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                from_cache: true,
+                                cache_generation,
+                                cache_touch_key: Some(key.clone()),
+                                pending_cache_write: None,
+                            })
+                            .await;
+                        return;
+                    }
+                    Ok(Ok(Ok(None))) => {}
+                    Ok(Ok(Err(err))) => {
+                        warn!(error = %err, %provider_id, "translation cache lookup failed; bypassing");
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        warn!(%provider_id, "translation cache lookup timed out or channel closed; bypassing");
+                    }
+                }
+            }
+        }
+
         let sink: StreamSink = {
             let internal_tx = internal_tx.clone();
             let cancel = cancel.clone();
@@ -905,6 +1553,19 @@ fn spawn_provider_attempt(
 
         match provider.translate(&req, sink, cancel.clone()).await {
             Ok(full_text) => {
+                let pending_cache_write = if !cancel.is_cancelled()
+                    && !full_text.trim().is_empty()
+                    && let Some(key) = cache_key
+                {
+                    Some(PendingTranslationCacheWrite {
+                        key,
+                        source_lang: req.source_lang.code().to_string(),
+                        target_lang: req.target_lang.code().to_string(),
+                    })
+                } else {
+                    None
+                };
+
                 guard.disarm();
                 if !cancel.is_cancelled() {
                     let _ = internal_tx
@@ -915,6 +1576,10 @@ fn spawn_provider_attempt(
                             full_text,
                             latency_ms: u64::try_from(start.elapsed().as_millis())
                                 .unwrap_or(u64::MAX),
+                            from_cache: false,
+                            cache_generation,
+                            cache_touch_key: None,
+                            pending_cache_write,
                         })
                         .await;
                 }

@@ -4,18 +4,18 @@ use rune::{
 };
 
 use crate::components::{
-    h_divider, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled, setting_row,
-    settings_group, status_banner, toggle_switch,
+    h_divider, icon_button, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled,
+    setting_row, settings_group, status_banner, toggle_switch,
 };
 use crate::icons;
 use crate::shell;
 use crate::state::{
     ActiveScreen, ConfigSaveState, DraftField, OcrDraftField, OcrDraftKind, OcrPreset,
-    SETTINGS_DEFAULT_SOURCE_CHOICES, SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS,
-    SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS,
-    SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState,
-    TranslatorDraftKind, TranslatorPreset, choice_index_for_language, language_label,
-    target_language_label,
+    SETTINGS_CACHE_TTL_OPTS, SETTINGS_DEFAULT_SOURCE_CHOICES, SETTINGS_DEFAULT_TARGET_CHOICES,
+    SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS,
+    SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS,
+    SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind, TranslatorPreset,
+    choice_index_for_language, language_label, target_language_label,
 };
 use crate::theme::{SlexTheme, typo};
 use crate::updater::UpdateUiStatus;
@@ -76,6 +76,9 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
             .on_press(move |st: &mut SlexAppState| {
                 st.settings_dropdown = None;
                 st.settings_tab = item;
+                if item == SettingsTab::General {
+                    st.request_cache_stats();
+                }
                 if st.is_demo_scene {
                     st.screen = ActiveScreen::Settings(item);
                 }
@@ -437,6 +440,93 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
 
     let network_group = settings_group("网络与代理", network_rows, t);
 
+    let cache_stats_subtitle = s.cache_stats_summary();
+    let cache_ttl_label = s.cache_ttl_display_label();
+    let clear_cache_label = if s.cache_clearing {
+        "清空中..."
+    } else {
+        "清空缓存"
+    };
+    let clear_cache_btn = row()
+        .key("set-cache-clear")
+        .role("button")
+        .label(clear_cache_label)
+        .focusable(!s.cache_clearing)
+        .items_center()
+        .px(12.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(t.toolbar_bg)
+        .hover_fill(t.hover_bg)
+        .border(1.0, t.border)
+        .motion(motion::SNAPPY)
+        .on_press(SlexAppState::clear_cache)
+        .child(
+            text(clear_cache_label)
+                .font(typo::LABEL_LG)
+                .color(t.text_primary),
+        );
+    let cache_storage_actions = row()
+        .items_center()
+        .gap(6.0)
+        .child(icon_button(
+            "set-cache-refresh",
+            &icons::REFRESH,
+            15.0,
+            "刷新缓存统计",
+            false,
+            t,
+            SlexAppState::request_cache_stats,
+        ))
+        .child(clear_cache_btn);
+
+    let cache_group = settings_group(
+        "翻译与 OCR 缓存",
+        vec![
+            setting_row(
+                "启用本地缓存",
+                Some("使用 SQLite 持久化缓存翻译与 OCR 结果，相同内容毫秒级命中并节省 API 费用"),
+                toggle_switch(
+                    "set-cache-enabled",
+                    "启用本地缓存",
+                    s.cache_enabled,
+                    t,
+                    |st| st.cache_enabled = !st.cache_enabled,
+                ),
+                t,
+            ),
+            setting_row(
+                "缓存过期时间",
+                Some("超过设定时间的缓存条目将自动失效，修改模型或提示词时也会自动重新请求"),
+                select_dropdown_labeled(
+                    "set-cache-ttl",
+                    &cache_ttl_label,
+                    SETTINGS_CACHE_TTL_OPTS,
+                    s.cache_ttl_idx,
+                    true,
+                    s.settings_dropdown == Some("set-cache-ttl"),
+                    t,
+                    layer,
+                    |st| toggle_dropdown(st, "set-cache-ttl"),
+                    |st| st.settings_dropdown = None,
+                    |st, idx| {
+                        st.cache_ttl_idx = idx;
+                        st.cache_ttl_dirty = true;
+                        st.settings_dropdown = None;
+                    },
+                ),
+                t,
+            ),
+            setting_row(
+                "本地缓存存储",
+                Some(&cache_stats_subtitle),
+                cache_storage_actions,
+                t,
+            ),
+        ],
+        t,
+    );
+
     let log_subtitle = format!(
         "日志自动轮换写入 {}（单文件 5 MB，保留 5 份）",
         s.log_dir_display()
@@ -472,6 +562,7 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         .child(lang_group)
         .child(interaction_group)
         .child(network_group)
+        .child(cache_group)
         .child(logging_group)
 }
 

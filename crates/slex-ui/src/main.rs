@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use rune::{App, AppSpec, Tx, Waker};
-use slex_core::{BackendHandle, ConfigStore, LogLevel};
+use slex_core::{BackendHandle, ConfigStore, LogLevel, default_cache_path_for_config};
 
 use slex_ui::state::{ActiveScreen, SettingsTab, SlexAppState, ThemeMode};
 use slex_ui::{logging, on_mini_close_request, poll, state, windows};
@@ -13,7 +13,31 @@ fn setup_backend(s: &mut SlexAppState, waker: Waker) {
         s.init_updater(waker.clone());
     }
     let system_ocr = s.platform.core_ocr_engine(None);
-    match BackendHandle::spawn(s.config.clone(), Some(system_ocr), Some(waker)) {
+    // Fail-closed privacy guard: when config failed to load, do NOT open or mutate SQLite
+    // (because the user's real config may have had `cache.enabled = false`) AND mark the cache
+    // backend explicitly unavailable so ClearCache/QueryCacheStats never fake success.
+    let spawn_res = if let Some(load_err) = &s.config_load_error {
+        let mut cfg = s.config.clone();
+        cfg.cache.enabled = false;
+        BackendHandle::spawn_with_cache_unavailable(
+            cfg,
+            Some(system_ocr),
+            format!("配置文件加载失败，已禁止访问本地缓存（{load_err}）"),
+            Some(waker),
+        )
+    } else if s.is_demo_scene {
+        BackendHandle::spawn_with_cache(s.config.clone(), Some(system_ocr), None, Some(waker))
+    } else {
+        let cache_path = default_cache_path_for_config(&s.config_path);
+        BackendHandle::spawn_with_cache(
+            s.config.clone(),
+            Some(system_ocr),
+            Some(cache_path),
+            Some(waker),
+        )
+    };
+    match spawn_res
+    {
         Ok(handle) => {
             s.backend = Some(handle);
         }

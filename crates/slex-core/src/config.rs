@@ -30,6 +30,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub ocr: OcrConfig,
     #[serde(default)]
+    pub cache: CacheConfig,
+    #[serde(default)]
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub ui: UiConfig,
@@ -56,6 +58,11 @@ impl AppConfig {
         if !(50..=100).contains(&self.ui.window_opacity_pct) {
             return Err(CoreError::Config(
                 "ui.window_opacity_pct must be between 50 and 100".into(),
+            ));
+        }
+        if !(100..=100_000).contains(&self.cache.max_entries) {
+            return Err(CoreError::Config(
+                "cache.max_entries must be between 100 and 100000".into(),
             ));
         }
 
@@ -101,6 +108,7 @@ impl Default for AppConfig {
             network: NetworkConfig::default(),
             translators: default_translators(),
             ocr: OcrConfig::default(),
+            cache: CacheConfig::default(),
             hotkeys: HotkeyConfig::default(),
             ui: UiConfig::default(),
         }
@@ -532,6 +540,37 @@ impl Default for OcrBackendConfig {
     fn default() -> Self {
         Self::SystemNative {
             language_hint: None,
+        }
+    }
+}
+
+/// Persistent translation & OCR cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Cache entry TTL in hours. `0` means entries never expire.
+    #[serde(default = "default_cache_ttl_hours")]
+    pub ttl_hours: u64,
+    /// Maximum number of entries retained per table (translation / OCR) via LRU eviction.
+    #[serde(default = "default_cache_max_entries")]
+    pub max_entries: u32,
+}
+
+const fn default_cache_ttl_hours() -> u64 {
+    168
+}
+
+const fn default_cache_max_entries() -> u32 {
+    2_000
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_hours: default_cache_ttl_hours(),
+            max_entries: default_cache_max_entries(),
         }
     }
 }

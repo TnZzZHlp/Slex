@@ -4,14 +4,15 @@ use std::time::{Duration, Instant};
 use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, Waker, WindowHandle};
 use rune_update::machine::View as UpdateView;
 use rune_update::service::{Answer as UpdateAnswer, Ticket as UpdateTicket, UpdaterService};
+use slex_core::cache::ocr_config_fingerprint;
 use slex_core::config::{
     OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind, default_system_ocr_name,
     default_vlm_ocr_prompt,
 };
 use slex_core::{
-    AppConfig, BackendCommand, BackendEvent, BackendHandle, ConfigStore, ImageData, Language,
-    LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode, Rect, RequestId,
-    SavedWindowPlacement, ThemePreference, TriggerSource,
+    AppConfig, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats, ConfigStore,
+    ImageData, Language, LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode, Rect,
+    RequestId, SavedWindowPlacement, ThemePreference, TriggerSource,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -97,6 +98,12 @@ pub const SETTINGS_LOG_LEVEL_OPTS: &[&str] = &[
     "Debug（调试）",
     "Trace（详细）",
 ];
+pub const SETTINGS_CACHE_TTL_OPTS: &[&str] = &[
+    "24 小时（1 天）",
+    "7 天（默认）",
+    "30 天",
+    "永不过期",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveScreen {
@@ -176,6 +183,7 @@ impl SourceGroup {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct ProviderItem {
     pub id: String,
@@ -188,6 +196,7 @@ pub struct ProviderItem {
     pub completed: bool,
     pub error: Option<String>,
     pub latency_ms: Option<u64>,
+    pub from_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +222,7 @@ pub struct OcrTranslationResult {
     pub error: Option<String>,
     pub streaming: bool,
     pub completed: bool,
+    pub from_cache: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -220,10 +230,15 @@ pub struct OcrEngineItem {
     pub id: String,
     pub name: String,
     pub group: OcrGroup,
+    pub config_fingerprint: String,
+    pub default_language_hint: Option<String>,
     pub recognized_text: String,
     pub translated_text: String,
     pub translations: Vec<OcrTranslationResult>,
     pub recognized_for_image_seq: Option<u64>,
+    pub recognized_lang_hint: Option<String>,
+    pub ocr_from_cache: bool,
+    pub ocr_latency_ms: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -776,6 +791,8 @@ pub struct OcrSession {
     pub request_id: Option<RequestId>,
     pub image_seq: u64,
     pub target_engine_id: Option<String>,
+    pub target_engine_fingerprint: Option<String>,
+    pub target_lang_hint: Option<String>,
     pub translation_provider_id: Option<String>,
     pub image_size: Option<(u32, u32)>,
     pub last_image: Option<ImageData>,
@@ -795,6 +812,8 @@ impl Default for OcrSession {
             request_id: None,
             image_seq: 0,
             target_engine_id: None,
+            target_engine_fingerprint: None,
+            target_lang_hint: None,
             translation_provider_id: None,
             image_size: None,
             last_image: None,
@@ -950,6 +969,13 @@ pub struct SlexAppState {
     pub mini_width_idx: usize,
     pub window_opacity_idx: usize,
     pub log_level_idx: usize,
+    pub cache_enabled: bool,
+    pub cache_ttl_idx: usize,
+    pub cache_ttl_dirty: bool,
+    pub cache_stats: Option<CacheStats>,
+    pub cache_stats_error: Option<String>,
+    pub cache_clearing: bool,
+    pub last_cache_event_seq: u64,
     pub ui_font_dirty: bool,
     pub ui_width_dirty: bool,
     pub ui_opacity_dirty: bool,
@@ -1062,6 +1088,8 @@ impl SlexAppState {
         let mini_width_idx = mini_width_to_idx(config.ui.mini_width);
         let window_opacity_idx = opacity_pct_to_idx(config.ui.window_opacity_pct);
         let log_level_idx = log_level_to_idx(config.ui.log_level);
+        let cache_enabled = config.cache.enabled;
+        let cache_ttl_idx = cache_ttl_to_idx(config.cache.ttl_hours);
         let default_window_pinned = config.ui.default_pinned;
         let auto_copy_result = config.ui.auto_copy_result;
         let auto_hide_on_blur = config.ui.auto_hide_on_blur;
@@ -1181,6 +1209,13 @@ impl SlexAppState {
             mini_width_idx,
             window_opacity_idx,
             log_level_idx,
+            cache_enabled,
+            cache_ttl_idx,
+            cache_ttl_dirty: false,
+            cache_stats: None,
+            cache_stats_error: None,
+            cache_clearing: false,
+            last_cache_event_seq: 0,
             ui_font_dirty: false,
             ui_width_dirty: false,
             ui_opacity_dirty: false,
@@ -1783,13 +1818,17 @@ impl SlexAppState {
         }
 
         // On-demand execution + per-engine result cache for the current screenshot:
-        // if an image is loaded and the newly selected engine has not yet recognized it,
-        // run OCR for this engine on demand; otherwise immediately show its cached result.
+        // if an image is loaded and the newly selected engine has not yet recognized it
+        // with the effective language hint (UI override or engine default), run OCR on demand.
         let current_image_seq = self.ocr_session.image_seq;
-        let already_cached = self
-            .ocr_engines
-            .get(idx)
-            .is_some_and(|e| e.recognized_for_image_seq == Some(current_image_seq));
+        let effective_lang_hint = self.ocr_engines.get(idx).and_then(|e| {
+            self.current_ocr_language_hint()
+                .or_else(|| e.default_language_hint.clone())
+        });
+        let already_cached = self.ocr_engines.get(idx).is_some_and(|e| {
+            e.recognized_for_image_seq == Some(current_image_seq)
+                && e.recognized_lang_hint == effective_lang_hint
+        });
 
         if already_cached {
             if self.ocr_session.running {
@@ -1806,7 +1845,7 @@ impl SlexAppState {
             } else {
                 OcrMode::SilentCopyToClipboard
             };
-            self.rerun_ocr_for_active_engine(img, mode);
+            self.rerun_ocr_for_active_engine(img, mode, false);
         }
     }
 
@@ -1993,6 +2032,7 @@ impl SlexAppState {
             p.completed = false;
             p.error = None;
             p.latency_ms = None;
+            p.from_cache = false;
         }
     }
 
@@ -2118,6 +2158,7 @@ impl SlexAppState {
         p.translation.clear();
         p.completed = false;
         p.latency_ms = None;
+        p.from_cache = false;
         p.streaming = true;
         self.translation_phase = TranslationPhase::Streaming;
         self.mini_notice = None;
@@ -2450,7 +2491,7 @@ impl SlexAppState {
             } else {
                 OcrMode::SilentCopyToClipboard
             };
-            self.rerun_ocr_for_active_engine(img, mode);
+            self.rerun_ocr_for_active_engine(img, mode, false);
         }
     }
 
@@ -2491,10 +2532,122 @@ impl SlexAppState {
         self.run_ocr_with_image_and_scale(image, mode, 1.0, None);
     }
 
+    /// Forces fresh OCR recognition on the current screenshot, bypassing the persistent OCR cache.
+    pub fn rerun_active_ocr_bypass_cache(&mut self) {
+        let Some(img) = self.ocr_session.last_image.clone() else {
+            self.ocr_notice = Some("当前没有可重新识别的图片".into());
+            return;
+        };
+        let mode = if self.ocr_auto_translate {
+            OcrMode::TranslateAndShow
+        } else {
+            OcrMode::SilentCopyToClipboard
+        };
+        self.rerun_ocr_for_active_engine(img, mode, true);
+    }
+
+    /// Queries the backend for up-to-date SQLite cache statistics.
+    pub fn request_cache_stats(&mut self) {
+        if self.is_demo_scene {
+            return;
+        }
+        if self.config_load_error.is_some() {
+            self.cache_stats_error = Some("配置文件加载失败，已禁止访问本地缓存".into());
+            return;
+        }
+        self.cache_stats_error = None;
+        if !self.send_backend_cmd_to(BackendCommand::QueryCacheStats, NoticeTarget::Settings) {
+            self.cache_stats_error = Some("后端未就绪".into());
+        }
+    }
+
+    /// Requests the backend to clear all cached translation and OCR entries.
+    pub fn clear_cache(&mut self) {
+        if self.is_demo_scene || self.cache_clearing {
+            return;
+        }
+        if self.config_load_error.is_some() {
+            let msg = "配置文件加载失败，无法管理或清空本地缓存".to_string();
+            self.cache_stats_error = Some(msg.clone());
+            self.settings_notice = Some(msg);
+            return;
+        }
+        self.cache_clearing = true;
+        self.cache_stats_error = None;
+        if !self.send_backend_cmd_to(BackendCommand::ClearCache, NoticeTarget::Settings) {
+            self.cache_clearing = false;
+        }
+    }
+
+    /// Returns the display label for the cache TTL dropdown, preserving custom non-preset
+    /// `ttl_hours` values from `config.toml` until the user explicitly selects a new preset.
+    pub fn cache_ttl_display_label(&self) -> String {
+        if !self.cache_ttl_dirty {
+            let ttl = self.config.cache.ttl_hours;
+            if !matches!(ttl, 0 | 24 | 168 | 720) {
+                return format!("{ttl} 小时（自定义）");
+            }
+        }
+        SETTINGS_CACHE_TTL_OPTS
+            .get(self.cache_ttl_idx)
+            .copied()
+            .unwrap_or("7 天（默认）")
+            .to_string()
+    }
+
+    /// Returns `true` if the currently visible OCR panel content (original or translated) came from cache.
+    pub fn is_active_ocr_from_cache(&self) -> bool {
+        let Some(eng) = self.active_ocr_engine() else {
+            return false;
+        };
+        match self.ocr_mode {
+            OcrOutputMode::Original => {
+                !eng.recognized_text.is_empty() && eng.ocr_from_cache
+            }
+            OcrOutputMode::Translated => {
+                if let Some(pid) = self.active_ocr_translation_provider_id()
+                    && let Some(tr) = eng.translations.iter().find(|t| t.provider_id == pid)
+                {
+                    return tr.completed && !tr.text.is_empty() && tr.from_cache;
+                }
+                false
+            }
+        }
+    }
+
+    /// Formats cache statistics for display in Settings.
+    pub fn cache_stats_summary(&self) -> String {
+        if self.cache_clearing {
+            return "正在清空缓存并压缩数据库...".into();
+        }
+        if let Some(err) = self.cache_stats_error.as_deref() {
+            return format!("缓存不可用：{err}");
+        }
+        self.cache_stats.map_or_else(
+            || "统计加载中...".into(),
+            |stats| {
+                format!(
+                    "翻译 {} 条 · OCR {} 条 · 占用 {}",
+                    stats.translation_entries,
+                    stats.ocr_entries,
+                    format_bytes(stats.db_size_bytes),
+                )
+            },
+        )
+    }
+
     /// Re-runs OCR on the current screenshot using the currently selected OCR engine,
     /// preserving the preview viewport transform and cached results of other engines.
-    fn rerun_ocr_for_active_engine(&mut self, image: ImageData, mode: OcrMode) {
-        let Some(target_engine_id) = self.active_ocr_engine().map(|e| e.id.clone()) else {
+    fn rerun_ocr_for_active_engine(
+        &mut self,
+        image: ImageData,
+        mode: OcrMode,
+        bypass_cache: bool,
+    ) {
+        let Some((target_engine_id, target_engine_fp, default_lang_hint)) = self
+            .active_ocr_engine()
+            .map(|e| (e.id.clone(), e.config_fingerprint.clone(), e.default_language_hint.clone()))
+        else {
             self.ocr_session.running = false;
             self.ocr_session.error = Some("未启用任何 OCR 引擎，请先在「设置 → OCR 引擎」中启用".into());
             self.ocr_notice = self.ocr_session.error.clone();
@@ -2504,8 +2657,11 @@ impl SlexAppState {
         self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
         let client_seq = self.ocr_submit_seq;
         let lang_hint = self.current_ocr_language_hint();
+        let effective_lang_hint = lang_hint.clone().or(default_lang_hint);
         self.ocr_session.request_id = None;
         self.ocr_session.target_engine_id = Some(target_engine_id.clone());
+        self.ocr_session.target_engine_fingerprint = Some(target_engine_fp);
+        self.ocr_session.target_lang_hint = effective_lang_hint;
         self.ocr_session.translation_provider_id = None;
         self.ocr_session.running = true;
         self.ocr_session.error = None;
@@ -2519,6 +2675,9 @@ impl SlexAppState {
             eng.translated_text.clear();
             eng.translations.clear();
             eng.recognized_for_image_seq = None;
+            eng.recognized_lang_hint = None;
+            eng.ocr_from_cache = false;
+            eng.ocr_latency_ms = None;
             eng.error = None;
         }
         self.ocr_notice = None;
@@ -2530,6 +2689,7 @@ impl SlexAppState {
                 language_hint: lang_hint,
                 engine_id: Some(target_engine_id),
                 client_seq,
+                bypass_cache,
             },
             NoticeTarget::Ocr,
         ) {
@@ -2556,10 +2716,19 @@ impl SlexAppState {
             self.active_ocr_engine_idx = 0;
         }
         let target_engine_id = self.active_ocr_engine().map(|e| e.id.clone());
+        let target_engine_fp = self
+            .active_ocr_engine()
+            .map(|e| e.config_fingerprint.clone());
+        let effective_lang_hint = lang_hint.clone().or_else(|| {
+            self.active_ocr_engine()
+                .and_then(|e| e.default_language_hint.clone())
+        });
 
         self.ocr_session = OcrSession {
             image_seq: next_image_seq,
             target_engine_id: target_engine_id.clone(),
+            target_engine_fingerprint: target_engine_fp,
+            target_lang_hint: effective_lang_hint,
             image_size: Some(dims),
             last_image: Some(image.clone()),
             preview_pixels: Some(preview_pixels),
@@ -2573,6 +2742,9 @@ impl SlexAppState {
             eng.translated_text.clear();
             eng.translations.clear();
             eng.recognized_for_image_seq = None;
+            eng.recognized_lang_hint = None;
+            eng.ocr_from_cache = false;
+            eng.ocr_latency_ms = None;
             eng.error = None;
         }
         self.ocr_notice = None;
@@ -2584,6 +2756,7 @@ impl SlexAppState {
                 language_hint: lang_hint,
                 engine_id: target_engine_id,
                 client_seq,
+                bypass_cache: false,
             },
             NoticeTarget::Ocr,
         ) {
@@ -2737,6 +2910,7 @@ impl SlexAppState {
                 item.completed = old.completed;
                 item.error.clone_from(&old.error);
                 item.latency_ms = old.latency_ms;
+                item.from_cache = old.from_cache;
             }
         }
         self.providers = merged;
@@ -2759,21 +2933,40 @@ impl SlexAppState {
         let prev_ocr_engines = std::mem::take(&mut self.ocr_engines);
         let mut merged_ocr = production_ocr_engines_from_config(&candidate.ocr.engines);
         for item in &mut merged_ocr {
-            if let Some(old) = prev_ocr_engines.iter().find(|e| e.id == item.id) {
+            if let Some(old) = prev_ocr_engines.iter().find(|e| {
+                e.id == item.id
+                    && e.config_fingerprint == item.config_fingerprint
+                    && e.default_language_hint == item.default_language_hint
+            }) {
                 item.recognized_text.clone_from(&old.recognized_text);
                 item.translated_text.clone_from(&old.translated_text);
                 item.translations.clone_from(&old.translations);
+                item.ocr_from_cache = old.ocr_from_cache;
+                item.ocr_latency_ms = old.ocr_latency_ms;
                 item.recognized_for_image_seq = old.recognized_for_image_seq;
+                item.recognized_lang_hint.clone_from(&old.recognized_lang_hint);
                 item.error.clone_from(&old.error);
             }
         }
-        let running_target_removed = self.ocr_session.running
-            && self
-                .ocr_session
-                .target_engine_id
-                .as_deref()
-                .is_some_and(|tid| !merged_ocr.iter().any(|e| e.id == tid));
-        if running_target_removed {
+        let running_target_invalidated = self.ocr_session.running
+            && self.ocr_session.target_engine_id.as_deref().is_some_and(|tid| {
+                let Some(updated) = merged_ocr.iter().find(|e| e.id == tid) else {
+                    return true;
+                };
+                if self
+                    .ocr_session
+                    .target_engine_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| fp != updated.config_fingerprint)
+                {
+                    return true;
+                }
+                let new_effective_lang = self
+                    .current_ocr_language_hint()
+                    .or_else(|| updated.default_language_hint.clone());
+                new_effective_lang != self.ocr_session.target_lang_hint
+            });
+        if running_target_invalidated {
             self.cancel_pending_ocr();
             let _ = self.send_backend_cmd_to(BackendCommand::CancelOcr, NoticeTarget::Ocr);
         }
@@ -2794,6 +2987,7 @@ impl SlexAppState {
             self.ui_font_dirty = false;
             self.ui_width_dirty = false;
             self.ui_opacity_dirty = false;
+            self.cache_ttl_dirty = false;
         }
         self.config = candidate;
         self.last_failed_candidate = None;
@@ -3377,6 +3571,10 @@ impl SlexAppState {
         cfg.ui.auto_copy_result = self.auto_copy_result;
         cfg.ui.auto_hide_on_blur = self.auto_hide_on_blur;
         cfg.ui.log_level = idx_to_log_level(self.log_level_idx);
+        cfg.cache.enabled = self.cache_enabled;
+        if self.cache_ttl_dirty {
+            cfg.cache.ttl_hours = idx_to_cache_ttl(self.cache_ttl_idx);
+        }
         cfg.ui.mini_window = self.saved_mini_placement;
         cfg.ui.ocr_window = self.saved_ocr_placement;
         cfg.ui.settings_window = self.saved_settings_placement;
@@ -3566,6 +3764,7 @@ impl SlexAppState {
                                 error: None,
                                 streaming: true,
                                 completed: false,
+                                from_cache: false,
                             })
                             .collect();
                     }
@@ -3589,6 +3788,7 @@ impl SlexAppState {
                     p.completed = false;
                     p.error = None;
                     p.latency_ms = None;
+                    p.from_cache = false;
                 }
 
                 let mut dispatched_ids = Vec::with_capacity(providers.len());
@@ -3598,6 +3798,7 @@ impl SlexAppState {
                         item.streaming = true;
                         item.completed = false;
                         item.error = None;
+                        item.from_cache = false;
                         item.translation.clear();
                     } else {
                         self.providers.push(ProviderItem {
@@ -3611,6 +3812,7 @@ impl SlexAppState {
                             completed: false,
                             error: None,
                             latency_ms: None,
+                            from_cache: false,
                         });
                     }
                 }
@@ -3680,6 +3882,7 @@ impl SlexAppState {
                                             error: None,
                                             streaming: true,
                                             completed: false,
+                                            from_cache: false,
                                         });
                                     }
                                     if is_active {
@@ -3707,6 +3910,7 @@ impl SlexAppState {
                 provider_id,
                 full_text,
                 latency_ms,
+                from_cache,
                 ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
@@ -3734,6 +3938,7 @@ impl SlexAppState {
                                         tr.text.clone_from(&full_text);
                                         tr.streaming = false;
                                         tr.completed = true;
+                                        tr.from_cache = from_cache;
                                         tr.error = None;
                                     } else {
                                         eng.translations.push(OcrTranslationResult {
@@ -3743,6 +3948,7 @@ impl SlexAppState {
                                             error: None,
                                             streaming: false,
                                             completed: true,
+                                            from_cache,
                                         });
                                     }
                                     if is_active {
@@ -3763,6 +3969,7 @@ impl SlexAppState {
                             item.completed = true;
                             item.error = None;
                             item.latency_ms = Some(latency_ms);
+                            item.from_cache = from_cache;
                             true
                         });
                 }
@@ -3808,6 +4015,7 @@ impl SlexAppState {
                                             error: Some(formatted_err),
                                             streaming: false,
                                             completed: false,
+                                            from_cache: false,
                                         });
                                     }
                                     if is_active {
@@ -3890,8 +4098,9 @@ impl SlexAppState {
                 client_seq,
                 engine_id,
                 text,
+                latency_ms,
                 mode,
-                ..
+                from_cache,
             } => {
                 // Reject late OCR completions if generation mismatches or OCR was cancelled.
                 if !self.ocr_session.running
@@ -3910,11 +4119,19 @@ impl SlexAppState {
                     Some(engine_id)
                 };
                 let current_image_seq = self.ocr_session.image_seq;
+                let completed_lang_hint = self.ocr_session.target_lang_hint.clone();
+                let expected_fp = self.ocr_session.target_engine_fingerprint.clone();
                 if let Some(tid) = resolved_id.as_deref()
                     && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == tid)
+                    && expected_fp
+                        .as_deref()
+                        .is_none_or(|fp| fp == eng.config_fingerprint)
                 {
                     eng.recognized_text.clone_from(&text);
                     eng.recognized_for_image_seq = Some(current_image_seq);
+                    eng.recognized_lang_hint = completed_lang_hint;
+                    eng.ocr_from_cache = from_cache;
+                    eng.ocr_latency_ms = Some(latency_ms);
                     eng.error = None;
                 }
                 if text.trim().is_empty() {
@@ -4068,6 +4285,42 @@ impl SlexAppState {
                 if self.auto_save_pending_after_apply {
                     self.auto_save_pending_after_apply = false;
                     self.auto_save_due_at = Some(self.clock_now + 0.10);
+                }
+                true
+            }
+            BackendEvent::CacheStatsUpdated { stats, seq } => {
+                if seq != 0 && seq < self.last_cache_event_seq {
+                    return false;
+                }
+                self.last_cache_event_seq = self.last_cache_event_seq.max(seq);
+                self.cache_stats = Some(stats);
+                self.cache_stats_error = None;
+                true
+            }
+            BackendEvent::CacheCleared { stats, seq } => {
+                if seq != 0 && seq < self.last_cache_event_seq {
+                    return false;
+                }
+                self.last_cache_event_seq = self.last_cache_event_seq.max(seq);
+                self.cache_clearing = false;
+                self.cache_stats = Some(stats);
+                self.cache_stats_error = None;
+                true
+            }
+            BackendEvent::CacheError { op, seq, error } => {
+                if seq != 0 && seq < self.last_cache_event_seq {
+                    return false;
+                }
+                self.last_cache_event_seq = self.last_cache_event_seq.max(seq);
+                match op {
+                    CacheOpKind::QueryStats => {
+                        self.cache_stats_error = Some(error);
+                    }
+                    CacheOpKind::Clear => {
+                        self.cache_clearing = false;
+                        self.cache_stats_error = Some(error.clone());
+                        self.settings_notice = Some(format!("清空缓存失败：{error}"));
+                    }
                 }
                 true
             }
@@ -4391,6 +4644,7 @@ fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> 
                 completed: false,
                 error: None,
                 latency_ms: None,
+                from_cache: false,
             }
         })
         .collect()
@@ -4481,20 +4735,26 @@ fn production_ocr_engines_from_config(engines: &[OcrEngineConfig]) -> Vec<OcrEng
         .iter()
         .filter(|e| e.enabled)
         .map(|e| {
-            let group = match &e.kind {
-                OcrBackendConfig::VlmOpenAi { .. } => OcrGroup::Vlm,
-                OcrBackendConfig::SystemNative { .. } | OcrBackendConfig::Mock { .. } => {
-                    OcrGroup::Local
+            let (group, default_language_hint) = match &e.kind {
+                OcrBackendConfig::VlmOpenAi { .. } => (OcrGroup::Vlm, None),
+                OcrBackendConfig::SystemNative { language_hint } => {
+                    (OcrGroup::Local, language_hint.clone())
                 }
+                OcrBackendConfig::Mock { .. } => (OcrGroup::Local, None),
             };
             OcrEngineItem {
                 id: e.id.clone(),
                 name: e.name.clone(),
                 group,
+                config_fingerprint: ocr_config_fingerprint(e, None),
+                default_language_hint,
                 recognized_text: String::new(),
                 translated_text: String::new(),
                 translations: Vec::new(),
                 recognized_for_image_seq: None,
+                recognized_lang_hint: None,
+                ocr_from_cache: false,
+                ocr_latency_ms: None,
                 error: None,
             }
         })
@@ -4514,6 +4774,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(142),
+            from_cache: false,
         },
         ProviderItem {
             id: "google".into(),
@@ -4526,6 +4787,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(118),
+            from_cache: false,
         },
         ProviderItem {
             id: "youdao".into(),
@@ -4538,6 +4800,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(156),
+            from_cache: false,
         },
         ProviderItem {
             id: "baidu".into(),
@@ -4550,6 +4813,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(184),
+            from_cache: false,
         },
         ProviderItem {
             id: "openai".into(),
@@ -4562,6 +4826,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(320),
+            from_cache: false,
         },
         ProviderItem {
             id: "claude".into(),
@@ -4574,6 +4839,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(348),
+            from_cache: false,
         },
         ProviderItem {
             id: "gemini".into(),
@@ -4586,6 +4852,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(290),
+            from_cache: false,
         },
         ProviderItem {
             id: "deepseek".into(),
@@ -4598,6 +4865,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(410),
+            from_cache: false,
         },
         ProviderItem {
             id: "qwen".into(),
@@ -4610,6 +4878,7 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             completed: true,
             error: None,
             latency_ms: Some(275),
+            from_cache: false,
         },
     ]
 }
@@ -4623,80 +4892,120 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "apple-vision".into(),
             name: "Apple Vision".into(),
             group: OcrGroup::Local,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "paddle-ocr".into(),
             name: "PaddleOCR".into(),
             group: OcrGroup::Local,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "rapid-ocr".into(),
             name: "RapidOCR".into(),
             group: OcrGroup::Local,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "tesseract".into(),
             name: "Tesseract".into(),
             group: OcrGroup::Local,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "gpt4o-vision".into(),
             name: "GPT-4o Vision".into(),
             group: OcrGroup::Vlm,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "claude-vision".into(),
             name: "Claude 3.5".into(),
             group: OcrGroup::Vlm,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "gemini-vision".into(),
             name: "Gemini 2.0".into(),
             group: OcrGroup::Vlm,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
         OcrEngineItem {
             id: "qwen-vl".into(),
             name: "Qwen-VL".into(),
             group: OcrGroup::Vlm,
+            config_fingerprint: String::new(),
+            default_language_hint: None,
             recognized_text: original.into(),
             translated_text: translated.into(),
             translations: Vec::new(),
             recognized_for_image_seq: Some(0),
+            recognized_lang_hint: None,
+            ocr_from_cache: false,
+            ocr_latency_ms: None,
             error: None,
         },
     ]
@@ -4719,5 +5028,43 @@ const fn idx_to_log_level(idx: usize) -> LogLevel {
         3 => LogLevel::Debug,
         4 => LogLevel::Trace,
         _ => LogLevel::Info,
+    }
+}
+
+const fn cache_ttl_to_idx(ttl_hours: u64) -> usize {
+    match ttl_hours {
+        0 => 3,
+        1..=24 => 0,
+        25..=168 => 1,
+        _ => 2,
+    }
+}
+
+const fn idx_to_cache_ttl(idx: usize) -> u64 {
+    match idx {
+        0 => 24,
+        2 => 720,
+        3 => 0,
+        _ => 168,
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        let kb = bytes / KIB;
+        let frac = ((bytes % KIB) * 10) / KIB;
+        if frac == 0 {
+            format!("{kb} KB")
+        } else {
+            format!("{kb}.{frac} KB")
+        }
+    } else {
+        let mb = bytes / MIB;
+        let frac = ((bytes % MIB) * 10) / MIB;
+        format!("{mb}.{frac} MB")
     }
 }

@@ -198,6 +198,7 @@ fn clear_source_rejects_stale_events_and_swap_never_produces_same_language() {
         attempt_id: AttemptId(1),
         full_text: "过期的译文".into(),
         latency_ms: 10,
+        from_cache: false,
     }));
     assert_eq!(st.active_provider().unwrap().translation, "");
 }
@@ -381,7 +382,8 @@ fn independent_windows_render_borderless_translucent_views_and_separate_pins() {
             text: "Silent OCR".into(),
             latency_ms: 12,
             mode: OcrMode::SilentCopyToClipboard,
-        });
+            from_cache: false,
+    });
     assert!(ocr_rt.state.ocr_copied_feedback);
 
     // 3. Independent Settings window renders tabs & close button without navigating away from Mini
@@ -473,6 +475,7 @@ fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_part
         text: "Late OCR".into(),
         latency_ms: 10,
         mode: OcrMode::SilentCopyToClipboard,
+        from_cache: false,
     }));
     assert!(!st.ocr_copied_feedback);
     assert!(st.ocr_session.running);
@@ -553,6 +556,7 @@ fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_part
         text: "Midflight OCR".into(),
         latency_ms: 10,
         mode: OcrMode::TranslateAndShow,
+        from_cache: false,
     }));
     assert!(st.ocr_session.running);
 }
@@ -943,6 +947,7 @@ fn region_capture_crop_math_and_ocr_live_preview_work() {
         text: "STALE_OCR_TEXT".into(),
         mode: OcrMode::SilentCopyToClipboard,
         latency_ms: 12,
+        from_cache: false,
     });
     assert_ne!(
         st.active_ocr_engine().unwrap().recognized_text,
@@ -956,6 +961,7 @@ fn region_capture_crop_math_and_ocr_live_preview_work() {
         text: "FRESH_JA_TEXT".into(),
         mode: OcrMode::SilentCopyToClipboard,
         latency_ms: 15,
+        from_cache: false,
     });
     assert_eq!(
         st.active_ocr_engine().unwrap().recognized_text,
@@ -1113,6 +1119,7 @@ fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
             completed: false,
             error: Some("network timeout".into()),
             latency_ms: None,
+            from_cache: false,
         });
     } else {
         st.providers[1].enabled = true;
@@ -1334,6 +1341,7 @@ fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
         text: "   \n ".into(),
         mode: OcrMode::TranslateAndShow,
         latency_ms: 8,
+        from_cache: false,
     });
     assert!(
         !st_empty.ocr_session.running,
@@ -1833,6 +1841,7 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
         text: "Result from engine 0".into(),
         latency_ms: 10,
         mode: OcrMode::SilentCopyToClipboard,
+        from_cache: false,
     }));
     assert_eq!(st.current_ocr_display_text(), "Result from engine 0");
 
@@ -1850,6 +1859,7 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
         text: "Result from engine 1".into(),
         latency_ms: 20,
         mode: OcrMode::SilentCopyToClipboard,
+        from_cache: false,
     }));
     assert_eq!(st.current_ocr_display_text(), "Result from engine 1");
 
@@ -1924,6 +1934,7 @@ fn ocr_output_mode_remembers_last_selection_across_runs_and_restarts() {
         text: "First OCR".into(),
         latency_ms: 5,
         mode: OcrMode::TranslateAndShow,
+        from_cache: false,
     }));
     assert_eq!(st.ocr_mode, OcrOutputMode::Original);
 
@@ -1943,6 +1954,7 @@ fn ocr_output_mode_remembers_last_selection_across_runs_and_restarts() {
         text: "Second OCR".into(),
         latency_ms: 5,
         mode: OcrMode::TranslateAndShow,
+        from_cache: false,
     }));
     assert_eq!(st.ocr_mode, OcrOutputMode::Translated);
 
@@ -2395,6 +2407,7 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
         text: "Recognized OCR text".into(),
         latency_ms: 12,
         mode: OcrMode::TranslateAndShow,
+        from_cache: false,
     }));
     assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
         request_id: RequestId(100),
@@ -2432,6 +2445,7 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
         attempt_id: AttemptId(1),
         full_text: "OpenAI 译文结果".into(),
         latency_ms: 42,
+        from_cache: false,
     }));
     assert!(st.apply_backend_event(BackendEvent::TranslationFinished {
         request_id: RequestId(100),
@@ -2587,4 +2601,135 @@ fn ocr_markdown_and_katex_render_toggle_and_copy_raw_source() {
     assert!(rt.state.ocr_render_markdown);
     rt.frame(0.2);
     assert!(rt.find("ocr-result-markdown").is_some());
+}
+
+#[test]
+fn cache_ui_badges_and_settings_controls_work() {
+    let path = temp_config_path("cache-ui-badges");
+    let mut cfg = AppConfig::default();
+    cfg.cache.ttl_hours = 48; // Custom non-preset TTL
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+    assert_eq!(st.cache_ttl_display_label(), "48 小时（自定义）");
+    st.cache_stats = Some(slex_core::CacheStats {
+        translation_entries: 12,
+        ocr_entries: 3,
+        db_size_bytes: 2048,
+    });
+    assert!(st.cache_stats_summary().contains("翻译 12 条"));
+    assert!(st.cache_stats_summary().contains("OCR 3 条"));
+
+    // Simulate cached translation completion -> from_cache reflected in ProviderItem.
+    st.mini_submit_seq = 1;
+    st.source_input = rune::TextEdit::new("hello");
+    st.translation_phase = state::TranslationPhase::Submitting;
+    let first_pid = st.providers[0].id.clone();
+    st.active_provider_id = Some(first_pid.clone());
+    assert!(st.apply_backend_event(BackendEvent::TranslationStarted {
+        request_id: RequestId(1),
+        client_seq: 1,
+        slot: slex_core::OperationSlot::Translation,
+        raw_text: "hello".into(),
+        cleaned_text: "hello".into(),
+        source_lang: slex_core::Language::En,
+        target_lang: slex_core::Language::ZhCn,
+        trigger: slex_core::TriggerSource::ManualInput,
+        providers: vec![slex_core::ProviderDescriptor {
+            id: first_pid.clone(),
+            name: st.providers[0].name.clone(),
+            supports_streaming: false,
+        }],
+    }));
+    assert!(st.apply_backend_event(BackendEvent::ProviderCompleted {
+        request_id: RequestId(1),
+        provider_id: first_pid,
+        attempt_id: AttemptId(1),
+        full_text: "你好".into(),
+        latency_ms: 0,
+        from_cache: true,
+    }));
+    assert!(st.providers[0].from_cache);
+
+    // Simulate cached OCR completion -> is_active_ocr_from_cache() is true and renders badge.
+    st.ocr_submit_seq = 1;
+    st.ocr_session.running = true;
+    st.ocr_session.image_seq = 1;
+    st.ocr_session.last_image = Some(slex_core::ImageData::new_rgba(2, 2, vec![1; 16]).unwrap());
+    let ocr_id = st.ocr_engines[0].id.clone();
+    assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+        request_id: RequestId(2),
+        client_seq: 1,
+        engine_id: ocr_id,
+        text: "Cached OCR text".into(),
+        latency_ms: 1,
+        mode: OcrMode::SilentCopyToClipboard,
+        from_cache: true,
+    }));
+    assert!(st.is_active_ocr_from_cache());
+
+    // Mini window renders refresh-bypass-cache button for cached translation.
+    let mut mini_rt = Runtime::new(
+        st,
+        windows::view_mini_window,
+        windows::MINI_DEFAULT_SIZE,
+        Env::default(),
+    );
+    mini_rt.frame(0.0);
+    assert!(mini_rt.find("mini-refresh-provider").is_some());
+
+    // OCR window renders cache badge and rerun button.
+    let mut ocr_rt = Runtime::new(
+        mini_rt.state,
+        windows::view_ocr_window,
+        (840.0, 480.0),
+        Env::default(),
+    );
+    ocr_rt.frame(0.0);
+    assert!(ocr_rt.find("ocr-cache-badge").is_some());
+    assert!(ocr_rt.find("ocr-rerun").is_some());
+
+    // CacheCleared (seq=2) updates stats; stale CacheStatsUpdated (seq=1) MUST be ignored!
+    assert!(ocr_rt.state.apply_backend_event(BackendEvent::CacheCleared {
+        stats: slex_core::CacheStats::default(),
+        seq: 2,
+    }));
+    assert!(!ocr_rt.state.cache_clearing);
+    assert_eq!(
+        ocr_rt.state.cache_stats,
+        Some(slex_core::CacheStats::default())
+    );
+    assert!(!ocr_rt
+        .state
+        .apply_backend_event(BackendEvent::CacheStatsUpdated {
+            stats: slex_core::CacheStats {
+                translation_entries: 99,
+                ocr_entries: 99,
+                db_size_bytes: 9999,
+            },
+            seq: 1,
+        }));
+    assert_eq!(
+        ocr_rt.state.cache_stats,
+        Some(slex_core::CacheStats::default())
+    );
+
+    // QueryStats error must NOT reset cache_clearing or overwrite unrelated settings_notice.
+    ocr_rt.state.cache_clearing = true;
+    ocr_rt.state.settings_notice = Some("existing save error".into());
+    assert!(ocr_rt.state.apply_backend_event(BackendEvent::CacheError {
+        op: slex_core::CacheOpKind::QueryStats,
+        seq: 3,
+        error: "db locked".into(),
+    }));
+    assert!(ocr_rt.state.cache_clearing);
+    assert_eq!(
+        ocr_rt.state.settings_notice.as_deref(),
+        Some("existing save error")
+    );
+    assert_eq!(
+        ocr_rt.state.cache_stats_error.as_deref(),
+        Some("db locked")
+    );
 }
