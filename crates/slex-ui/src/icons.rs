@@ -1,5 +1,45 @@
 use rune::Icon;
 
+/// Embedded 512×512 PNG application icon (light / default variant).
+pub const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../../assets/icons/slex-icon.png");
+
+/// Embedded 512×512 PNG application icon (dark-appearance variant for macOS Dock).
+pub const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../../assets/icons/slex-icon-dark.png");
+
+/// Embedded 128×128 monochrome template PNG used to construct multi-DPI system tray icons.
+pub const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/slex-tray.png");
+
+/// Registers the Slex application icon with Rune before opening any windows.
+///
+/// - **Windows (with embedded PE icon resource)**: loads icon resource `1` directly via Win32
+///   `LoadImageW` so taskbar, title bar, Alt+Tab, and Explorer share the exact same icon with
+///   zero startup PNG decode overhead.
+/// - **macOS**: installs a light/dark [`rune::AppIcon::Pair`] that follows system Appearance in
+///   the Dock and App Switcher.
+/// - **Linux & Windows fallback**: decodes the embedded PNG for window/taskbar icons.
+pub fn install_app_icon() {
+    #[cfg(all(target_os = "windows", slex_win_icon_res))]
+    {
+        rune::set_app_icon_resource(1);
+    }
+
+    #[cfg(not(all(target_os = "windows", slex_win_icon_res)))]
+    {
+        if let Err(e) = rune::set_app_icon_choice(rune::AppIcon::Pair {
+            light: APP_ICON_LIGHT_PNG.to_vec(),
+            dark: APP_ICON_DARK_PNG.to_vec(),
+        }) {
+            tracing::warn!("failed to set application icon: {e}");
+        }
+    }
+}
+
+/// Geometric Slex brand mark matching `assets/icons/slex-icon.svg`.
+pub static APP_LOGO: Icon = Icon::svg(
+    "slex_logo",
+    r#"<svg viewBox="0 0 100 100" fill="none" stroke="currentColor" stroke-width="12.5" stroke-linecap="round" stroke-linejoin="round"><path d="M 65.5 31.5 C 63.5 24.5, 57.5 23.0, 50.0 23.0 C 37.5 23.0, 32.5 31.0, 34.5 39.0 C 36.5 46.0, 43.0 48.0, 50.0 50.0 C 57.0 52.0, 63.5 54.0, 65.5 61.0 C 67.5 69.0, 62.5 77.0, 50.0 77.0 C 42.5 77.0, 36.5 75.5, 34.5 68.5"/></svg>"#,
+);
+
 /// Minimalist 24x24 stroke/fill icons matching Material Symbols Outlined from the Stitch screens.
 pub static SWAP_HORIZ: Icon = Icon::svg(
     "swap_horiz",

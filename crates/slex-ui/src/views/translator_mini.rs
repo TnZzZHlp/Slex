@@ -88,7 +88,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         |st| st.mini_dropdown = None,
         |st, idx| {
             if let Some((lang, _)) = SOURCE_LANG_CHOICES.get(idx) {
-                st.source_lang = lang.clone();
+                st.set_mini_source_lang(lang.clone());
             }
             st.mini_dropdown = None;
             st.trigger_translate();
@@ -128,7 +128,7 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         |st| st.mini_dropdown = None,
         |st, idx| {
             if let Some((lang, _)) = TARGET_LANG_CHOICES.get(idx) {
-                st.target_lang = lang.clone();
+                st.set_mini_target_lang(lang.clone());
             }
             st.mini_dropdown = None;
             st.trigger_translate();
@@ -450,11 +450,11 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
                     .window_drag()
                     .child(
                         row()
-                            .size(16.0, 16.0)
+                            .size(18.0, 18.0)
                             .center()
                             .radius(4.0)
                             .fill(t.primary)
-                            .child(text("S").font(typo::LABEL_SM).color(t.on_primary)),
+                            .child(icon(&icons::APP_LOGO, 14.0).color(t.on_primary)),
                     )
                     .child(text("Slex").font(typo::TITLE_SM).color(t.text_primary)),
             )
@@ -512,11 +512,14 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             .key("mini-window-card")
             .w_full()
             .h_full()
-            .radius(12.0)
-            .fill(t.window_bg)
-            .border(1.0, t.border)
-            .clip_rounded(12.0)
-            .child(drag_header);
+            .fill(t.window_bg);
+        if windows::uses_custom_window_frame() {
+            surface = surface
+                .radius(12.0)
+                .border(1.0, t.border)
+                .clip_rounded(12.0);
+        }
+        surface = surface.child(drag_header);
         if windows::uses_element_system_material() {
             surface = surface.system_material(SystemMaterial::Popover);
         }

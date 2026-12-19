@@ -48,6 +48,15 @@ pub const fn uses_element_system_material() -> bool {
     matches!(platform_window_backdrop(), WindowBackdrop::None)
 }
 
+/// Whether production borderless windows should draw their own rounded outer border/clip.
+///
+/// On Windows 11, `undecorated_shadow(true)` with `WindowBackdrop::Acrylic` already applies
+/// native DWM rounded corners (8 px) and a 1 px window border; adding a second 12 px rounded
+/// border inside the client rect causes double top borders and mismatched corner arcs.
+pub const fn uses_custom_window_frame() -> bool {
+    !cfg!(target_os = "windows")
+}
+
 /// Shared borderless, transparent window options used across Translator, OCR, and Settings windows.
 pub fn borderless_window_options(always_on_top: bool, min_size: (f32, f32)) -> WindowOptions {
     WindowOptions::default()

@@ -2217,3 +2217,106 @@ fn mini_hides_lower_panel_when_empty_and_auto_translates_without_enter() {
         "persisted placement must retain expanded height during programmatic resize"
     );
 }
+
+#[test]
+fn app_and_tray_icon_assets_decode_and_register_cleanly() {
+    assert!(slex_ui::icons::APP_ICON_LIGHT_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(slex_ui::icons::APP_ICON_DARK_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(slex_ui::icons::TRAY_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let tray_icon = slex_ui::shell::build_slex_tray_icon();
+    assert_eq!(tray_icon.width, 22);
+    assert_eq!(tray_icon.height, 22);
+    assert!(tray_icon.template);
+    assert_eq!(tray_icon.variants.len(), 4);
+
+    let res = rune::set_app_icon_choice(rune::AppIcon::Pair {
+        light: slex_ui::icons::APP_ICON_LIGHT_PNG.to_vec(),
+        dark: slex_ui::icons::APP_ICON_DARK_PNG.to_vec(),
+    });
+    assert!(res.is_ok(), "set_app_icon_choice failed: {res:?}");
+}
+
+#[test]
+fn quick_translator_and_ocr_selections_persist_across_restart() {
+    let path = temp_config_path("quick-selections-persist");
+    let cfg = AppConfig {
+        translators: vec![
+            slex_core::config::TranslatorConfig {
+                id: "google".into(),
+                name: "Google Translate".into(),
+                enabled: true,
+                kind: slex_core::config::TranslatorKind::Mock {
+                    latency_ms: 1,
+                    chunk_delay_ms: 1,
+                    simulate_error: None,
+                },
+            },
+            slex_core::config::TranslatorConfig {
+                id: "llm_custom".into(),
+                name: "LLM".into(),
+                enabled: true,
+                kind: slex_core::config::TranslatorKind::Mock {
+                    latency_ms: 1,
+                    chunk_delay_ms: 1,
+                    simulate_error: None,
+                },
+            },
+        ],
+        ocr: slex_core::config::OcrConfig {
+            engines: vec![
+                slex_core::config::OcrEngineConfig {
+                    id: "system_native".into(),
+                    name: "Windows OCR".into(),
+                    enabled: true,
+                    kind: slex_core::config::OcrBackendConfig::Mock {
+                        fixed_text: "sys".into(),
+                    },
+                },
+                slex_core::config::OcrEngineConfig {
+                    id: "vlm_ocr".into(),
+                    name: "VLM OCR".into(),
+                    enabled: true,
+                    kind: slex_core::config::OcrBackendConfig::Mock {
+                        fixed_text: "vlm".into(),
+                    },
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = slex_platform::MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+
+    // Change all 6 quick selections: translator, source/target lang, OCR engine, OCR lang, OCR mode
+    st.select_provider_by_id("llm_custom");
+    st.set_mini_source_lang(Language::En);
+    st.set_mini_target_lang(Language::Ja);
+    st.select_ocr_engine(1);
+    st.select_ocr_lang_and_rerun(3); // 日语 ("ja")
+    st.set_ocr_output_mode(state::OcrOutputMode::Translated);
+
+    // Reload from disk into a fresh SlexAppState (simulating app restart)
+    let mut reloaded =
+        SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+    assert_eq!(reloaded.active_provider_id.as_deref(), Some("llm_custom"));
+    assert_eq!(reloaded.source_lang, Language::En);
+    assert_eq!(reloaded.target_lang, Language::Ja);
+    assert_eq!(reloaded.active_ocr_engine_idx, 1);
+    assert_eq!(
+        reloaded.active_ocr_engine().map(|e| e.id.as_str()),
+        Some("vlm_ocr")
+    );
+    assert_eq!(reloaded.ocr_lang_idx, 3);
+    assert_eq!(reloaded.current_ocr_language_hint().as_deref(), Some("ja"));
+    assert_eq!(reloaded.ocr_mode, state::OcrOutputMode::Translated);
+
+    // Swapping languages in Mini must also persist immediately
+    reloaded.swap_languages();
+    let after_swap = SlexAppState::from_config_and_platform(path, mock.into_services());
+    assert_eq!(after_swap.source_lang, Language::Ja);
+    assert_eq!(after_swap.target_lang, Language::En);
+}

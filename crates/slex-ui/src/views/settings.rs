@@ -35,11 +35,11 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
                 .gap(8.0)
                 .child(
                     row()
-                        .size(20.0, 20.0)
+                        .size(22.0, 22.0)
                         .center()
-                        .radius(4.0)
+                        .radius(5.0)
                         .fill(t.primary)
-                        .child(text("S").font(typo::LABEL_SM).color(t.on_primary)),
+                        .child(icon(&icons::APP_LOGO, 18.0).color(t.on_primary)),
                 )
                 .child(text("Slex").font(typo::TITLE_MD).color(t.text_primary)),
         )
@@ -264,12 +264,14 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
             .key("settings-window-card")
             .w_full()
             .h_full()
-            .radius(12.0)
-            .fill(t.window_bg)
-            .border(1.0, t.border)
-            .clip_rounded(12.0)
-            .child(sidebar)
-            .child(content_pane);
+            .fill(t.window_bg);
+        if crate::windows::uses_custom_window_frame() {
+            surface = surface
+                .radius(12.0)
+                .border(1.0, t.border)
+                .clip_rounded(12.0);
+        }
+        surface = surface.child(sidebar).child(content_pane);
         if crate::windows::uses_element_system_material() {
             surface = surface.system_material(SystemMaterial::Popover);
         }

@@ -341,6 +341,8 @@ pub struct OcrConfig {
     pub default_mode: OcrMode,
     #[serde(default)]
     pub output_view: OcrOutputView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_language: Option<String>,
 }
 
 impl OcrConfig {
@@ -376,6 +378,8 @@ impl<'de> Deserialize<'de> for OcrConfig {
             default_mode: OcrMode,
             #[serde(default)]
             output_view: OcrOutputView,
+            #[serde(default)]
+            preferred_language: Option<String>,
         }
 
         let raw = RawOcrConfig::deserialize(deserializer)?;
@@ -447,6 +451,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
             engines,
             default_mode: raw.default_mode,
             output_view: raw.output_view,
+            preferred_language: raw.preferred_language,
         })
     }
 }
@@ -479,6 +484,7 @@ impl Default for OcrConfig {
             engines: default_ocr_engines(),
             default_mode: OcrMode::TranslateAndShow,
             output_view: OcrOutputView::Original,
+            preferred_language: None,
         }
     }
 }
@@ -645,6 +651,12 @@ pub struct UiConfig {
     pub ocr_window: Option<SavedWindowPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_window: Option<SavedWindowPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_translator_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_source_lang: Option<Language>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini_target_lang: Option<Language>,
 }
 
 const fn default_ui_font_size() -> u16 {
@@ -673,6 +685,9 @@ impl Default for UiConfig {
             mini_window: None,
             ocr_window: None,
             settings_window: None,
+            active_translator_id: None,
+            mini_source_lang: None,
+            mini_target_lang: None,
         }
     }
 }

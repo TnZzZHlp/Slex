@@ -48,6 +48,16 @@ pub const OCR_LANG_OPTIONS: &[&str] = &["跟随设置", "简体中文", "英语"
 pub const OCR_LANG_HINTS: &[Option<&str>] =
     &[None, Some("zh-Hans"), Some("en"), Some("ja"), Some("ko")];
 
+fn ocr_lang_hint_to_idx(hint: Option<&str>) -> usize {
+    let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    OCR_LANG_HINTS
+        .iter()
+        .position(|opt| opt.is_some_and(|v| v.eq_ignore_ascii_case(h)))
+        .unwrap_or(0)
+}
+
 pub const SETTINGS_DEFAULT_SOURCE_CHOICES: &[(Language, &str)] = &[
     (Language::Auto, "自动检测"),
     (Language::En, "英语"),
@@ -969,12 +979,32 @@ impl SlexAppState {
         };
 
         let providers = providers_from_config(&config.translators);
-        let active_provider_id = first_enabled_provider_id(&providers);
-        let source_lang = config.language.default_source.clone();
-        let target_lang = config.language.default_target.clone();
+        let active_provider_id = config
+            .ui
+            .active_translator_id
+            .as_deref()
+            .filter(|id| providers.iter().any(|p| p.enabled && p.id == *id))
+            .map(str::to_string)
+            .or_else(|| first_enabled_provider_id(&providers));
+        let source_lang = config
+            .ui
+            .mini_source_lang
+            .clone()
+            .unwrap_or_else(|| config.language.default_source.clone());
+        let target_lang = config
+            .ui
+            .mini_target_lang
+            .clone()
+            .unwrap_or_else(|| config.language.default_target.clone());
         let general_source_lang = config.language.default_source.clone();
         let general_target_lang = config.language.default_target.clone();
         let ocr_engines = production_ocr_engines_from_config(&config.ocr.engines);
+        let active_ocr_engine_idx = config
+            .ocr
+            .resolve_default_engine_id()
+            .and_then(|id| ocr_engines.iter().position(|e| e.id == id))
+            .unwrap_or(0);
+        let ocr_lang_idx = ocr_lang_hint_to_idx(config.ocr.preferred_language.as_deref());
         let proxy_mode_idx = match config.network.effective_proxy_mode() {
             ProxyMode::System => 0,
             ProxyMode::Direct => 1,
@@ -1079,12 +1109,12 @@ impl SlexAppState {
             copied_feedback: false,
             copied_clear_at: None,
 
-            ocr_lang_idx: 0,
+            ocr_lang_idx,
             ocr_mode,
             ocr_dropdown: None,
             ocr_submit_seq: 0,
             ocr_engines,
-            active_ocr_engine_idx: 0,
+            active_ocr_engine_idx,
             ocr_popover_open: false,
             ocr_search: TextEdit::new(""),
             ocr_session: OcrSession::default(),
@@ -1326,8 +1356,17 @@ impl SlexAppState {
 
     pub fn select_provider_by_id(&mut self, id: &str) {
         if self.providers.iter().any(|p| p.id == id) {
+            let changed = self.active_provider_id.as_deref() != Some(id);
             self.active_provider_id = Some(id.to_string());
             self.sources_popover_open = false;
+            if changed {
+                let id_owned = id.to_string();
+                self.persist_quick_preference_update(|cfg| {
+                    if cfg.translators.iter().any(|t| t.enabled && t.id == id_owned) {
+                        cfg.ui.active_translator_id = Some(id_owned);
+                    }
+                });
+            }
         }
     }
 
@@ -1337,8 +1376,50 @@ impl SlexAppState {
             .get(visible_idx)
             .map(|p| p.id.clone());
         if let Some(id) = id {
-            self.active_provider_id = Some(id);
+            let changed = self.active_provider_id.as_deref() != Some(id.as_str());
+            self.active_provider_id = Some(id.clone());
             self.sources_popover_open = false;
+            if changed {
+                self.persist_quick_preference_update(|cfg| {
+                    if cfg.translators.iter().any(|t| t.enabled && t.id == id) {
+                        cfg.ui.active_translator_id = Some(id);
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn set_mini_source_lang(&mut self, lang: Language) {
+        let changed = self.source_lang != lang;
+        self.source_lang = lang.clone();
+        if changed {
+            self.persist_quick_preference_update(|cfg| {
+                cfg.ui.mini_source_lang = Some(lang);
+            });
+        }
+    }
+
+    pub fn set_mini_target_lang(&mut self, lang: Language) {
+        let changed = self.target_lang != lang;
+        self.target_lang = lang.clone();
+        if changed {
+            self.persist_quick_preference_update(|cfg| {
+                cfg.ui.mini_target_lang = Some(lang);
+            });
+        }
+    }
+
+    pub fn set_ocr_output_mode(&mut self, mode: OcrOutputMode) {
+        let changed = self.ocr_mode != mode;
+        self.ocr_mode = mode;
+        if changed {
+            let view = match mode {
+                OcrOutputMode::Original => OcrOutputView::Original,
+                OcrOutputMode::Translated => OcrOutputView::Translated,
+            };
+            self.persist_quick_preference_update(|cfg| {
+                cfg.ocr.output_view = view;
+            });
         }
     }
 
@@ -1352,6 +1433,14 @@ impl SlexAppState {
 
         if self.is_demo_scene || !changed {
             return;
+        }
+
+        if let Some(engine_id) = self.ocr_engines.get(idx).map(|e| e.id.clone()) {
+            self.persist_quick_preference_update(|cfg| {
+                if cfg.ocr.engines.iter().any(|e| e.enabled && e.id == engine_id) {
+                    cfg.ocr.default_engine_id = Some(engine_id);
+                }
+            });
         }
 
         // On-demand execution + per-engine result cache for the current screenshot:
@@ -1454,8 +1543,12 @@ impl SlexAppState {
             effective_source
         };
 
-        self.source_lang = new_source;
-        self.target_lang = new_target;
+        self.source_lang = new_source.clone();
+        self.target_lang = new_target.clone();
+        self.persist_quick_preference_update(|cfg| {
+            cfg.ui.mini_source_lang = Some(new_source);
+            cfg.ui.mini_target_lang = Some(new_target);
+        });
 
         // Only promote a genuinely completed, non-error translation into source_input.
         let active_translation = self
@@ -2000,8 +2093,15 @@ impl SlexAppState {
     }
 
     pub fn select_ocr_lang_and_rerun(&mut self, idx: usize) {
+        let changed = self.ocr_lang_idx != idx;
         self.ocr_lang_idx = idx;
         self.ocr_dropdown = None;
+        if changed {
+            let lang_hint = self.current_ocr_language_hint();
+            self.persist_quick_preference_update(|cfg| {
+                cfg.ocr.preferred_language = lang_hint;
+            });
+        }
         if let Some(img) = self.ocr_session.last_image.clone() {
             let mode = if self.ocr_auto_translate {
                 OcrMode::TranslateAndShow
@@ -2868,6 +2968,7 @@ impl SlexAppState {
             OcrOutputMode::Original => OcrOutputView::Original,
             OcrOutputMode::Translated => OcrOutputView::Translated,
         };
+        cfg.ocr.preferred_language = self.current_ocr_language_hint();
         cfg.ocr.engines = self
             .draft_ocr_engines
             .iter()
@@ -2926,7 +3027,50 @@ impl SlexAppState {
         cfg.ui.mini_window = self.saved_mini_placement;
         cfg.ui.ocr_window = self.saved_ocr_placement;
         cfg.ui.settings_window = self.saved_settings_placement;
+        if let Some(pref) = cfg.ui.active_translator_id.as_deref()
+            && !cfg.translators.iter().any(|t| t.enabled && t.id == pref)
+        {
+            cfg.ui.active_translator_id = None;
+        }
         cfg
+    }
+
+    /// Atomically persists an explicit quick-selection change to `config.toml` without touching
+    /// unrelated `None` fields, disturbing unsaved Settings drafts, or overwriting corrupt configs.
+    fn persist_quick_preference_update(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
+        if self.is_demo_scene || self.config_load_error.is_some() {
+            return;
+        }
+
+        mutate(&mut self.config);
+        self.last_observed_candidate
+            .ui
+            .active_translator_id
+            .clone_from(&self.config.ui.active_translator_id);
+        self.last_observed_candidate
+            .ui
+            .mini_source_lang
+            .clone_from(&self.config.ui.mini_source_lang);
+        self.last_observed_candidate
+            .ui
+            .mini_target_lang
+            .clone_from(&self.config.ui.mini_target_lang);
+        self.last_observed_candidate
+            .ocr
+            .default_engine_id
+            .clone_from(&self.config.ocr.default_engine_id);
+        self.last_observed_candidate
+            .ocr
+            .preferred_language
+            .clone_from(&self.config.ocr.preferred_language);
+        self.last_observed_candidate.ocr.output_view = self.config.ocr.output_view;
+
+        if matches!(self.pending_config_op, Some(PendingConfigOp::Save(_))) {
+            return;
+        }
+        if self.config.validate().is_ok() {
+            let _ = ConfigStore::save_atomic(&self.config_path, &self.config);
+        }
     }
 
     /// Records a window's latest desktop position/size in memory and schedules a debounced

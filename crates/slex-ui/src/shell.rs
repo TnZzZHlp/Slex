@@ -59,62 +59,25 @@ impl RegisteredHotkeys {
     }
 }
 
-/// Generates a crisp 32×32 monochrome RGBA tray icon ("S" inside a rounded square).
+/// Builds a multi-resolution anti-aliased monochrome template tray icon from the embedded
+/// `slex-tray.png` asset (covering 16/22/32/44/64 px for standard and `HiDPI` panels on
+/// Windows, macOS, and Linux).
 pub fn build_slex_tray_icon() -> TrayIcon {
-    const SIZE: u32 = 32;
-    #[rustfmt::skip]
-    const S_GLYPH: [&str; 9] = [
-        ".#####.",
-        "##...##",
-        "##.....",
-        ".#####.",
-        ".....##",
-        ".....##",
-        "##...##",
-        ".#####.",
-        ".......",
-    ];
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    const TRAY_SIZES: [u32; 5] = [22, 44, 16, 32, 64];
 
-    let set_px = |buf: &mut [u8], x: u32, y: u32, alpha: u8| {
-        if x < SIZE && y < SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            buf[idx] = 0xFF;
-            buf[idx + 1] = 0xFF;
-            buf[idx + 2] = 0xFF;
-            buf[idx + 3] = alpha;
-        }
-    };
+    let mut iter = TRAY_SIZES
+        .into_iter()
+        .filter_map(|sz| TrayIcon::from_png_resized(crate::icons::TRAY_ICON_PNG, sz).ok());
 
-    // Draw rounded square frame (2..30) with cutout "S" glyph in the center
-    for y in 2u32..30 {
-        for x in 2u32..30 {
-            let corner_dx = if x < 8 { 8 - x } else { x.saturating_sub(23) };
-            let corner_dy = if y < 8 { 8 - y } else { y.saturating_sub(23) };
-            if corner_dx * corner_dx + corner_dy * corner_dy <= 36 {
-                set_px(&mut pixels, x, y, 240);
-            }
+    if let Some(mut icon) = iter.next() {
+        for extra in iter {
+            icon = icon.with_representation(extra);
         }
+        return icon.template(true);
     }
 
-    // Carve an "S" glyph into the badge (7x9 bitmap scaled 2x -> 14x18 centered at x=9..23, y=8..26)
-    for (gy, row_str) in S_GLYPH.iter().enumerate() {
-        let gy_u32 = u32::try_from(gy).unwrap_or(0);
-        for (gx, ch) in row_str.chars().enumerate() {
-            if ch == '#' {
-                let gx_u32 = u32::try_from(gx).unwrap_or(0);
-                let bx = 9 + gx_u32 * 2;
-                let by = 8 + gy_u32 * 2;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        set_px(&mut pixels, bx + dx, by + dy, 0);
-                    }
-                }
-            }
-        }
-    }
-
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
+    // Defensive fallback if PNG decoding is unavailable.
+    TrayIcon::rgba(1, 1, vec![0xFF, 0xFF, 0xFF, 0xFF]).template(true)
 }
 
 pub fn build_tray_menu() -> Vec<TrayItem> {

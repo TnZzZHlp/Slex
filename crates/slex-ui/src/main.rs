@@ -112,6 +112,7 @@ fn main() {
         .map_or(LogLevel::Info, |cfg| cfg.ui.log_level);
     let saved_mini_placement = initial_cfg.as_ref().and_then(|cfg| cfg.ui.mini_window);
     logging::init_logging(&config_path, initial_log_level);
+    slex_ui::icons::install_app_icon();
 
     let is_scene_mode = std::env::args().any(|a| a == "--scene");
 

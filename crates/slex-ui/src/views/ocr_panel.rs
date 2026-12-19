@@ -356,7 +356,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             .py(3.0)
             .radius(4.0)
             .motion(motion::SNAPPY)
-            .on_press(move |st: &mut SlexAppState| st.ocr_mode = mode);
+            .on_press(move |st: &mut SlexAppState| st.set_ocr_output_mode(mode));
         if active {
             b = b
                 .fill(t.active_tab_bg)
@@ -541,11 +541,14 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             .key("ocr-window-card")
             .w_full()
             .h_full()
-            .radius(12.0)
-            .fill(t.window_bg)
-            .border(1.0, t.border)
-            .clip_rounded(12.0)
-            .child(drag_header);
+            .fill(t.window_bg);
+        if windows::uses_custom_window_frame() {
+            surface = surface
+                .radius(12.0)
+                .border(1.0, t.border)
+                .clip_rounded(12.0);
+        }
+        surface = surface.child(drag_header);
         if windows::uses_element_system_material() {
             surface = surface.system_material(SystemMaterial::Popover);
         }
