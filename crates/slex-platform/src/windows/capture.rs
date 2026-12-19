@@ -33,6 +33,7 @@ impl WindowsScreenCapture {
             }
 
             let dpi_x = GetDeviceCaps(screen_dc, LOGPIXELSX);
+            #[allow(clippy::cast_precision_loss)]
             let scale_factor = if dpi_x > 0 {
                 (dpi_x as f32 / 96.0).max(1.0)
             } else {
@@ -70,10 +71,13 @@ impl WindowsScreenCapture {
             // Deselect `bitmap` BEFORE calling `GetDIBits` (Win32 GDI requirement).
             let _ = SelectObject(mem_dc, old_obj);
 
-            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+            let width_u32 = width.cast_unsigned();
+            let height_u32 = height.cast_unsigned();
+            let mut bgra = vec![0u8; (width_u32 as usize) * (height_u32 as usize) * 4];
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biSize: u32::try_from(size_of::<BITMAPINFOHEADER>())
+                        .expect("BITMAPINFOHEADER size fits in u32"),
                     biWidth: width,
                     biHeight: -height, // top-down DIB
                     biPlanes: 1,
@@ -89,9 +93,9 @@ impl WindowsScreenCapture {
                     mem_dc,
                     bitmap,
                     0,
-                    height as u32,
+                    height_u32,
                     Some(bgra.as_mut_ptr().cast()),
-                    &mut bmi,
+                    &raw mut bmi,
                     DIB_RGB_COLORS,
                 )
             } else {
@@ -114,7 +118,7 @@ impl WindowsScreenCapture {
                 px[3] = 255;
             }
 
-            let image = ImageData::new_rgba(width as u32, height as u32, bgra)?;
+            let image = ImageData::new_rgba(width_u32, height_u32, bgra)?;
             Ok(ScreenFrame {
                 image,
                 origin_x: x,

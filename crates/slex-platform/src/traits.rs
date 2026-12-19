@@ -31,7 +31,7 @@ pub trait ScreenCapture: Send + Sync {
     }
 }
 
-/// Capability 2: OS-native OCR (Windows WinRT / macOS Vision, zero embedded models).
+/// Capability 2: OS-native OCR (Windows `WinRT` / macOS Vision, zero embedded models).
 pub trait NativeOcr: Send + Sync {
     fn engine_name(&self) -> &'static str;
 
@@ -81,7 +81,7 @@ impl NativeOcrAdapter {
 
 #[async_trait]
 impl OcrEngine for NativeOcrAdapter {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "system_native_ocr"
     }
 
@@ -101,7 +101,7 @@ impl OcrEngine for NativeOcrAdapter {
 
         // Serialize native OS OCR calls to avoid piling up unbounded blocking threads.
         let permit = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = Arc::clone(&self.concurrency_limit).acquire_owned() => {
                 res.map_err(|_| CoreError::Ocr("native OCR semaphore closed".into()))?
             }
@@ -119,7 +119,7 @@ impl OcrEngine for NativeOcrAdapter {
         });
 
         tokio::select! {
-            _ = cancel.cancelled() => Err(CoreError::Cancelled),
+            () = cancel.cancelled() => Err(CoreError::Cancelled),
             joined = handle => {
                 let res = joined.map_err(|e| CoreError::Ocr(format!("ocr task join error: {e}")))?;
                 res.map_err(|e| CoreError::Ocr(e.to_string()))

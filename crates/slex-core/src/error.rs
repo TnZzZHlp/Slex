@@ -39,7 +39,7 @@ pub enum CoreError {
 
 impl CoreError {
     /// Returns `true` if this error represents an intentional cancellation.
-    pub fn is_cancelled(&self) -> bool {
+    pub const fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
 }

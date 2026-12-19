@@ -45,7 +45,7 @@ fn test_config() -> AppConfig {
 }
 
 /// Slow blocking native OCR used to test P0-01 (stale OCR vs newer manual translation),
-/// P0-02 (CancelCurrent vs OCR), and P0-08 (non-blocking Drop / bounded shutdown).
+/// P0-02 (`CancelCurrent` vs OCR), and P0-08 (non-blocking Drop / bounded shutdown).
 struct DelayedNativeOcr {
     delay: Duration,
     text: String,
@@ -69,7 +69,7 @@ impl NativeOcr for DelayedNativeOcr {
             }],
             text: self.text.clone(),
             detected_language: language_hint.map(ToString::to_string),
-            latency_ms: self.delay.as_millis() as u64,
+            latency_ms: u64::try_from(self.delay.as_millis()).unwrap_or(u64::MAX),
         })
     }
 }
@@ -123,7 +123,7 @@ async fn ocr_crop_shares_operation_id_with_translation_and_wakes_ui() {
 
     while !translation_done {
         tokio::select! {
-            _ = &mut timeout => panic!("timed out waiting for OCR -> Translation pipeline"),
+            () = &mut timeout => panic!("timed out waiting for OCR -> Translation pipeline"),
             ev = handle.recv_event() => {
                 match ev.unwrap() {
                     BackendEvent::OcrCompleted { request_id, text, mode, .. } => {
@@ -209,7 +209,7 @@ async fn p0_01_ocr_and_manual_translation_run_in_independent_concurrent_slots() 
             break;
         }
         tokio::select! {
-            _ = &mut deadline => break,
+            () = &mut deadline => break,
             ev = handle.recv_event() => {
                 match ev.unwrap() {
                     BackendEvent::OcrCompleted { request_id, text, .. } => {
@@ -278,7 +278,7 @@ async fn p0_02_cancel_current_prevents_ocr_from_reviving_translation() {
 
     loop {
         tokio::select! {
-            _ = &mut deadline => break,
+            () = &mut deadline => break,
             ev = handle.recv_event() => {
                 match ev.unwrap() {
                     BackendEvent::OcrStarted { .. } => {}
@@ -343,7 +343,7 @@ async fn p0_03_retry_provider_increments_attempt_id_and_cancels_previous_attempt
 
     loop {
         tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for retry completion"),
+            () = &mut deadline => panic!("timed out waiting for retry completion"),
             ev = handle.recv_event() => {
                 match ev.unwrap() {
                     BackendEvent::ProviderDelta { attempt_id, delta, .. } => {
@@ -501,7 +501,7 @@ async fn image_png_roundtrip_and_mock_scenarios_are_valid() {
     for scenario in MockScenario::all() {
         let snap = scenario.snapshot();
         let json = serde_json::to_string(&snap).unwrap();
-        assert!(!json.is_empty());
+        assert_ne!(json, "");
     }
 }
 
@@ -543,7 +543,7 @@ async fn r2_02_event_queue_never_drops_terminal_events_under_delta_flood() {
 
     while !saw_finished {
         tokio::select! {
-            _ = &mut deadline => panic!("timed out waiting for terminal events under delta flood"),
+            () = &mut deadline => panic!("timed out waiting for terminal events under delta flood"),
             ev = handle.recv_event() => {
                 match ev.unwrap() {
                     BackendEvent::ProviderCompleted { full_text, .. } => {
@@ -674,7 +674,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             break;
         }
         tokio::select! {
-            _ = &mut deadline => break,
+            () = &mut deadline => break,
             ev = handle.recv_event() => {
                 if let Some(BackendEvent::OcrCompleted { client_seq, text, .. }) = ev {
                     assert_eq!(client_seq, 10);
@@ -718,7 +718,7 @@ async fn slot_scoped_cancellation_keeps_other_window_running() {
             break;
         }
         tokio::select! {
-            _ = &mut deadline2 => break,
+            () = &mut deadline2 => break,
             ev = handle.recv_event() => {
                 match ev {
                     Some(BackendEvent::OcrCompleted { client_seq: 11, .. }) => {

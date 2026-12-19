@@ -4,8 +4,10 @@ pub mod stub;
 pub mod traits;
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod macos;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod windows;
 
 pub use error::{PlatformError, PlatformResult};
@@ -20,7 +22,7 @@ pub use traits::{
 pub fn native_services() -> PlatformServices {
     #[cfg(target_os = "windows")]
     {
-        return windows::windows_services();
+        windows::windows_services()
     }
     #[cfg(target_os = "macos")]
     {

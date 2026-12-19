@@ -49,7 +49,7 @@ pub enum MockScenario {
 }
 
 impl MockScenario {
-    pub fn all() -> &'static [MockScenario] {
+    pub const fn all() -> &'static [Self] {
         &[
             Self::Idle,
             Self::TranslatingStreaming,

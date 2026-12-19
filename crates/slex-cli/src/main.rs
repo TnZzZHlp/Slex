@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mock-scenarios" => {
             for scenario in MockScenario::all() {
                 let snap = scenario.snapshot();
-                println!("=== {:?} ===", scenario);
+                println!("=== {scenario:?} ===");
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             }
         }

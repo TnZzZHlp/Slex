@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 
-/// Maximum allowed image width or height (16K pixels) to prevent OOM DoS.
+/// Maximum allowed image width or height (16K pixels) to prevent OOM `DoS`.
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 /// Maximum allowed decoded RGBA8 image buffer size (128 MiB).
 pub const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -55,7 +55,7 @@ pub enum Language {
 
 impl Language {
     /// Canonical BCP-47 / ISO code.
-    pub fn code(&self) -> &str {
+    pub const fn code(&self) -> &str {
         match self {
             Self::Auto => "auto",
             Self::ZhCn => "zh-CN",
@@ -74,8 +74,8 @@ impl Language {
         }
     }
 
-    /// DeepL API language code (uppercase).
-    pub fn deepl_code(&self) -> &str {
+    /// `DeepL` API language code (uppercase).
+    pub const fn deepl_code(&self) -> &str {
         match self {
             Self::Auto => "AUTO",
             Self::ZhCn | Self::ZhTw => "ZH",
@@ -94,7 +94,7 @@ impl Language {
     }
 
     /// Human-readable language name used in LLM translation prompts.
-    pub fn prompt_name(&self) -> &str {
+    pub const fn prompt_name(&self) -> &str {
         match self {
             Self::Auto => "the source language (auto-detected)",
             Self::ZhCn => "Simplified Chinese",
@@ -159,19 +159,19 @@ impl Language {
     /// superior language detection (e.g. distinguishing French/German/Spanish), while using the
     /// fast script heuristic only to decide the target language when `requested_target == Auto`.
     pub fn resolve_pair(
-        requested_source: &Language,
-        requested_target: &Language,
-        primary_target: &Language,
-        secondary_target: &Language,
+        requested_source: &Self,
+        requested_target: &Self,
+        primary_target: &Self,
+        secondary_target: &Self,
         text: &str,
-    ) -> (Language, Language) {
+    ) -> (Self, Self) {
         let detected = match requested_source {
-            Language::Auto => Self::detect_heuristic(text),
+            Self::Auto => Self::detect_heuristic(text),
             other => other.clone(),
         };
 
         let target = match requested_target {
-            Language::Auto => {
+            Self::Auto => {
                 if &detected == primary_target {
                     secondary_target.clone()
                 } else {
@@ -215,7 +215,7 @@ impl<'de> Deserialize<'de> for ImageData {
             rgba: Vec<u8>,
         }
         let raw = RawImage::deserialize(deserializer)?;
-        ImageData::new_rgba(raw.width, raw.height, raw.rgba).map_err(serde::de::Error::custom)
+        Self::new_rgba(raw.width, raw.height, raw.rgba).map_err(serde::de::Error::custom)
     }
 }
 
@@ -254,11 +254,11 @@ impl ImageData {
         })
     }
 
-    pub fn width(&self) -> u32 {
+    pub const fn width(&self) -> u32 {
         self.width
     }
 
-    pub fn height(&self) -> u32 {
+    pub const fn height(&self) -> u32 {
         self.height
     }
 
@@ -392,7 +392,7 @@ impl ImageData {
                 }
                 out
             }
-            other => {
+            other @ png::ColorType::Indexed => {
                 return Err(CoreError::InvalidImage(format!(
                     "unsupported png color type: {other:?}"
                 )));

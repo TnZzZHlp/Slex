@@ -29,7 +29,7 @@ impl FullscreenDetector for WindowsFullscreenDetector {
 
             // Never suppress hotkeys when Slex's own windows (e.g. capture overlay) are foreground.
             let mut fg_pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut fg_pid));
             if fg_pid != 0 && fg_pid == GetCurrentProcessId() {
                 return false;
             }
@@ -41,7 +41,8 @@ impl FullscreenDetector for WindowsFullscreenDetector {
             let mut class_buf = [0u16; 128];
             let class_len = GetClassNameW(hwnd, &mut class_buf);
             if class_len > 0 {
-                let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+                let class_name =
+                    String::from_utf16_lossy(&class_buf[..usize::try_from(class_len).unwrap_or(0)]);
                 if matches!(
                     class_name.as_str(),
                     "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
@@ -65,14 +66,14 @@ impl FullscreenDetector for WindowsFullscreenDetector {
             }
 
             // Guard against normal maximized windows with a title bar (e.g. when taskbar auto-hides).
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let style = GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned();
             let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
             if IsZoomed(hwnd).as_bool() && has_caption {
                 return false;
             }
 
             let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect).is_err() {
+            if GetWindowRect(hwnd, &raw mut rect).is_err() {
                 return false;
             }
 
@@ -82,10 +83,11 @@ impl FullscreenDetector for WindowsFullscreenDetector {
             }
 
             let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
+                cbSize: u32::try_from(size_of::<MONITORINFO>())
+                    .expect("MONITORINFO size fits in u32"),
                 ..Default::default()
             };
-            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            if !GetMonitorInfoW(monitor, &raw mut mi).as_bool() {
                 return false;
             }
 

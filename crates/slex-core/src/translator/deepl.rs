@@ -8,7 +8,7 @@ use crate::http::read_error_body_bounded;
 use crate::translator::{StreamSink, TranslateRequest, Translator};
 use crate::types::Language;
 
-/// DeepL official API (Free / Pro) and DeepLX compatible translator.
+/// `DeepL` official API (Free / Pro) and `DeepLX` compatible translator.
 pub struct DeepLTranslator {
     pub id: String,
     pub name: String,
@@ -69,7 +69,7 @@ impl Translator for DeepLTranslator {
         };
 
         let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = request.send() => res.map_err(|e| CoreError::Network(e.to_string()))?,
         };
 
@@ -86,7 +86,7 @@ impl Translator for DeepLTranslator {
         }
 
         let val: Value = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = response.json() => res.map_err(|e| CoreError::Serialization(e.to_string()))?,
         };
 

@@ -88,7 +88,7 @@ impl BackendHandle {
                         tokio::select! {
                             biased;
 
-                            _ = worker_shutdown.cancelled() => {
+                            () = worker_shutdown.cancelled() => {
                                 scheduler.cancel_current();
                                 break;
                             }
@@ -108,10 +108,10 @@ impl BackendHandle {
                                     } => {
                                         scheduler.start_translation(
                                             text,
-                                            source,
-                                            target,
+                                            &source,
+                                            &target,
                                             trigger,
-                                            clean_options,
+                                            clean_options.as_ref(),
                                             client_seq,
                                         );
                                     }

@@ -54,7 +54,7 @@ impl OcrEngine for VlmOcrEngine {
         let img_owned = image.clone();
         let encode_handle = tokio::task::spawn_blocking(move || img_owned.to_png_base64_data_url());
         let data_url = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = encode_handle => {
                 res.map_err(|e| CoreError::Ocr(format!("image encoding task failed: {e}")))??
             }
@@ -80,7 +80,7 @@ impl OcrEngine for VlmOcrEngine {
         }
 
         let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = request.send() => res.map_err(|e| CoreError::Network(e.to_string()))?,
         };
 
@@ -97,16 +97,14 @@ impl OcrEngine for VlmOcrEngine {
         }
 
         let val: Value = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = response.json() => res.map_err(|e| CoreError::Serialization(e.to_string()))?,
         };
 
         if let Some(err_obj) = val.get("error") {
             let msg = err_obj
                 .get("message")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| err_obj.to_string());
+                .and_then(Value::as_str).map_or_else(|| err_obj.to_string(), ToString::to_string);
             return Err(CoreError::Ocr(msg));
         }
 
@@ -126,7 +124,7 @@ impl OcrEngine for VlmOcrEngine {
             }],
             text,
             detected_language: None,
-            latency_ms: start.elapsed().as_millis() as u64,
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
 }

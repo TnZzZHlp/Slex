@@ -62,8 +62,8 @@ impl NativeOcr for WindowsNativeOcr {
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
-            image.width() as i32,
-            image.height() as i32,
+            image.width().cast_signed(),
+            image.height().cast_signed(),
         )
         .map_err(|e| PlatformError::OcrFailed(format!("SoftwareBitmap creation failed: {e}")))?;
 
@@ -105,6 +105,7 @@ impl NativeOcr for WindowsNativeOcr {
                         }
                     }
                     if min_x < max_x && min_y < max_y {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         Some(Rect {
                             x: min_x.max(0.0) as u32,
                             y: min_y.max(0.0) as u32,
@@ -125,7 +126,7 @@ impl NativeOcr for WindowsNativeOcr {
         }
 
         let full_text = if joined_lines.is_empty() {
-            result.Text().map(|s| s.to_string()).unwrap_or_default()
+            result.Text().map_or_default(|s| s.to_string())
         } else {
             joined_lines.join("\n")
         };
@@ -134,7 +135,7 @@ impl NativeOcr for WindowsNativeOcr {
             text: full_text,
             blocks,
             detected_language: language_hint.map(ToString::to_string),
-            latency_ms: start.elapsed().as_millis() as u64,
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
 }

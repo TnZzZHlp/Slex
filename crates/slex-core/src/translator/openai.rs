@@ -14,7 +14,7 @@ const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRANSLATION_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// OpenAI-compatible Chat Completions translator supporting true byte-safe SSE streaming.
-/// Compatible with OpenAI, DeepSeek, OpenRouter, Ollama (`/v1/chat/completions`), etc.
+/// Compatible with `OpenAI`, `DeepSeek`, `OpenRouter`, Ollama (`/v1/chat/completions`), etc.
 pub struct OpenAiTranslator {
     pub id: String,
     pub name: String,
@@ -56,7 +56,7 @@ pub(crate) enum SseEvent {
 }
 
 /// Byte-buffered SSE frame decoder that preserves multi-byte UTF-8 sequences split across TCP chunks
-/// and supports multi-line `data:` SSE events per the WHATWG EventSource specification.
+/// and supports multi-line `data:` SSE events per the WHATWG `EventSource` specification.
 #[derive(Debug, Default)]
 pub(crate) struct SseDecoder {
     provider_id: String,
@@ -184,9 +184,7 @@ impl SseDecoder {
         if let Some(err_obj) = val.get("error") {
             let msg = err_obj
                 .get("message")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| err_obj.to_string());
+                .and_then(Value::as_str).map_or_else(|| err_obj.to_string(), ToString::to_string);
             return Err(CoreError::Provider {
                 provider: self.provider_id.clone(),
                 message: msg,
@@ -252,7 +250,7 @@ impl Translator for OpenAiTranslator {
         }
 
         let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = request.send() => res.map_err(|e| CoreError::Network(e.to_string()))?,
         };
 
@@ -270,15 +268,13 @@ impl Translator for OpenAiTranslator {
 
         if !self.stream {
             let val: Value = tokio::select! {
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
                 res = response.json() => res.map_err(|e| CoreError::Serialization(e.to_string()))?,
             };
             if let Some(err_obj) = val.get("error") {
                 let msg = err_obj
                     .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| err_obj.to_string());
+                    .and_then(Value::as_str).map_or_else(|| err_obj.to_string(), ToString::to_string);
                 return Err(CoreError::Provider {
                     provider: self.id.clone(),
                     message: msg,
@@ -302,7 +298,7 @@ impl Translator for OpenAiTranslator {
 
         loop {
             let maybe_chunk = tokio::select! {
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
                 chunk = byte_stream.next() => chunk,
             };
 
@@ -413,7 +409,7 @@ mod tests {
 
         let mut decoder = SseDecoder::new("openai");
         let ev1 = decoder.push_chunk(&bytes[..split_at]).unwrap();
-        assert!(ev1.is_empty());
+        assert_eq!(ev1, Vec::<SseEvent>::new());
 
         let ev2 = decoder.push_chunk(&bytes[split_at..]).unwrap();
         assert_eq!(

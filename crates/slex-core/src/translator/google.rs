@@ -85,7 +85,7 @@ impl GoogleTranslator {
             .form(&[("q", req.text.as_str())]);
 
         let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = request.send() => res.map_err(|e| CoreError::Network(e.to_string()))?,
         };
 
@@ -102,7 +102,7 @@ impl GoogleTranslator {
         }
 
         let val: Value = tokio::select! {
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
             res = response.json() => res.map_err(|e| CoreError::Serialization(e.to_string()))?,
         };
 

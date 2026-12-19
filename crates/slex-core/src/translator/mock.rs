@@ -37,8 +37,8 @@ impl Translator for MockTranslator {
     ) -> CoreResult<String> {
         if self.latency_ms > 0 {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_millis(self.latency_ms)) => {}
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(self.latency_ms)) => {}
             }
         }
 
@@ -59,8 +59,8 @@ impl Translator for MockTranslator {
         let mut acc = String::new();
         for ch in rendered.chars() {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_millis(self.chunk_delay_ms)) => {}
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(self.chunk_delay_ms)) => {}
             }
             let piece = ch.to_string();
             acc.push_str(&piece);

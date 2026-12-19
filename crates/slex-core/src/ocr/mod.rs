@@ -12,7 +12,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::types::{ImageData, OcrBlock, OcrResult};
 
 /// Unified OCR abstraction: takes an RGBA8 bitmap + optional language hint and produces text.
-/// Both OS-native OCR (Windows WinRT / macOS Vision) and VLM vision models implement this trait.
+/// Both OS-native OCR (Windows `WinRT` / macOS Vision) and VLM vision models implement this trait.
 #[async_trait]
 pub trait OcrEngine: Send + Sync {
     fn id(&self) -> &str;
@@ -59,8 +59,10 @@ impl OcrEngine for MockOcrEngine {
                 text: self.fixed_text.clone(),
                 bounds: None,
             }],
-            detected_language: language_hint.map(ToString::to_string).or(Some("en".into())),
-            latency_ms: start.elapsed().as_millis() as u64,
+            detected_language: language_hint
+                .map(ToString::to_string)
+                .or_else(|| Some("en".into())),
+            latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }
 }

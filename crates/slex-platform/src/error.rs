@@ -28,7 +28,7 @@ pub enum PlatformError {
 
 impl From<PlatformError> for CoreError {
     fn from(err: PlatformError) -> Self {
-        CoreError::Platform(err.to_string())
+        Self::Platform(err.to_string())
     }
 }
 

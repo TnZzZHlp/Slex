@@ -26,6 +26,11 @@ pub struct MockPlatform {
 }
 
 impl MockPlatform {
+    /// Creates a new `MockPlatform` pre-populated with default test fixtures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing the default 4x4 RGBA image fixture fails.
     pub fn new() -> Self {
         let default_img = ImageData::new_rgba(4, 4, vec![255; 4 * 4 * 4]).expect("valid 4x4 rgba");
         Self {
@@ -45,22 +50,47 @@ impl MockPlatform {
         }
     }
 
+    /// Sets the mock selection text returned by `capture_selection`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
     pub fn set_selection_text(&self, text: Option<String>) {
         self.state.lock().unwrap().selection_text = text;
     }
 
+    /// Sets the mock OCR text returned by `recognize`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
     pub fn set_ocr_text(&self, text: impl Into<String>) {
         self.state.lock().unwrap().ocr_text = text.into();
     }
 
+    /// Sets the mock screen frame returned by `capture_primary_screen`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
     pub fn set_screen_frame(&self, frame: ScreenFrame) {
         self.state.lock().unwrap().screen_frame = Some(frame);
     }
 
+    /// Sets the mock clipboard image returned by `read_clipboard_image`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
     pub fn set_clipboard_image(&self, img: Option<ImageData>) {
         self.state.lock().unwrap().clipboard_image = img;
     }
 
+    /// Sets whether the mock foreground window is reported as fullscreen.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
     pub fn set_foreground_fullscreen(&self, fullscreen: bool) {
         self.state.lock().unwrap().foreground_fullscreen = fullscreen;
     }

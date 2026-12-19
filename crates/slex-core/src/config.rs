@@ -88,7 +88,7 @@ impl AppConfig {
     }
 }
 
-fn default_schema_version() -> u32 {
+const fn default_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
 }
 
@@ -119,11 +119,11 @@ pub struct LanguageConfig {
     pub secondary_target: Language,
 }
 
-fn default_primary_target() -> Language {
+const fn default_primary_target() -> Language {
     Language::ZhCn
 }
 
-fn default_secondary_target() -> Language {
+const fn default_secondary_target() -> Language {
     Language::En
 }
 
@@ -182,11 +182,11 @@ impl NetworkConfig {
     }
 }
 
-fn default_timeout_secs() -> u64 {
+const fn default_timeout_secs() -> u64 {
     30
 }
 
-fn default_connect_timeout_secs() -> u64 {
+const fn default_connect_timeout_secs() -> u64 {
     10
 }
 
@@ -211,14 +211,14 @@ pub struct TranslatorConfig {
     pub kind: TranslatorKind,
 }
 
-fn default_enabled() -> bool {
+const fn default_enabled() -> bool {
     true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranslatorKind {
-    /// OpenAI-compatible Chat Completions API (OpenAI, DeepSeek, OpenRouter, Ollama, etc.).
+    /// OpenAI-compatible Chat Completions API (`OpenAI`, `DeepSeek`, `OpenRouter`, Ollama, etc.).
     OpenAi {
         base_url: String,
         #[serde(default)]
@@ -238,7 +238,7 @@ pub enum TranslatorKind {
         #[serde(default = "default_google_endpoint")]
         endpoint: String,
     },
-    /// DeepL official API (Free / Pro) or DeepLX compatible endpoint.
+    /// `DeepL` official API (Free / Pro) or `DeepLX` compatible endpoint.
     DeepL {
         #[serde(default = "default_deepl_endpoint")]
         endpoint: String,
@@ -266,7 +266,7 @@ fn default_llm_user_prompt() -> String {
     "Translate the following text from {source} to {target}:\n\n{text}".into()
 }
 
-fn default_temperature() -> f32 {
+const fn default_temperature() -> f32 {
     0.2
 }
 
@@ -278,11 +278,11 @@ fn default_deepl_endpoint() -> String {
     "https://api-free.deepl.com/v2/translate".into()
 }
 
-fn default_mock_latency() -> u64 {
+const fn default_mock_latency() -> u64 {
     20
 }
 
-fn default_mock_chunk_delay() -> u64 {
+const fn default_mock_chunk_delay() -> u64 {
     10
 }
 
@@ -451,7 +451,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
     }
 }
 
-pub fn default_system_ocr_name() -> &'static str {
+pub const fn default_system_ocr_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "Apple Vision"
     } else if cfg!(target_os = "windows") {
@@ -486,7 +486,7 @@ impl Default for OcrConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OcrBackendConfig {
-    /// OS-native OCR (Windows WinRT / macOS Vision) injected from `slex-platform`.
+    /// OS-native OCR (Windows `WinRT` / macOS Vision) injected from `slex-platform`.
     SystemNative {
         #[serde(default)]
         language_hint: Option<String>,

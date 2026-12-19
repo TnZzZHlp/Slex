@@ -148,11 +148,11 @@ impl OwnedHGlobal {
         Ok(owned)
     }
 
-    fn handle(&self) -> HGLOBAL {
+    const fn handle(&self) -> HGLOBAL {
         self.hglobal.expect("HGLOBAL already disarmed")
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.hglobal = None;
     }
 }
@@ -198,11 +198,14 @@ impl Drop for ComInitGuard {
 
 impl WindowsClipboard {
     fn is_key_down(vk: VIRTUAL_KEY) -> bool {
-        (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+        (unsafe { GetAsyncKeyState(i32::from(vk.0)) }.cast_unsigned() & 0x8000) != 0
     }
 
     fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
+        let scan = u16::try_from(
+            unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } & 0xFFFF,
+        )
+        .unwrap_or(0);
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if matches!(vk, VK_RMENU | VK_LWIN | VK_RWIN) {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -228,8 +231,9 @@ impl WindowsClipboard {
         if inputs.is_empty() {
             return Ok(());
         }
-        let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-        if sent != inputs.len() as u32 {
+        let cb_size = i32::try_from(size_of::<INPUT>()).expect("INPUT size fits in i32");
+        let sent = unsafe { SendInput(inputs, cb_size) };
+        if u32::try_from(inputs.len()).ok() != Some(sent) {
             return Err(PlatformError::SelectionFailed(
                 "SendInput(Ctrl+C) did not inject all events".into(),
             ));
@@ -247,7 +251,7 @@ impl WindowsClipboard {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let focused = automation.GetFocusedElement().ok()?;
-            if focused.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+            if focused.CurrentIsPassword().is_ok_and(windows::Win32::Foundation::BOOL::as_bool) {
                 return None;
             }
             let pattern: IUIAutomationTextPattern =
@@ -258,7 +262,7 @@ impl WindowsClipboard {
                 return None;
             }
 
-            let mut parts = Vec::with_capacity(len as usize);
+            let mut parts = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
             for idx in 0..len {
                 if let Ok(range) = ranges.GetElement(idx)
                     && let Ok(bstr) = range.GetText(-1)
@@ -281,6 +285,17 @@ impl WindowsClipboard {
     /// Injects a clean `Ctrl+C` even when the triggering global hotkey's modifier keys (such as
     /// `Alt` in `Alt+D`, `Shift`, or `Win`) are still physically held down.
     fn send_ctrl_c() -> PlatformResult<()> {
+        // Ensure Left Ctrl is always released even if an intermediate SendInput fails.
+        struct CtrlReleaseGuard;
+        impl Drop for CtrlReleaseGuard {
+            fn drop(&mut self) {
+                let _ = WindowsClipboard::send_inputs(&[WindowsClipboard::make_key_input(
+                    VK_LCONTROL,
+                    true,
+                )]);
+            }
+        }
+
         // Press Left Ctrl *before* releasing any held Alt/Shift/Win modifiers so releasing Alt
         // cannot trigger a lone-Alt menu-bar activation (`SC_KEYMENU`) in Win32 apps like Notepad.
         let mut setup = Vec::with_capacity(7);
@@ -293,17 +308,6 @@ impl WindowsClipboard {
             }
         }
         Self::send_inputs(&setup)?;
-
-        // Ensure Left Ctrl is always released even if an intermediate SendInput fails.
-        struct CtrlReleaseGuard;
-        impl Drop for CtrlReleaseGuard {
-            fn drop(&mut self) {
-                let _ = WindowsClipboard::send_inputs(&[WindowsClipboard::make_key_input(
-                    VK_LCONTROL,
-                    true,
-                )]);
-            }
-        }
         let _release_ctrl = CtrlReleaseGuard;
 
         thread::sleep(Duration::from_millis(15));

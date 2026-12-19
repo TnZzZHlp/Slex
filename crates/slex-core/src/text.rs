@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Configurable text preprocessing pipeline executed before dispatching translation requests.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextCleanOptions {
     /// Merge hard single line-breaks (e.g. from PDFs or terminal captures) while preserving paragraphs.
@@ -17,7 +18,7 @@ pub struct TextCleanOptions {
     pub trim: bool,
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -64,7 +65,7 @@ pub fn clean_text(input: &str, opts: &TextCleanOptions) -> String {
     text
 }
 
-fn is_cjk(ch: char) -> bool {
+const fn is_cjk(ch: char) -> bool {
     matches!(
         ch as u32,
         0x3000..=0x303F
@@ -126,13 +127,10 @@ fn join_paragraph_lines(lines: &[&str]) -> String {
                 .is_some_and(|c| c.is_ascii_alphabetic())
         {
             out.pop();
-            out.push_str(line);
-        } else if prev_char.is_some_and(is_cjk) || next_char.is_some_and(is_cjk) {
-            out.push_str(line);
-        } else {
+        } else if !prev_char.is_some_and(is_cjk) && !next_char.is_some_and(is_cjk) {
             out.push(' ');
-            out.push_str(line);
         }
+        out.push_str(line);
     }
     out
 }
@@ -148,8 +146,8 @@ fn split_code_identifiers(input: &str) -> String {
         let next = chars.get(i + 1).copied();
 
         if (ch == '_' || ch == '-')
-            && prev.is_some_and(|p| p.is_alphanumeric())
-            && next.is_some_and(|n| n.is_alphanumeric())
+            && prev.is_some_and(char::is_alphanumeric)
+            && next.is_some_and(char::is_alphanumeric)
         {
             out.push(' ');
             continue;

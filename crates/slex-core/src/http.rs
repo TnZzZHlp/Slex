@@ -11,6 +11,7 @@ use crate::error::{CoreError, CoreResult};
 pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 /// Builds a shared `reqwest::Client` honoring connect timeout, idle read timeout, and proxy settings.
+///
 /// Uses `read_timeout` instead of a hard total timeout so long streaming LLM responses are not aborted
 /// while actively producing tokens.
 pub fn build_http_client(cfg: &NetworkConfig) -> CoreResult<Client> {
@@ -52,7 +53,7 @@ pub async fn read_error_body_bounded(response: Response, cancel: &CancellationTo
     let mut stream = response.bytes_stream();
     loop {
         let maybe_chunk = tokio::select! {
-            _ = cancel.cancelled() => break,
+            () = cancel.cancelled() => break,
             chunk = stream.next() => chunk,
         };
         let Some(Ok(chunk)) = maybe_chunk else {
@@ -72,19 +73,20 @@ pub async fn read_error_body_bounded(response: Response, cancel: &CancellationTo
 }
 
 fn sanitize_url_for_log(raw: &str) -> String {
-    match raw.find("://") {
-        Some(scheme_end) => {
+    raw.find("://").map_or_else(
+        || raw.to_string(),
+        |scheme_end| {
             let after_scheme = &raw[scheme_end + 3..];
-            if let Some(at_pos) = after_scheme.find('@') {
-                format!(
-                    "{}***@{}",
-                    &raw[..scheme_end + 3],
-                    &after_scheme[at_pos + 1..]
-                )
-            } else {
-                raw.to_string()
-            }
-        }
-        None => raw.to_string(),
-    }
+            after_scheme.find('@').map_or_else(
+                || raw.to_string(),
+                |at_pos| {
+                    format!(
+                        "{}***@{}",
+                        &raw[..scheme_end + 3],
+                        &after_scheme[at_pos + 1..]
+                    )
+                },
+            )
+        },
+    )
 }

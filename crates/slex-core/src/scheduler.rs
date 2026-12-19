@@ -16,6 +16,7 @@ use crate::translator::{StreamSink, TranslateRequest, Translator, build_translat
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
 
 /// Maximum queued streaming `ProviderDelta` events before shedding load.
+///
 /// Lifecycle and terminal events (`TranslationStarted`, `ProviderCompleted`, `ProviderFailed`,
 /// `TranslationFinished`, `OcrCompleted`, `OcrFailed`, `ConfigUpdated`, `ConfigUpdateFailed`)
 /// are NEVER dropped.
@@ -82,6 +83,7 @@ impl EventQueue {
         if matches!(ev, BackendEvent::ProviderDelta { .. }) {
             guard.queued_deltas = guard.queued_deltas.saturating_sub(1);
         }
+        drop(guard);
         Some(ev)
     }
 
@@ -201,7 +203,7 @@ impl Scheduler {
         event_queue: Arc<EventQueue>,
         wake: Option<WakeCallback>,
     ) -> CoreResult<Self> {
-        let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.clone())?;
+        let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.as_ref())?;
         Ok(Self {
             config,
             translators,
@@ -219,7 +221,7 @@ impl Scheduler {
     /// Transactionally validates and builds new engines before replacing active configuration.
     /// On error, existing config and engines remain untouched and `ConfigUpdateFailed` is emitted.
     pub fn update_config(&mut self, new_config: AppConfig) {
-        match build_runtime_engines(&new_config, self.system_ocr.clone()) {
+        match build_runtime_engines(&new_config, self.system_ocr.as_ref()) {
             Ok((translators, ocr_engines)) => {
                 self.config = new_config;
                 self.translators = translators;
@@ -235,7 +237,7 @@ impl Scheduler {
         }
     }
 
-    fn alloc_request_id(&mut self) -> RequestId {
+    const fn alloc_request_id(&mut self) -> RequestId {
         let id = RequestId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         id
@@ -301,10 +303,10 @@ impl Scheduler {
     pub fn start_translation(
         &mut self,
         raw_text: String,
-        requested_source: Language,
-        requested_target: Language,
+        requested_source: &Language,
+        requested_target: &Language,
         trigger: TriggerSource,
-        clean_override: Option<TextCleanOptions>,
+        clean_override: Option<&TextCleanOptions>,
         client_seq: u64,
     ) -> RequestId {
         self.cancel_translation();
@@ -331,18 +333,18 @@ impl Scheduler {
         client_seq: u64,
         op_cancel: CancellationToken,
         raw_text: String,
-        requested_source: Language,
-        requested_target: Language,
+        requested_source: &Language,
+        requested_target: &Language,
         trigger: TriggerSource,
-        clean_override: Option<TextCleanOptions>,
+        clean_override: Option<&TextCleanOptions>,
         slot: OperationSlot,
     ) {
-        let clean_opts = clean_override.as_ref().unwrap_or(&self.config.text_clean);
+        let clean_opts = clean_override.unwrap_or(&self.config.text_clean);
         let cleaned_text = clean_text(&raw_text, clean_opts);
 
         let (source_lang, target_lang) = Language::resolve_pair(
-            &requested_source,
-            &requested_target,
+            requested_source,
+            requested_target,
             &self.config.language.primary_target,
             &self.config.language.secondary_target,
             &cleaned_text,
@@ -516,12 +518,10 @@ impl Scheduler {
                 engine_id: fallback_id.clone(),
                 mode,
             });
-            let error = match requested_engine_id {
-                Some(id) => format!(
-                    "OCR engine '{id}' is not enabled or not available on this platform"
-                ),
-                None => "no OCR engine configured or available on this platform".into(),
-            };
+            let error = requested_engine_id.map_or_else(
+                || "no OCR engine configured or available on this platform".into(),
+                |id| format!("OCR engine '{id}' is not enabled or not available on this platform"),
+            );
             self.commit(BackendEvent::OcrFailed {
                 request_id: op_id,
                 client_seq,
@@ -661,8 +661,8 @@ impl Scheduler {
                         client_seq,
                         cancel,
                         text,
-                        default_src,
-                        default_dst,
+                        &default_src,
+                        &default_dst,
                         TriggerSource::OcrCapture,
                         None,
                         OperationSlot::Ocr,
@@ -831,7 +831,7 @@ type BuiltEngines = (Vec<Arc<dyn Translator>>, Vec<BuiltOcrEngine>);
 
 fn build_runtime_engines(
     config: &AppConfig,
-    system_ocr: Option<Arc<dyn OcrEngine>>,
+    system_ocr: Option<&Arc<dyn OcrEngine>>,
 ) -> CoreResult<BuiltEngines> {
     config.validate()?;
     let http = build_http_client(&config.network)?;
@@ -846,7 +846,7 @@ fn build_runtime_engines(
     // explicit VLM / Mock configuration errors on enabled engines MUST surface and roll back updates.
     let mut ocr_engines = Vec::new();
     for entry in config.ocr.engines.iter().filter(|e| e.enabled) {
-        if let Some(built) = build_ocr_engine(entry, http.clone(), system_ocr.clone())? {
+        if let Some(built) = build_ocr_engine(entry, http.clone(), system_ocr.cloned())? {
             ocr_engines.push(built);
         }
     }
@@ -913,7 +913,8 @@ fn spawn_provider_attempt(
                             provider_id,
                             attempt_id,
                             full_text,
-                            latency_ms: start.elapsed().as_millis() as u64,
+                            latency_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
                         })
                         .await;
                 }
@@ -950,7 +951,7 @@ struct ProviderPanicGuard {
 }
 
 impl ProviderPanicGuard {
-    fn new(
+    const fn new(
         operation_id: RequestId,
         provider_id: String,
         attempt_id: AttemptId,
@@ -967,7 +968,7 @@ impl ProviderPanicGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -1009,7 +1010,7 @@ struct OcrPanicGuard {
 }
 
 impl OcrPanicGuard {
-    fn new(
+    const fn new(
         operation_id: RequestId,
         internal_tx: mpsc::Sender<InternalEvent>,
         cancel: CancellationToken,
@@ -1022,7 +1023,7 @@ impl OcrPanicGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.armed = false;
     }
 }
