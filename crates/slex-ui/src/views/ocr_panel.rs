@@ -1,8 +1,10 @@
-use rune::tok::motion;
+use rune::tok::{TextStyle, motion};
 use rune::{
     Align, Color, Cursor, Drag, El, MagnifyEvent, Phase, ScrollSpec, Side, SurfaceFit,
     SystemMaterial, Tx, WheelEvent, col, el, icon, row, text, text_input,
 };
+use rune_kit::markdown::Dialect;
+use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 use crate::components::{
     icon_button, icon_button_tx, select_dropdown_labeled_with_side, select_dropdown_with_side,
@@ -13,8 +15,28 @@ use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexA
 use crate::theme::{SlexTheme, typo};
 use crate::windows;
 
+fn build_ocr_markdown_style(t: &SlexTheme, dark: bool, body_font: TextStyle) -> MarkdownStyle {
+    let code_font = TextStyle::new((body_font.size - 1.0).max(11.0), 400.0)
+        .lh(body_font.size * 1.45)
+        .mono();
+    MarkdownStyle::neutral(dark)
+        .text(t.text_primary)
+        .muted(t.text_secondary)
+        .body_font(body_font)
+        .code_block_font(code_font)
+        .inline_code_bg(t.surface_container)
+        .inline_code_text(t.text_primary)
+        .code_block(t.toolbar_bg, t.border)
+        .code_block_text(t.text_primary)
+        .plain_code_text(t.text_primary)
+        .quote_rule(t.border)
+        .rule(t.border)
+        .paragraph_margin(0.0, 10.0)
+        .code_margin(8.0, 12.0)
+}
+
 /// Screen 3: Slex — OCR 识别面板.
-pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
+pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut Vec<El>) -> El {
     let body_font = typo::body_lg(s.mini_body_font_size());
 
     // Left Pane — Captured Image Preview (demo fixture in headless scene; full-bleed image in production)
@@ -222,24 +244,44 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             } else {
                 (raw, false)
             };
+            let result_body = if !muted && s.ocr_render_markdown {
+                let kit = Kit::neutral(dark);
+                let md_style = build_ocr_markdown_style(t, dark, body_font);
+                let dialect = Dialect::new()
+                    .hard_breaks(true)
+                    .html_as_text(true)
+                    .math_allow_suffix(true);
+                let is_streaming = s.ocr_mode == OcrOutputMode::Translated
+                    && s.is_active_ocr_translation_streaming();
+                Markdown::new(display)
+                    .key("ocr-result-markdown")
+                    .style(md_style)
+                    .dialect(dialect)
+                    .selectable(true)
+                    .copy_source(true)
+                    .scroll_wide(true)
+                    .streaming(is_streaming)
+                    .build(&kit)
+            } else {
+                text(display)
+                    .key("ocr-result-text")
+                    .font(body_font)
+                    .color(if muted {
+                        t.text_secondary
+                    } else {
+                        t.text_primary
+                    })
+                    .wrap()
+                    .selectable(!muted)
+            };
+
             col()
                 .key("ocr-result-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(
-                    text(display)
-                        .key("ocr-result-text")
-                        .font(body_font)
-                        .color(if muted {
-                            t.text_secondary
-                        } else {
-                            t.text_primary
-                        })
-                        .wrap()
-                        .selectable(!muted),
-                )
+                .child(result_body)
         },
         |err| {
             col()
@@ -418,7 +460,44 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> E
             ));
     }
 
-    output_actions = output_actions.child(toolbar_copy_button(
+    let render_toggle_label = if s.ocr_render_markdown { "渲染" } else { "源码" };
+    let render_toggle_a11y = if s.ocr_render_markdown {
+        "切换为源码视图"
+    } else {
+        "切换为 Markdown 渲染视图"
+    };
+    let mut render_toggle = row()
+        .key("ocr-render-toggle")
+        .role("button")
+        .label(render_toggle_a11y)
+        .focusable(true)
+        .px(8.0)
+        .py(3.0)
+        .radius(6.0)
+        .border(1.0, t.border)
+        .motion(motion::SNAPPY)
+        .on_press(SlexAppState::toggle_ocr_render_markdown);
+    if s.ocr_render_markdown {
+        render_toggle = render_toggle
+            .fill(t.active_tab_bg)
+            .shadow(t.tab_shadow.0, t.tab_shadow.1, t.tab_shadow.2)
+            .child(
+                text(render_toggle_label)
+                    .font(typo::LABEL_SM)
+                    .color(t.text_primary),
+            );
+    } else {
+        render_toggle = render_toggle
+            .fill(t.window_bg)
+            .hover_fill(t.hover_bg)
+            .child(
+                text(render_toggle_label)
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+    }
+
+    output_actions = output_actions.child(render_toggle).child(toolbar_copy_button(
         "ocr-copy",
         s.ocr_copied_feedback,
         t,

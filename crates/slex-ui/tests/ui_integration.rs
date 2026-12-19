@@ -1318,7 +1318,7 @@ fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
         "ocr-result-scroll invalid: {:?}",
         ocr_scroll.rect
     );
-    assert!(ocr_rt.find("ocr-result-text").is_some());
+    assert!(ocr_rt.find("ocr-result-markdown").is_some());
 
     // 5. Empty OCR result in TranslateAndShow mode must stop running and show notice
     let mut st_empty = ocr_rt.state;
@@ -2468,7 +2468,8 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
     };
     let mut rt = Runtime::new(st, windows::view_ocr_window, windows::OCR_DEFAULT_SIZE, env);
     rt.frame(0.0);
-    // In Translated mode with failed google, ocr-result-text is replaced by the error box.
+    // In Translated mode with failed google, result view is replaced by the error box.
+    assert!(rt.find("ocr-result-markdown").is_none());
     assert!(rt.find("ocr-result-text").is_none());
 
     tap_key(&mut rt, "ocr-provider-select");
@@ -2480,7 +2481,7 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
     assert_eq!(rt.state.current_ocr_display_error(), None);
     assert_eq!(rt.state.current_ocr_display_text(), "OpenAI 译文结果");
     assert!(
-        rt.find("ocr-result-text").is_some(),
+        rt.find("ocr-result-markdown").is_some(),
         "switching to healthy translation provider must render translated text"
     );
 
@@ -2541,4 +2542,49 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
     rt.state
         .set_ocr_output_mode(state::OcrOutputMode::Translated);
     assert_eq!(rt.state.current_ocr_display_error(), Some("VLM timeout"));
+}
+
+#[test]
+fn ocr_markdown_and_katex_render_toggle_and_copy_raw_source() {
+    let path = temp_config_path("ocr-markdown-katex");
+    let cfg = AppConfig::default();
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let st = SlexAppState::from_config_and_platform(path.clone(), mock.clone().into_services());
+    let env = Env::default();
+    let mut rt = Runtime::new(st, windows::view_ocr_window, (840.0, 480.0), env);
+
+    let md_katex = "## Euler's Identity\n\nInline $e^{i\\pi} + 1 = 0$ and block:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$";
+    rt.state.ocr_engines[0].recognized_text = md_katex.into();
+    rt.state.ocr_mode = state::OcrOutputMode::Original;
+    assert!(rt.state.ocr_render_markdown);
+
+    rt.frame(0.0);
+    assert!(
+        rt.find("ocr-result-markdown").is_some(),
+        "OCR panel should render Markdown + KaTeX by default"
+    );
+    assert!(rt.find("ocr-result-text").is_none());
+
+    // Copying while in rendered mode copies the raw Markdown/LaTeX source verbatim.
+    tap_key(&mut rt, "ocr-copy");
+    assert!(rt.state.ocr_copied_feedback);
+    assert_eq!(mock.read_text().unwrap().as_deref(), Some(md_katex));
+
+    // Toggling to raw source view switches to plain text and persists to config.toml.
+    tap_key(&mut rt, "ocr-render-toggle");
+    assert!(!rt.state.ocr_render_markdown);
+    rt.frame(0.1);
+    assert!(rt.find("ocr-result-text").is_some());
+    assert!(rt.find("ocr-result-markdown").is_none());
+
+    let persisted = ConfigStore::load_or_default(&path).unwrap();
+    assert!(!persisted.ocr.render_markdown);
+
+    // Toggling back restores Markdown + KaTeX rendering.
+    tap_key(&mut rt, "ocr-render-toggle");
+    assert!(rt.state.ocr_render_markdown);
+    rt.frame(0.2);
+    assert!(rt.find("ocr-result-markdown").is_some());
 }

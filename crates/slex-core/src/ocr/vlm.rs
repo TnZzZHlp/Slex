@@ -108,14 +108,13 @@ impl OcrEngine for VlmOcrEngine {
             return Err(CoreError::Ocr(msg));
         }
 
-        let text = val
+        let raw_text = val
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .ok_or_else(|| {
                 CoreError::Ocr("missing choices[0].message.content in VLM response".into())
-            })?
-            .trim()
-            .to_string();
+            })?;
+        let text = strip_outer_markdown_fence(raw_text).to_string();
 
         Ok(OcrResult {
             blocks: vec![OcrBlock {
@@ -126,5 +125,71 @@ impl OcrEngine for VlmOcrEngine {
             detected_language: None,
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
+    }
+}
+
+/// Unwraps an outer ```` ```markdown ... ``` ```` or ```` ```md ... ``` ```` fence when a VLM
+/// encloses its entire response in a single top-level markdown code block.
+pub(crate) fn strip_outer_markdown_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(first_nl) = rest.find('\n') else {
+        return trimmed;
+    };
+    let lang = rest[..first_nl].trim();
+    if !lang.eq_ignore_ascii_case("markdown") && !lang.eq_ignore_ascii_case("md") {
+        return trimmed;
+    }
+    let after_open = &rest[first_nl + 1..];
+    let Some(inner) = after_open.strip_suffix("```") else {
+        return trimmed;
+    };
+    if !inner.is_empty() && !inner.ends_with('\n') {
+        return trimmed;
+    }
+
+    let mut nested_open = false;
+    for line in inner.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            if nested_open {
+                if t.trim_end() == "```" {
+                    nested_open = false;
+                }
+            } else if t.trim_end() == "```" {
+                return trimmed;
+            } else {
+                nested_open = true;
+            }
+        }
+    }
+    if nested_open {
+        return trimmed;
+    }
+    inner.trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_outer_markdown_fence;
+
+    #[test]
+    fn strips_single_outer_markdown_fence_preserving_nested_code() {
+        let input = "```markdown\n# Title\n\n$e^{i\\pi} + 1 = 0$\n\n```rust\nfn main() {}\n```\n```";
+        assert_eq!(
+            strip_outer_markdown_fence(input),
+            "# Title\n\n$e^{i\\pi} + 1 = 0$\n\n```rust\nfn main() {}\n```"
+        );
+    }
+
+    #[test]
+    fn keeps_non_markdown_fences_and_multiple_blocks_intact() {
+        let code = "```rust\nfn main() {}\n```";
+        assert_eq!(strip_outer_markdown_fence(code), code);
+
+        let multi = "```md\nfirst\n```\n\nbetween\n\n```rust\nsecond\n```";
+        assert_eq!(strip_outer_markdown_fence(multi), multi);
     }
 }

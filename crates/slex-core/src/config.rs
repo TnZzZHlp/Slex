@@ -343,6 +343,8 @@ pub struct OcrConfig {
     pub output_view: OcrOutputView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_language: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub render_markdown: bool,
 }
 
 impl OcrConfig {
@@ -380,6 +382,8 @@ impl<'de> Deserialize<'de> for OcrConfig {
             output_view: OcrOutputView,
             #[serde(default)]
             preferred_language: Option<String>,
+            #[serde(default = "default_enabled")]
+            render_markdown: bool,
         }
 
         let raw = RawOcrConfig::deserialize(deserializer)?;
@@ -452,6 +456,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
             default_mode: raw.default_mode,
             output_view: raw.output_view,
             preferred_language: raw.preferred_language,
+            render_markdown: raw.render_markdown,
         })
     }
 }
@@ -485,6 +490,7 @@ impl Default for OcrConfig {
             default_mode: OcrMode::TranslateAndShow,
             output_view: OcrOutputView::Original,
             preferred_language: None,
+            render_markdown: true,
         }
     }
 }
@@ -515,7 +521,7 @@ pub enum OcrBackendConfig {
 }
 
 pub fn default_vlm_ocr_prompt() -> String {
-    "Extract all visible text from this image accurately. Preserve line structure and output only the extracted text.".into()
+    "Extract all visible content from this image accurately as clean Markdown. Preserve headings, lists, tables, and code blocks. Format inline math with $...$ and display equations with $$...$$ (LaTeX/KaTeX). Output only the extracted content without wrapping the whole response in a markdown code fence.".into()
 }
 
 fn default_mock_ocr_text() -> String {
@@ -845,5 +851,19 @@ translate_input = "Alt+Q"
         ConfigStore::save_atomic(&path, &cfg).unwrap();
         let loaded = ConfigStore::load_or_default(&path).unwrap();
         assert!(!loaded.hotkeys.disable_in_fullscreen);
+    }
+
+    #[test]
+    fn ocr_config_defaults_and_persists_render_markdown() {
+        let legacy: AppConfig = toml::from_str("[ocr]\n").unwrap();
+        assert!(legacy.ocr.render_markdown);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.ocr.render_markdown = false;
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+        let loaded = ConfigStore::load_or_default(&path).unwrap();
+        assert!(!loaded.ocr.render_markdown);
     }
 }

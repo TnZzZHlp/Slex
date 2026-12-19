@@ -899,6 +899,8 @@ pub struct SlexAppState {
     // OCR Panel state
     pub ocr_lang_idx: usize,
     pub ocr_mode: OcrOutputMode,
+    pub ocr_render_markdown: bool,
+    pub math_client: rune_kit::math::Client,
     pub ocr_translation_provider_id: Option<String>,
     pub ocr_dropdown: Option<&'static str>,
     pub ocr_submit_seq: u64,
@@ -1039,6 +1041,7 @@ impl SlexAppState {
             OcrOutputView::Original => OcrOutputMode::Original,
             OcrOutputView::Translated => OcrOutputMode::Translated,
         };
+        let ocr_render_markdown = config.ocr.render_markdown;
         let ocr_merge_lines = config.text_clean.merge_line_breaks;
         let global_notice = config_load_error.clone();
 
@@ -1123,6 +1126,8 @@ impl SlexAppState {
 
             ocr_lang_idx,
             ocr_mode,
+            ocr_render_markdown,
+            math_client: rune_kit::math::Client::default(),
             ocr_translation_provider_id: None,
             ocr_dropdown: None,
             ocr_submit_seq: 0,
@@ -1561,6 +1566,14 @@ impl SlexAppState {
                 cfg.ocr.output_view = view;
             });
         }
+    }
+
+    pub fn toggle_ocr_render_markdown(&mut self) {
+        self.ocr_render_markdown = !self.ocr_render_markdown;
+        let enabled = self.ocr_render_markdown;
+        self.persist_quick_preference_update(|cfg| {
+            cfg.ocr.render_markdown = enabled;
+        });
     }
 
     pub fn select_ocr_engine(&mut self, idx: usize) {
@@ -3121,6 +3134,7 @@ impl SlexAppState {
             OcrOutputMode::Original => OcrOutputView::Original,
             OcrOutputMode::Translated => OcrOutputView::Translated,
         };
+        cfg.ocr.render_markdown = self.ocr_render_markdown;
         cfg.ocr.preferred_language = self.current_ocr_language_hint();
         cfg.ocr.engines = self
             .draft_ocr_engines
@@ -3907,6 +3921,7 @@ impl SlexAppState {
             &mut self.ocr_copied_clear_at,
             now,
         );
+        dirty |= self.math_client.changed();
         if let Some(until) = self.saved_clear_at
             && now >= until
         {
@@ -4413,8 +4428,8 @@ fn demo_provider_items() -> Vec<ProviderItem> {
 }
 
 fn demo_ocr_engines() -> Vec<OcrEngineItem> {
-    let original = "Slex Architecture Overview\n1. Zero-latency local capture & native OCR\n2. Concurrent multi-source translation streaming\n3. Strict monochrome typography for focus";
-    let translated = "Slex 架构概览\n1. 零延迟本地截图与原生 OCR 识别\n2. 并发多源对照翻译与流式输出\n3. 专注阅读的极简黑白排版体系";
+    let original = "## Slex Architecture Overview\n\n1. Zero-latency local capture & **native OCR**\n2. Concurrent multi-source translation streaming\n3. Inline math $e^{i\\pi} + 1 = 0$ and `Markdown` tables\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$";
+    let translated = "## Slex 架构概览\n\n1. 零延迟本地截图与**原生 OCR** 识别\n2. 并发多源对照翻译与流式输出\n3. 支持行内公式 $e^{i\\pi} + 1 = 0$ 与 `Markdown` 排版\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$";
 
     vec![
         OcrEngineItem {

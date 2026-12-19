@@ -8,6 +8,7 @@ use slex_ui::state::{ActiveScreen, SettingsTab, SlexAppState, ThemeMode};
 use slex_ui::{logging, on_mini_close_request, poll, state, windows};
 
 fn setup_backend(s: &mut SlexAppState, waker: Waker) {
+    s.math_client.set_waker(waker.clone());
     let system_ocr = s.platform.core_ocr_engine(None);
     match BackendHandle::spawn(s.config.clone(), Some(system_ocr), Some(waker)) {
         Ok(handle) => {

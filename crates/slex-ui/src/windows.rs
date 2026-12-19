@@ -233,7 +233,7 @@ pub fn view_mini_window(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
     let body = if s.is_demo_scene {
         match s.screen {
             ActiveScreen::TranslatorMini => view_translator_mini(s, &t, &mut layer),
-            ActiveScreen::OcrPanel => view_ocr_panel(s, &t, &mut layer),
+            ActiveScreen::OcrPanel => view_ocr_panel(s, &t, dark, &mut layer),
             ActiveScreen::Settings(tab) => view_settings(s, tab, &t, &mut layer),
         }
     } else {
@@ -248,7 +248,7 @@ pub fn view_ocr_window(s: &SlexAppState, cx: &mut Cx<SlexAppState>) -> El {
     let dark = s.is_dark(cx.system_dark());
     let t = SlexTheme::for_mode_alpha(dark, true, s.window_opacity_alpha());
     let mut layer = Vec::new();
-    let body = view_ocr_panel(s, &t, &mut layer);
+    let body = view_ocr_panel(s, &t, dark, &mut layer);
     wrap_layers(body, layer, true)
 }
 
