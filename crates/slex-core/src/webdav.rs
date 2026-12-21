@@ -338,11 +338,8 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
 
     let remote_cfg = toml::from_str::<AppConfig>(raw_text)
         .map_err(|_| CoreError::WebDav("远端配置文件字段类型或结构无效".into()))?;
-    remote_cfg.validate().map_err(|_| {
-        CoreError::WebDav("远端配置参数校验未通过（可能存在重复 ID 或越界参数）".into())
-    })?;
-    // Mirror runtime engine requirements (VLM OCR / OpenAI) so upload & download stay symmetrical
-    // and invalid untrusted engine names never reach backend logs (P1-2, P2-6).
+    // Check enabled VLM OCR / OpenAI required fields before generic validate() so users receive
+    // specific Chinese diagnostics while staying symmetrical with AppConfig::validate().
     for eng in &remote_cfg.ocr.engines {
         if eng.enabled
             && let crate::config::OcrBackendConfig::VlmOpenAi {
@@ -367,6 +364,9 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
             ));
         }
     }
+    remote_cfg.validate().map_err(|_| {
+        CoreError::WebDav("远端配置参数校验未通过（可能存在重复 ID 或越界参数）".into())
+    })?;
     // Pre-validate network proxy settings without echoing untrusted proxy strings (P1-4, P2-4).
     if remote_cfg.network.effective_proxy_mode() == ProxyMode::Custom {
         let Some(proxy_url) = remote_cfg

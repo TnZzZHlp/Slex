@@ -233,6 +233,12 @@ impl Translator for OpenAiTranslator {
         on_delta: StreamSink,
         cancel: CancellationToken,
     ) -> CoreResult<String> {
+        if self.base_url.trim().is_empty() || self.model.trim().is_empty() {
+            return Err(CoreError::Provider {
+                provider: self.id.clone(),
+                message: "OpenAI translator requires non-empty base_url and model".into(),
+            });
+        }
         let url = self.endpoint_url();
         let body = json!({
             "model": self.model,
@@ -470,5 +476,42 @@ mod tests {
             }
         }
         assert!(saw_err);
+    }
+
+    #[tokio::test]
+    async fn translate_rejects_empty_or_whitespace_base_url_or_model() {
+        let http = Client::new();
+        for (url, model) in [
+            ("", "gpt-4o-mini"),
+            ("https://api.openai.com/v1", ""),
+            ("   ", "   "),
+        ] {
+            let tr = OpenAiTranslator {
+                id: "openai_custom".into(),
+                name: "OpenAI 兼容".into(),
+                base_url: url.into(),
+                api_key: String::new(),
+                model: model.into(),
+                system_prompt: "sys".into(),
+                user_prompt_template: "{text}".into(),
+                temperature: 0.2,
+                stream: false,
+                http: http.clone(),
+            };
+            let req = TranslateRequest {
+                text: "hello".into(),
+                source_lang: crate::types::Language::En,
+                target_lang: crate::types::Language::ZhCn,
+            };
+            let err = tr
+                .translate(&req, std::sync::Arc::new(|_| {}), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Provider { .. }),
+                "expected Provider error for url={url:?}, model={model:?}, got {err:?}"
+            );
+            assert!(err.to_string().contains("non-empty base_url and model"));
+        }
     }
 }

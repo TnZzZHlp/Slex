@@ -804,7 +804,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         .gap(12.0)
         .child(
             text(format!(
-                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可按协议类型添加多个服务商（如 OpenAI、Google Gemini、DeepSeek 等），更改自动保存。"
+                "共配置 {total_count} 个来源，已启用 {enabled_count} 个。可添加多个自定义 OpenAI 兼容接口或传统翻译引擎，更改自动保存。"
             ))
             .font(typo::BODY_MD)
             .color(t.text_secondary)
@@ -1003,7 +1003,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                     styled_text_input(
                         format!("src-name-{}", draft.id),
                         "显示名称",
-                        "例如：DeepSeek / OpenAI",
+                        "例如：自定义翻译模型",
                         &draft.name,
                         320.0,
                         t,
@@ -1097,7 +1097,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                             styled_text_input(
                                 format!("src-oai-url-{}", draft.id),
                                 "OpenAI Base URL",
-                                "https://api.openai.com/v1",
+                                "https://your-api-endpoint/v1",
                                 base_url,
                                 360.0,
                                 t,
@@ -1125,7 +1125,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                             styled_text_input(
                                 format!("src-oai-model-{}", draft.id),
                                 "模型名称",
-                                "gpt-4o-mini / deepseek-chat",
+                                "输入模型名称，如 model-name",
                                 model,
                                 360.0,
                                 t,
@@ -1355,7 +1355,7 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                     styled_text_input(
                         format!("ocr-name-{}", draft.id),
                         "显示名称",
-                        "例如：Google Gemini Vision / OpenAI Vision",
+                        "例如：自定义视觉识别模型",
                         &draft.name,
                         320.0,
                         t,
@@ -1402,7 +1402,7 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                             styled_text_input(
                                 format!("ocr-vlm-url-{}", draft.id),
                                 "VLM Base URL",
-                                "https://api.openai.com/v1",
+                                "https://your-api-endpoint/v1",
                                 base_url,
                                 360.0,
                                 t,
@@ -1432,7 +1432,7 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                             styled_text_input(
                                 format!("ocr-vlm-model-{}", draft.id),
                                 "视觉模型",
-                                "gpt-4o-mini / gemini-2.5-flash",
+                                "输入视觉模型名称，如 vision-model",
                                 model,
                                 360.0,
                                 t,
@@ -1916,34 +1916,43 @@ where
 
 fn build_add_translator_popover(t: &SlexTheme) -> El {
     let mut list = col().w_full().gap(2.0);
-    for (idx, preset) in TranslatorPreset::ALL.iter().copied().enumerate() {
-        if idx == 0 {
-            list = list.child(popover_section_header("OpenAI 兼容协议", t));
-        } else if idx == 6 {
-            list = list.child(el().py(4.0).child(h_divider(t)));
-            list = list.child(popover_section_header("传统翻译引擎", t));
-        }
-        list = list.child(
-            row()
-                .key(format!("add-tr-preset-{}", preset.id_prefix()))
-                .role("menuitem")
-                .label(preset.menu_label())
-                .focusable(true)
-                .w_full()
-                .items_center()
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(Color::TRANSPARENT)
-                .hover_fill(t.hover_bg)
-                .motion(motion::SNAPPY)
-                .on_press(move |st: &mut SlexAppState| st.add_translator_from_preset(preset))
-                .child(
-                    text(preset.menu_label())
-                        .font(typo::LABEL_LG)
-                        .color(t.text_primary),
-                ),
-        );
+    let openai_presets = TranslatorPreset::ALL
+        .into_iter()
+        .filter(|p| p.is_openai_compatible());
+    let traditional_presets = TranslatorPreset::ALL
+        .into_iter()
+        .filter(|p| !p.is_openai_compatible());
+
+    let preset_item = |preset: TranslatorPreset| {
+        row()
+            .key(format!("add-tr-preset-{}", preset.id_prefix()))
+            .role("menuitem")
+            .label(preset.menu_label())
+            .focusable(true)
+            .w_full()
+            .items_center()
+            .px(8.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(t.hover_bg)
+            .motion(motion::SNAPPY)
+            .on_press(move |st: &mut SlexAppState| st.add_translator_from_preset(preset))
+            .child(
+                text(preset.menu_label())
+                    .font(typo::LABEL_LG)
+                    .color(t.text_primary),
+            )
+    };
+
+    list = list.child(popover_section_header("OpenAI 兼容协议", t));
+    for preset in openai_presets {
+        list = list.child(preset_item(preset));
+    }
+    list = list.child(el().py(4.0).child(h_divider(t)));
+    list = list.child(popover_section_header("传统翻译引擎", t));
+    for preset in traditional_presets {
+        list = list.child(preset_item(preset));
     }
 
     col()
@@ -1962,34 +1971,39 @@ fn build_add_translator_popover(t: &SlexTheme) -> El {
 
 fn build_add_ocr_popover(t: &SlexTheme) -> El {
     let mut list = col().w_full().gap(2.0);
-    for (idx, preset) in OcrPreset::ALL.iter().copied().enumerate() {
-        if idx == 0 {
-            list = list.child(popover_section_header("本地引擎", t));
-        } else if idx == 1 {
-            list = list.child(el().py(4.0).child(h_divider(t)));
-            list = list.child(popover_section_header("OpenAI 兼容视觉模型 (VLM)", t));
-        }
-        list = list.child(
-            row()
-                .key(format!("add-ocr-preset-{}", preset.id_prefix()))
-                .role("menuitem")
-                .label(preset.menu_label())
-                .focusable(true)
-                .w_full()
-                .items_center()
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(Color::TRANSPARENT)
-                .hover_fill(t.hover_bg)
-                .motion(motion::SNAPPY)
-                .on_press(move |st: &mut SlexAppState| st.add_ocr_from_preset(preset))
-                .child(
-                    text(preset.menu_label())
-                        .font(typo::LABEL_LG)
-                        .color(t.text_primary),
-                ),
-        );
+    let local_presets = OcrPreset::ALL.into_iter().filter(|p| p.is_local());
+    let vlm_presets = OcrPreset::ALL.into_iter().filter(|p| !p.is_local());
+
+    let preset_item = |preset: OcrPreset| {
+        row()
+            .key(format!("add-ocr-preset-{}", preset.id_prefix()))
+            .role("menuitem")
+            .label(preset.menu_label())
+            .focusable(true)
+            .w_full()
+            .items_center()
+            .px(8.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(t.hover_bg)
+            .motion(motion::SNAPPY)
+            .on_press(move |st: &mut SlexAppState| st.add_ocr_from_preset(preset))
+            .child(
+                text(preset.menu_label())
+                    .font(typo::LABEL_LG)
+                    .color(t.text_primary),
+            )
+    };
+
+    list = list.child(popover_section_header("本地引擎", t));
+    for preset in local_presets {
+        list = list.child(preset_item(preset));
+    }
+    list = list.child(el().py(4.0).child(h_divider(t)));
+    list = list.child(popover_section_header("OpenAI 兼容视觉模型 (VLM)", t));
+    for preset in vlm_presets {
+        list = list.child(preset_item(preset));
     }
 
     col()

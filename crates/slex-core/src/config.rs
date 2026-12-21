@@ -79,13 +79,25 @@ impl AppConfig {
                     "duplicate translator id '{trimmed}'"
                 )));
             }
-            if let TranslatorKind::OpenAi { temperature, .. } = &t.kind
-                && (!temperature.is_finite() || !(0.0..=2.0).contains(temperature))
+            if let TranslatorKind::OpenAi {
+                base_url,
+                model,
+                temperature,
+                ..
+            } = &t.kind
             {
-                return Err(CoreError::Config(
-                    "openai translator temperature must be a finite number between 0.0 and 2.0"
-                        .into(),
-                ));
+                if !temperature.is_finite() || !(0.0..=2.0).contains(temperature) {
+                    return Err(CoreError::Config(
+                        "openai translator temperature must be a finite number between 0.0 and 2.0"
+                            .into(),
+                    ));
+                }
+                if t.enabled && (base_url.trim().is_empty() || model.trim().is_empty()) {
+                    return Err(CoreError::Config(format!(
+                        "enabled openai translator '{}' requires non-empty base_url and model",
+                        t.name
+                    )));
+                }
             }
         }
 
@@ -98,6 +110,17 @@ impl AppConfig {
             if !seen_ocr_ids.insert(trimmed.to_string()) {
                 return Err(CoreError::Config(format!(
                     "duplicate ocr engine id '{trimmed}'"
+                )));
+            }
+            if e.enabled
+                && let OcrBackendConfig::VlmOpenAi {
+                    base_url, model, ..
+                } = &e.kind
+                && (base_url.trim().is_empty() || model.trim().is_empty())
+            {
+                return Err(CoreError::Config(format!(
+                    "enabled VLM OCR '{}' requires non-empty base_url and model",
+                    e.name
                 )));
             }
         }
@@ -316,13 +339,13 @@ fn default_translators() -> Vec<TranslatorConfig> {
             },
         },
         TranslatorConfig {
-            id: "openai".into(),
-            name: "OpenAI".into(),
+            id: "openai_custom".into(),
+            name: "OpenAI 兼容".into(),
             enabled: false,
             kind: TranslatorKind::OpenAi {
-                base_url: "https://api.openai.com/v1".into(),
+                base_url: String::new(),
                 api_key: String::new(),
-                model: "gpt-4o-mini".into(),
+                model: String::new(),
                 system_prompt: default_llm_system_prompt(),
                 user_prompt_template: default_llm_user_prompt(),
                 temperature: default_temperature(),
@@ -965,5 +988,80 @@ translate_input = "Alt+Q"
         ConfigStore::save_atomic(&path, &cfg).unwrap();
         let loaded = ConfigStore::load_or_default(&path).unwrap();
         assert!(!loaded.ocr.render_markdown);
+    }
+
+    #[test]
+    fn validate_enforces_required_fields_only_for_enabled_openai_and_vlm() {
+        // Default config has disabled empty custom OpenAI and must validate cleanly.
+        let base = AppConfig::default();
+        assert!(base.validate().is_ok());
+
+        // Disabled VLM with empty fields also validates cleanly.
+        let mut disabled_vlm = base.clone();
+        disabled_vlm.ocr.engines.push(OcrEngineConfig {
+            id: "vlm_empty".into(),
+            name: "VLM OCR".into(),
+            enabled: false,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: String::new(),
+                api_key: String::new(),
+                model: String::new(),
+                prompt: default_vlm_ocr_prompt(),
+            },
+        });
+        assert!(disabled_vlm.validate().is_ok());
+
+        // Enabled OpenAI translator missing base_url, model, or whitespace-only must fail.
+        for (url, model) in [
+            ("", ""),
+            ("", "gpt-4o-mini"),
+            ("https://api.openai.com/v1", ""),
+            ("   ", "   "),
+        ] {
+            let mut cfg = base.clone();
+            cfg.translators.push(TranslatorConfig {
+                id: "oai_bad".into(),
+                name: "Bad OpenAI".into(),
+                enabled: true,
+                kind: TranslatorKind::OpenAi {
+                    base_url: url.into(),
+                    api_key: String::new(),
+                    model: model.into(),
+                    system_prompt: default_llm_system_prompt(),
+                    user_prompt_template: default_llm_user_prompt(),
+                    temperature: default_temperature(),
+                    stream: true,
+                },
+            });
+            assert!(
+                cfg.validate().is_err(),
+                "expected enabled OpenAI with url={url:?}, model={model:?} to fail validation"
+            );
+        }
+
+        // Enabled VLM OCR missing base_url, model, or whitespace-only must fail.
+        for (url, model) in [
+            ("", ""),
+            ("", "gpt-4o-mini"),
+            ("https://api.openai.com/v1", ""),
+            ("   ", "\t "),
+        ] {
+            let mut cfg = base.clone();
+            cfg.ocr.engines.push(OcrEngineConfig {
+                id: "vlm_bad".into(),
+                name: "Bad VLM".into(),
+                enabled: true,
+                kind: OcrBackendConfig::VlmOpenAi {
+                    base_url: url.into(),
+                    api_key: String::new(),
+                    model: model.into(),
+                    prompt: default_vlm_ocr_prompt(),
+                },
+            });
+            assert!(
+                cfg.validate().is_err(),
+                "expected enabled VLM with url={url:?}, model={model:?} to fail validation"
+            );
+        }
     }
 }

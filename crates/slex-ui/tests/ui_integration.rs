@@ -1814,26 +1814,78 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
     let mock = MockPlatform::new();
     let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
 
-    // 1. Add multiple OpenAI-compatible translation providers (Google Gemini + DeepSeek + OpenAI).
-    st.add_translator_from_preset(state::TranslatorPreset::GoogleGemini);
-    st.add_translator_from_preset(state::TranslatorPreset::DeepSeek);
-    st.add_translator_from_preset(state::TranslatorPreset::OpenAiOfficial);
+    // Preset lists only keep custom OpenAI format alongside traditional / native engines.
+    assert_eq!(
+        state::TranslatorPreset::ALL,
+        [
+            state::TranslatorPreset::OpenAiCustom,
+            state::TranslatorPreset::GoogleTranslate,
+            state::TranslatorPreset::DeepL,
+        ]
+    );
+    assert_eq!(
+        state::OcrPreset::ALL,
+        [
+            state::OcrPreset::SystemNative,
+            state::OcrPreset::CustomVlm,
+        ]
+    );
+
+    // 1. Add multiple custom OpenAI-compatible translation providers alongside default empty one.
+    let initial_openai_count = st
+        .draft_translators
+        .iter()
+        .filter(|d| matches!(d.kind, state::TranslatorDraftKind::OpenAi { .. }))
+        .count();
+    assert_eq!(initial_openai_count, 1);
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
 
     let openai_count = st
         .draft_translators
         .iter()
         .filter(|d| matches!(d.kind, state::TranslatorDraftKind::OpenAi { .. }))
         .count();
-    assert!(
-        openai_count >= 4,
-        "expected multiple independent OpenAI-compatible translation providers, got {openai_count}"
-    );
-    assert!(st.draft_translators.iter().any(|d| d.id == "gemini"));
-    assert!(st.draft_translators.iter().any(|d| d.id == "deepseek"));
+    assert_eq!(openai_count, initial_openai_count + 3);
+    let first_custom = st
+        .draft_translators
+        .iter()
+        .find(|d| d.id == "openai_custom")
+        .expect("default custom translator");
+    assert!(!first_custom.enabled);
+    assert_eq!(first_custom.summary_meta(), "未填写模型 · 未填写 Base URL");
+    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_2"));
+    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_3"));
+    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_4"));
 
-    // 2. Add multiple OCR sources (OpenAI Vision + Google Gemini Vision) alongside SystemNative.
-    st.add_ocr_from_preset(state::OcrPreset::OpenAiVlm);
-    st.add_ocr_from_preset(state::OcrPreset::GoogleGeminiVlm);
+    // 2. Add multiple custom VLM OCR sources alongside SystemNative.
+    st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
+    let vlm_1 = st.draft_ocr_engines.last().unwrap().id.clone();
+    assert!(!st.draft_ocr_engines.last().unwrap().enabled);
+    assert_eq!(
+        st.draft_ocr_engines.last().unwrap().summary_meta(),
+        "未填写模型 · 未填写 Base URL"
+    );
+    // Auto-save with newly added empty disabled custom sources succeeds cleanly.
+    st.save_config();
+    assert_eq!(st.config_save_state, state::ConfigSaveState::Saved);
+
+    // Fill and enable two custom VLM OCR engines.
+    *st.ocr_draft_edit_field_mut(&vlm_1, state::OcrDraftField::BaseUrl) =
+        TextEdit::new("https://api.openai.com/v1");
+    *st.ocr_draft_edit_field_mut(&vlm_1, state::OcrDraftField::Model) =
+        TextEdit::new("gpt-4o-mini");
+    st.toggle_ocr_engine_enabled(&vlm_1);
+
+    st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
+    let vlm_2 = st.draft_ocr_engines.last().unwrap().id.clone();
+    *st.ocr_draft_edit_field_mut(&vlm_2, state::OcrDraftField::BaseUrl) =
+        TextEdit::new("https://generativelanguage.googleapis.com/v1beta/openai");
+    *st.ocr_draft_edit_field_mut(&vlm_2, state::OcrDraftField::Model) =
+        TextEdit::new("gemini-2.5-flash");
+    st.toggle_ocr_engine_enabled(&vlm_2);
+
     st.save_config();
     assert_eq!(st.config_save_state, state::ConfigSaveState::Saved);
     assert_eq!(st.ocr_engines.len(), 3);
@@ -1890,7 +1942,7 @@ fn auto_save_preserves_text_input_focus_and_caret() {
     let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
 
     // 1. Translator draft TextEdit keeps `focused == true` across auto-save commit.
-    st.add_translator_from_preset(state::TranslatorPreset::DeepSeek);
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
     let tr_id = st.draft_translators.last().unwrap().id.clone();
     {
         let key_edit = st.draft_edit_field_mut(&tr_id, state::DraftField::ApiKey);
@@ -1908,7 +1960,7 @@ fn auto_save_preserves_text_input_focus_and_caret() {
     assert_eq!(key_edit_after.text, "sk-a");
 
     // 2. OCR draft TextEdit keeps `focused == true` across auto-save commit.
-    st.add_ocr_from_preset(state::OcrPreset::GoogleGeminiVlm);
+    st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
     let ocr_id = st.draft_ocr_engines.last().unwrap().id.clone();
     {
         let key_edit = st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::ApiKey);
@@ -3256,4 +3308,178 @@ fn webdav_end_to_end_real_backend_conflict_guard_and_no_upload_loop() {
     assert!(!st.webdav_busy);
     assert!(st.active_webdav_request.is_none());
     assert!(st.last_synced_state.is_none());
+}
+
+#[test]
+fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
+    let path = temp_config_path("custom-openai-vlm-edge-cases");
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path.clone(), mock.into_services());
+
+    // 1. Add custom OpenAI translator: initially disabled & empty; enabling with empty/partial/whitespace fails.
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
+    let tr_id = st.draft_translators.last().unwrap().id.clone();
+    assert!(!st.draft_translators.last().unwrap().enabled);
+
+    for (url, model) in [
+        ("", ""),
+        ("", "gpt-4o-mini"),
+        ("https://api.openai.com/v1", ""),
+        ("   ", "   "),
+    ] {
+        *st.draft_edit_field_mut(&tr_id, state::DraftField::EndpointOrUrl) = TextEdit::new(url);
+        *st.draft_edit_field_mut(&tr_id, state::DraftField::Model) = TextEdit::new(model);
+        st.editing_translator_id = None;
+        st.toggle_provider_enabled(&tr_id);
+        let d = st
+            .draft_translators
+            .iter()
+            .find(|item| item.id == tr_id)
+            .unwrap();
+        assert!(!d.enabled, "must not enable OpenAI with url={url:?}, model={model:?}");
+        assert_eq!(st.editing_translator_id.as_deref(), Some(tr_id.as_str()));
+        assert!(
+            st.settings_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Base URL")),
+            "expected guidance notice, got {:?}",
+            st.settings_notice
+        );
+    }
+
+    // 2. Add custom VLM OCR: initially disabled & empty; enabling with empty/partial/whitespace fails.
+    st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
+    let ocr_id = st.draft_ocr_engines.last().unwrap().id.clone();
+    assert!(!st.draft_ocr_engines.last().unwrap().enabled);
+
+    for (url, model) in [
+        ("", ""),
+        ("", "gpt-4o-mini"),
+        ("https://api.openai.com/v1", ""),
+        ("   ", "\t "),
+    ] {
+        *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::BaseUrl) = TextEdit::new(url);
+        *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new(model);
+        st.editing_ocr_engine_id = None;
+        st.toggle_ocr_engine_enabled(&ocr_id);
+        let d = st
+            .draft_ocr_engines
+            .iter()
+            .find(|item| item.id == ocr_id)
+            .unwrap();
+        assert!(!d.enabled, "must not enable VLM with url={url:?}, model={model:?}");
+        assert_eq!(st.editing_ocr_engine_id.as_deref(), Some(ocr_id.as_str()));
+        assert!(
+            st.settings_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Base URL")),
+            "expected guidance notice, got {:?}",
+            st.settings_notice
+        );
+    }
+
+    // 3. Disabled empty custom sources auto-save cleanly, preserve enable-prereq guidance notice,
+    //    and pass WebDAV sync payload roundtrip.
+    *st.draft_edit_field_mut(&tr_id, state::DraftField::EndpointOrUrl) = TextEdit::new("");
+    *st.draft_edit_field_mut(&tr_id, state::DraftField::Model) = TextEdit::new("");
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::BaseUrl) = TextEdit::new("");
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new("");
+    st.toggle_provider_enabled(&tr_id);
+    assert!(st.poll_tick(1.0));
+    assert!(st.poll_tick(2.0));
+    assert_eq!(st.config_save_state, ConfigSaveState::Saved);
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Base URL")),
+        "auto-save must not prematurely clear enable-prereq notice, got {:?}",
+        st.settings_notice
+    );
+
+    let (payload_toml, _hash) = slex_core::webdav::serialize_sync_payload(&st.config).unwrap();
+    let merged =
+        slex_core::webdav::parse_and_merge_pulled_toml(&st.config, &payload_toml).unwrap();
+    assert!(merged.validate().is_ok());
+
+    // 4. Filling required fields allows enabling both custom translator and VLM OCR and saving.
+    *st.draft_edit_field_mut(&tr_id, state::DraftField::EndpointOrUrl) =
+        TextEdit::new("https://custom.example.com/v1");
+    *st.draft_edit_field_mut(&tr_id, state::DraftField::Model) = TextEdit::new("my-translator");
+    st.toggle_provider_enabled(&tr_id);
+    assert!(st.draft_translators.iter().find(|d| d.id == tr_id).unwrap().enabled);
+
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::BaseUrl) =
+        TextEdit::new("https://custom.example.com/v1");
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new("my-vlm");
+    st.toggle_ocr_engine_enabled(&ocr_id);
+    assert!(st.draft_ocr_engines.iter().find(|d| d.id == ocr_id).unwrap().enabled);
+
+    st.save_config();
+    assert_eq!(st.config_save_state, ConfigSaveState::Saved);
+
+    // 5. Clearing required fields on an already-enabled VLM/OpenAI source must NOT write invalid
+    //    config to disk on normal save OR on flush_pending_auto_save_on_quit().
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new("   ");
+    assert!(st.poll_tick(3.0)); // schedules auto-save debounce
+    st.flush_pending_auto_save_on_quit();
+    let disk_cfg = ConfigStore::load_or_default(&path).unwrap();
+    assert!(
+        disk_cfg.validate().is_ok(),
+        "flush on quit must never persist invalid enabled VLM config"
+    );
+    let disk_vlm = disk_cfg
+        .ocr
+        .engines
+        .iter()
+        .find(|e| e.id == ocr_id)
+        .unwrap();
+    match &disk_vlm.kind {
+        slex_core::config::OcrBackendConfig::VlmOpenAi { model, .. } => {
+            assert_eq!(model, "my-vlm");
+        }
+        other => panic!("expected VlmOpenAi on disk, got {other:?}"),
+    }
+
+    st.save_config();
+    assert_eq!(st.config_save_state, ConfigSaveState::Failed);
+
+    // Restore VLM model, then test clearing required field on an already-enabled OpenAI translator.
+    *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new("my-vlm");
+    *st.draft_edit_field_mut(&tr_id, state::DraftField::EndpointOrUrl) = TextEdit::new("   ");
+    assert!(st.poll_tick(4.0)); // schedules auto-save debounce
+    st.flush_pending_auto_save_on_quit();
+    let disk_cfg_tr = ConfigStore::load_or_default(&path).unwrap();
+    assert!(
+        disk_cfg_tr.validate().is_ok(),
+        "flush on quit must never persist invalid enabled OpenAI translator config"
+    );
+    let disk_tr = disk_cfg_tr
+        .translators
+        .iter()
+        .find(|t| t.id == tr_id)
+        .unwrap();
+    match &disk_tr.kind {
+        slex_core::config::TranslatorKind::OpenAi { base_url, .. } => {
+            assert_eq!(base_url, "https://custom.example.com/v1");
+        }
+        other => panic!("expected OpenAi translator on disk, got {other:?}"),
+    }
+
+    st.save_config();
+    assert_eq!(st.config_save_state, ConfigSaveState::Failed);
+
+    // 6. Deleting a draft source clears any lingering enable-prereq guidance notice.
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
+    let tmp_tr = st.draft_translators.last().unwrap().id.clone();
+    st.toggle_provider_enabled(&tmp_tr);
+    assert!(st.settings_notice.as_deref().is_some_and(|n| n.contains("Base URL")));
+    st.delete_draft_provider(&tmp_tr);
+    assert!(st.settings_notice.is_none());
+
+    st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
+    let tmp_ocr = st.draft_ocr_engines.last().unwrap().id.clone();
+    st.toggle_ocr_engine_enabled(&tmp_ocr);
+    assert!(st.settings_notice.as_deref().is_some_and(|n| n.contains("Base URL")));
+    st.delete_draft_ocr_engine(&tmp_ocr);
+    assert!(st.settings_notice.is_none());
 }

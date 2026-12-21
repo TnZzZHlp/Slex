@@ -352,35 +352,16 @@ pub enum OcrDraftField {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslatorPreset {
-    OpenAiOfficial,
-    GoogleGemini,
-    DeepSeek,
-    OpenRouter,
-    Ollama,
     OpenAiCustom,
     GoogleTranslate,
     DeepL,
 }
 
 impl TranslatorPreset {
-    pub const ALL: [Self; 8] = [
-        Self::OpenAiOfficial,
-        Self::GoogleGemini,
-        Self::DeepSeek,
-        Self::OpenRouter,
-        Self::Ollama,
-        Self::OpenAiCustom,
-        Self::GoogleTranslate,
-        Self::DeepL,
-    ];
+    pub const ALL: [Self; 3] = [Self::OpenAiCustom, Self::GoogleTranslate, Self::DeepL];
 
     pub const fn menu_label(self) -> &'static str {
         match self {
-            Self::OpenAiOfficial => "OpenAI 官方 · OpenAI 兼容",
-            Self::GoogleGemini => "Google Gemini · OpenAI 兼容",
-            Self::DeepSeek => "DeepSeek · OpenAI 兼容",
-            Self::OpenRouter => "OpenRouter · OpenAI 兼容",
-            Self::Ollama => "Ollama (本地) · OpenAI 兼容",
             Self::OpenAiCustom => "自定义 OpenAI 兼容接口",
             Self::GoogleTranslate => "Google Translate · 传统引擎",
             Self::DeepL => "DeepL / DeepLX · 传统引擎",
@@ -389,11 +370,6 @@ impl TranslatorPreset {
 
     pub const fn default_name(self) -> &'static str {
         match self {
-            Self::OpenAiOfficial => "OpenAI",
-            Self::GoogleGemini => "Google Gemini",
-            Self::DeepSeek => "DeepSeek",
-            Self::OpenRouter => "OpenRouter",
-            Self::Ollama => "Ollama",
             Self::OpenAiCustom => "OpenAI 兼容",
             Self::GoogleTranslate => "Google Translate",
             Self::DeepL => "DeepL",
@@ -402,45 +378,29 @@ impl TranslatorPreset {
 
     pub const fn id_prefix(self) -> &'static str {
         match self {
-            Self::OpenAiOfficial => "openai",
-            Self::GoogleGemini => "gemini",
-            Self::DeepSeek => "deepseek",
-            Self::OpenRouter => "openrouter",
-            Self::Ollama => "ollama",
             Self::OpenAiCustom => "openai_custom",
             Self::GoogleTranslate => "google",
             Self::DeepL => "deepl",
         }
+    }
+
+    pub const fn is_openai_compatible(self) -> bool {
+        matches!(self, Self::OpenAiCustom)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OcrPreset {
     SystemNative,
-    OpenAiVlm,
-    GoogleGeminiVlm,
-    OpenRouterVlm,
-    OllamaVlm,
     CustomVlm,
 }
 
 impl OcrPreset {
-    pub const ALL: [Self; 6] = [
-        Self::SystemNative,
-        Self::OpenAiVlm,
-        Self::GoogleGeminiVlm,
-        Self::OpenRouterVlm,
-        Self::OllamaVlm,
-        Self::CustomVlm,
-    ];
+    pub const ALL: [Self; 2] = [Self::SystemNative, Self::CustomVlm];
 
     pub const fn menu_label(self) -> &'static str {
         match self {
             Self::SystemNative => "系统原生 OCR（离线）",
-            Self::OpenAiVlm => "OpenAI Vision · OpenAI 兼容 VLM",
-            Self::GoogleGeminiVlm => "Google Gemini Vision · OpenAI 兼容 VLM",
-            Self::OpenRouterVlm => "OpenRouter Vision · OpenAI 兼容 VLM",
-            Self::OllamaVlm => "Ollama Vision (本地) · OpenAI 兼容 VLM",
             Self::CustomVlm => "自定义视觉模型 · OpenAI 兼容 VLM",
         }
     }
@@ -448,10 +408,6 @@ impl OcrPreset {
     pub const fn default_name(self) -> &'static str {
         match self {
             Self::SystemNative => default_system_ocr_name(),
-            Self::OpenAiVlm => "OpenAI Vision",
-            Self::GoogleGeminiVlm => "Google Gemini Vision",
-            Self::OpenRouterVlm => "OpenRouter Vision",
-            Self::OllamaVlm => "Ollama Vision",
             Self::CustomVlm => "VLM OCR",
         }
     }
@@ -459,12 +415,12 @@ impl OcrPreset {
     pub const fn id_prefix(self) -> &'static str {
         match self {
             Self::SystemNative => "system_native",
-            Self::OpenAiVlm => "vlm_openai",
-            Self::GoogleGeminiVlm => "vlm_gemini",
-            Self::OpenRouterVlm => "vlm_openrouter",
-            Self::OllamaVlm => "vlm_ollama",
             Self::CustomVlm => "vlm_custom",
         }
+    }
+
+    pub const fn is_local(self) -> bool {
+        matches!(self, Self::SystemNative)
     }
 }
 
@@ -613,8 +569,11 @@ impl OcrEngineDraft {
                 } else {
                     model_s
                 };
-                let is_local = base_url.text.contains("127.0.0.1")
-                    || base_url.text.contains("localhost");
+                let url_s = base_url.text.trim();
+                if url_s.is_empty() {
+                    return format!("{model_disp} · 未填写 Base URL");
+                }
+                let is_local = url_s.contains("127.0.0.1") || url_s.contains("localhost");
                 if api_key.text.trim().is_empty() {
                     if is_local {
                         format!("{model_disp} · 本地接口")
@@ -805,16 +764,24 @@ impl TranslatorDraft {
                 ..
             } => {
                 let model_s = model.text.trim();
-                let is_local = base_url.text.contains("127.0.0.1")
-                    || base_url.text.contains("localhost");
+                let model_disp = if model_s.is_empty() {
+                    "未填写模型"
+                } else {
+                    model_s
+                };
+                let url_s = base_url.text.trim();
+                if url_s.is_empty() {
+                    return format!("{model_disp} · 未填写 Base URL");
+                }
+                let is_local = url_s.contains("127.0.0.1") || url_s.contains("localhost");
                 if api_key.text.trim().is_empty() {
                     if is_local {
-                        format!("{model_s} · 本地接口")
+                        format!("{model_disp} · 本地接口")
                     } else {
-                        format!("{model_s} · 未配置 API Key")
+                        format!("{model_disp} · 未配置 API Key")
                     }
                 } else {
-                    format!("{model_s} · Key {}", mask_key(&api_key.text))
+                    format!("{model_disp} · Key {}", mask_key(&api_key.text))
                 }
             }
             TranslatorDraftKind::Mock { latency_ms, .. } => {
@@ -3533,6 +3500,12 @@ impl SlexAppState {
         }
     }
 
+    fn has_enable_prereq_notice(&self) -> bool {
+        self.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("请先填写 Base URL"))
+    }
+
     pub fn save_config(&mut self) {
         if self.config_load_error.is_some() {
             self.config_save_state = ConfigSaveState::Failed;
@@ -3569,7 +3542,9 @@ impl SlexAppState {
                 candidate: Box::new(candidate.clone()),
             });
             self.config_save_state = ConfigSaveState::Applying;
-            self.settings_notice = None;
+            if !self.has_enable_prereq_notice() {
+                self.settings_notice = None;
+            }
             if !self.send_backend_cmd_to(
                 BackendCommand::UpdateConfigWithTx {
                     tx_id,
@@ -3586,7 +3561,9 @@ impl SlexAppState {
                     self.apply_committed_config(candidate, false);
                     self.config_save_state = ConfigSaveState::Saved;
                     self.saved_clear_at = Some(self.clock_now + 1.4);
-                    self.settings_notice = Some("配置已写入磁盘（后端未运行）".into());
+                    if !self.has_enable_prereq_notice() {
+                        self.settings_notice = Some("配置已写入磁盘（后端未运行）".into());
+                    }
                 }
                 Err(e) => {
                     self.config_save_state = ConfigSaveState::Failed;
@@ -3851,8 +3828,20 @@ impl SlexAppState {
             .iter_mut()
             .find(|item| item.id == provider_id)
         {
+            if !d.enabled
+                && let TranslatorDraftKind::OpenAi {
+                    base_url, model, ..
+                } = &d.kind
+                && (base_url.text.trim().is_empty() || model.text.trim().is_empty())
+            {
+                self.editing_translator_id = Some(provider_id.to_string());
+                self.settings_notice =
+                    Some("请先填写 Base URL 和模型名称后再启用此翻译来源".into());
+                return;
+            }
             d.enabled = !d.enabled;
             self.draft_revision = self.draft_revision.wrapping_add(1);
+            self.settings_notice = None;
         }
     }
 
@@ -3952,68 +3941,39 @@ impl SlexAppState {
         let default_usr =
             "Translate the following text from {source} to {target}:\n\n{text}".to_string();
 
-        let kind = match preset {
-            TranslatorPreset::OpenAiOfficial | TranslatorPreset::OpenAiCustom => {
+        let (enabled, kind) = match preset {
+            TranslatorPreset::OpenAiCustom => (
+                false,
                 TranslatorDraftKind::OpenAi {
-                    base_url: TextEdit::new("https://api.openai.com/v1"),
+                    base_url: TextEdit::new(""),
                     api_key: TextEdit::new(""),
-                    model: TextEdit::new("gpt-4o-mini"),
+                    model: TextEdit::new(""),
                     system_prompt: default_sys,
                     user_prompt_template: default_usr,
                     temperature: 0.2,
                     stream: true,
-                }
-            }
-            TranslatorPreset::GoogleGemini => TranslatorDraftKind::OpenAi {
-                base_url: TextEdit::new("https://generativelanguage.googleapis.com/v1beta/openai"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("gemini-2.5-flash"),
-                system_prompt: default_sys,
-                user_prompt_template: default_usr,
-                temperature: 0.2,
-                stream: true,
-            },
-            TranslatorPreset::DeepSeek => TranslatorDraftKind::OpenAi {
-                base_url: TextEdit::new("https://api.deepseek.com/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("deepseek-chat"),
-                system_prompt: default_sys,
-                user_prompt_template: default_usr,
-                temperature: 0.2,
-                stream: true,
-            },
-            TranslatorPreset::OpenRouter => TranslatorDraftKind::OpenAi {
-                base_url: TextEdit::new("https://openrouter.ai/api/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("openai/gpt-4o-mini"),
-                system_prompt: default_sys,
-                user_prompt_template: default_usr,
-                temperature: 0.2,
-                stream: true,
-            },
-            TranslatorPreset::Ollama => TranslatorDraftKind::OpenAi {
-                base_url: TextEdit::new("http://127.0.0.1:11434/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("qwen2.5:7b"),
-                system_prompt: default_sys,
-                user_prompt_template: default_usr,
-                temperature: 0.2,
-                stream: true,
-            },
-            TranslatorPreset::GoogleTranslate => TranslatorDraftKind::Google {
-                endpoint: TextEdit::new("https://translate.googleapis.com/translate_a/single"),
-            },
-            TranslatorPreset::DeepL => TranslatorDraftKind::DeepL {
-                endpoint: TextEdit::new("https://api-free.deepl.com/v2/translate"),
-                api_key: TextEdit::new(""),
-                is_deeplx: false,
-            },
+                },
+            ),
+            TranslatorPreset::GoogleTranslate => (
+                true,
+                TranslatorDraftKind::Google {
+                    endpoint: TextEdit::new("https://translate.googleapis.com/translate_a/single"),
+                },
+            ),
+            TranslatorPreset::DeepL => (
+                true,
+                TranslatorDraftKind::DeepL {
+                    endpoint: TextEdit::new("https://api-free.deepl.com/v2/translate"),
+                    api_key: TextEdit::new(""),
+                    is_deeplx: false,
+                },
+            ),
         };
 
         self.draft_translators.push(TranslatorDraft {
             id: id.clone(),
             name: TextEdit::new(&display_name),
-            enabled: true,
+            enabled,
             kind,
         });
         self.draft_revision = self.draft_revision.wrapping_add(1);
@@ -4036,8 +3996,20 @@ impl SlexAppState {
             .iter_mut()
             .find(|item| item.id == engine_id)
         {
+            if !d.enabled
+                && let OcrDraftKind::VlmOpenAi {
+                    base_url, model, ..
+                } = &d.kind
+                && (base_url.text.trim().is_empty() || model.text.trim().is_empty())
+            {
+                self.editing_ocr_engine_id = Some(engine_id.to_string());
+                self.settings_notice =
+                    Some("请先填写 Base URL 和视觉模型后再启用此 OCR 来源".into());
+                return;
+            }
             d.enabled = !d.enabled;
             self.draft_revision = self.draft_revision.wrapping_add(1);
+            self.settings_notice = None;
         }
     }
 
@@ -4137,41 +4109,29 @@ impl SlexAppState {
         };
 
         let prompt = default_vlm_ocr_prompt();
-        let kind = match preset {
-            OcrPreset::SystemNative => OcrDraftKind::SystemNative {
-                language_hint_idx: 0,
-                custom_language_hint: None,
-            },
-            OcrPreset::OpenAiVlm | OcrPreset::CustomVlm => OcrDraftKind::VlmOpenAi {
-                base_url: TextEdit::new("https://api.openai.com/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("gpt-4o-mini"),
-                prompt: TextEdit::new(&prompt),
-            },
-            OcrPreset::GoogleGeminiVlm => OcrDraftKind::VlmOpenAi {
-                base_url: TextEdit::new("https://generativelanguage.googleapis.com/v1beta/openai"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("gemini-2.5-flash"),
-                prompt: TextEdit::new(&prompt),
-            },
-            OcrPreset::OpenRouterVlm => OcrDraftKind::VlmOpenAi {
-                base_url: TextEdit::new("https://openrouter.ai/api/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("openai/gpt-4o-mini"),
-                prompt: TextEdit::new(&prompt),
-            },
-            OcrPreset::OllamaVlm => OcrDraftKind::VlmOpenAi {
-                base_url: TextEdit::new("http://127.0.0.1:11434/v1"),
-                api_key: TextEdit::new(""),
-                model: TextEdit::new("qwen2.5vl:7b"),
-                prompt: TextEdit::new(&prompt),
-            },
+        let (enabled, kind) = match preset {
+            OcrPreset::SystemNative => (
+                true,
+                OcrDraftKind::SystemNative {
+                    language_hint_idx: 0,
+                    custom_language_hint: None,
+                },
+            ),
+            OcrPreset::CustomVlm => (
+                false,
+                OcrDraftKind::VlmOpenAi {
+                    base_url: TextEdit::new(""),
+                    api_key: TextEdit::new(""),
+                    model: TextEdit::new(""),
+                    prompt: TextEdit::new(&prompt),
+                },
+            ),
         };
 
         self.draft_ocr_engines.push(OcrEngineDraft {
             id: id.clone(),
             name: TextEdit::new(&display_name),
-            enabled: true,
+            enabled,
             kind,
         });
         self.draft_revision = self.draft_revision.wrapping_add(1);
@@ -4193,6 +4153,9 @@ impl SlexAppState {
         self.draft_revision = self.draft_revision.wrapping_add(1);
         if self.editing_ocr_engine_id.as_deref() == Some(engine_id) {
             self.editing_ocr_engine_id = None;
+        }
+        if self.has_enable_prereq_notice() {
+            self.settings_notice = None;
         }
     }
 
@@ -4229,6 +4192,9 @@ impl SlexAppState {
         self.draft_revision = self.draft_revision.wrapping_add(1);
         if self.editing_translator_id.as_deref() == Some(provider_id) {
             self.editing_translator_id = None;
+        }
+        if self.has_enable_prereq_notice() {
+            self.settings_notice = None;
         }
     }
 
@@ -5028,7 +4994,9 @@ impl SlexAppState {
                                 }
                                 self.config_save_state = ConfigSaveState::Saved;
                                 self.saved_clear_at = Some(self.clock_now + 1.4);
-                                self.settings_notice = None;
+                                if !self.has_enable_prereq_notice() {
+                                    self.settings_notice = None;
+                                }
                             }
                             Err(e) => {
                                 let disk_error = e.to_string();
@@ -5128,7 +5096,9 @@ impl SlexAppState {
                                 self.apply_committed_config(*candidate, true);
                                 self.config_save_state = ConfigSaveState::Saved;
                                 self.saved_clear_at = Some(self.clock_now + 1.4);
-                                self.settings_notice = None;
+                                if !self.has_enable_prereq_notice() {
+                                    self.settings_notice = None;
+                                }
                                 self.clear_active_webdav_op();
                                 // Only attribute synced state & status to current target if unchanged (P2-03).
                                 if target_still_matches && self.webdav_enabled {
