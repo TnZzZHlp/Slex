@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default, skip_serializing_if = "WebDavConfig::is_default")]
+    pub webdav: WebDavConfig,
 }
 
 impl AppConfig {
@@ -77,6 +79,14 @@ impl AppConfig {
                     "duplicate translator id '{trimmed}'"
                 )));
             }
+            if let TranslatorKind::OpenAi { temperature, .. } = &t.kind
+                && (!temperature.is_finite() || !(0.0..=2.0).contains(temperature))
+            {
+                return Err(CoreError::Config(
+                    "openai translator temperature must be a finite number between 0.0 and 2.0"
+                        .into(),
+                ));
+            }
         }
 
         let mut seen_ocr_ids = HashSet::with_capacity(self.ocr.engines.len());
@@ -111,6 +121,7 @@ impl Default for AppConfig {
             cache: CacheConfig::default(),
             hotkeys: HotkeyConfig::default(),
             ui: UiConfig::default(),
+            webdav: WebDavConfig::default(),
         }
     }
 }
@@ -733,6 +744,56 @@ impl Default for UiConfig {
             active_translator_id: None,
             mini_source_lang: None,
             mini_target_lang: None,
+        }
+    }
+}
+
+/// `WebDAV` remote configuration synchronization settings (kept machine-local and excluded from sync payloads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDavConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_webdav_remote_path")]
+    pub remote_path: String,
+    #[serde(default)]
+    pub auto_upload_on_change: bool,
+    #[serde(default)]
+    pub auto_pull_on_startup: bool,
+}
+
+pub fn default_webdav_remote_path() -> String {
+    "slex/config.toml".into()
+}
+
+impl WebDavConfig {
+    /// Returns `true` when all fields match `WebDavConfig::default()`.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Returns `true` when `server_url` is a valid `http://` or `https://` URL without
+    /// embedded credentials, query parameters, or fragments.
+    pub fn is_configured(&self) -> bool {
+        crate::webdav::validate_server_url(&self.server_url).is_ok()
+    }
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            remote_path: default_webdav_remote_path(),
+            auto_upload_on_change: false,
+            auto_pull_on_startup: false,
         }
     }
 }

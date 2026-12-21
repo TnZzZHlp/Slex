@@ -282,9 +282,20 @@ fn default_target_auto_preserved_and_backend_rejection_never_writes_disk() {
     assert_eq!(st.config_save_state, ConfigSaveState::Applying);
 
     // Simulate backend rejection before ConfigUpdated -> disk still has original Auto source!
-    st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+    let active_tx_id = st.pending_config_op.as_ref().unwrap().tx_id();
+    // Wrong tx_id and tx_id = 0 must be ignored!
+    assert!(!st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+        tx_id: 0,
+        error: "wrong zero".into(),
+    }));
+    assert!(!st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+        tx_id: active_tx_id + 99,
+        error: "wrong id".into(),
+    }));
+    assert!(st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+        tx_id: active_tx_id,
         error: "rejected".into(),
-    });
+    }));
     assert_eq!(st.config_save_state, ConfigSaveState::Failed);
     assert!(st.pending_config_op.is_none());
     let on_disk = ConfigStore::load_or_default(&path).unwrap();
@@ -2732,4 +2743,517 @@ fn cache_ui_badges_and_settings_controls_work() {
         ocr_rt.state.cache_stats_error.as_deref(),
         Some("db locked")
     );
+}
+
+#[test]
+fn webdav_end_to_end_real_backend_conflict_guard_and_no_upload_loop() {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use slex_core::config::{OcrBackendConfig, OcrEngineConfig};
+    use slex_core::{ProxyMode, SavedWindowPlacement, ThemePreference, WebDavOpKind};
+
+    #[derive(Default)]
+    struct DavStore {
+        files: HashMap<String, Vec<u8>>,
+        put_count: AtomicUsize,
+    }
+
+    struct MockDavGuard {
+        shutdown: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for MockDavGuard {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let dav_store = Arc::new(Mutex::new(DavStore::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_store = Arc::clone(&dav_store);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_handle = std::thread::spawn(move || {
+        while !server_shutdown.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let store = Arc::clone(&server_store);
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end;
+                        loop {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = pos + 4;
+                                break;
+                            }
+                        }
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = header_str.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("/");
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_len].to_vec();
+
+                        let (status, resp_body) = {
+                            let mut st = store.lock().unwrap();
+                            match method {
+                                "PROPFIND" => (
+                                    "HTTP/1.1 207 Multi-Status",
+                                    format!(
+                                        "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                                    )
+                                    .into_bytes(),
+                                ),
+                                "MKCOL" => ("HTTP/1.1 201 Created", Vec::new()),
+                                "PUT" => {
+                                    st.put_count.fetch_add(1, Ordering::SeqCst);
+                                    st.files.insert(path.to_string(), body);
+                                    ("HTTP/1.1 201 Created", Vec::new())
+                                }
+                                "GET" => st.files.get(path).map_or_else(
+                                    || ("HTTP/1.1 404 Not Found", Vec::new()),
+                                    |d| ("HTTP/1.1 200 OK", d.clone()),
+                                ),
+                                _ => ("HTTP/1.1 405 Method Not Allowed", Vec::new()),
+                            }
+                        };
+                        let head = format!(
+                            "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&resp_body);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let _server_guard = MockDavGuard {
+        shutdown,
+        handle: Some(server_handle),
+    };
+    let base_url = format!("http://{addr}/");
+
+    let (mut st, _mock) = mock_platform_state("webdav-e2e-real-backend");
+    st.proxy_mode_idx = 1; // Direct
+    st.config.network.proxy_mode = ProxyMode::Direct;
+    let local_placement = SavedWindowPlacement {
+        x: 120,
+        y: 80,
+        width: 620,
+        height: 440,
+        scale: 1.5,
+        maximized: false,
+    };
+    st.saved_mini_placement = Some(local_placement);
+    st.config.ui.mini_window = Some(local_placement);
+    st.backend = Some(BackendHandle::spawn(st.config.clone(), None, None).unwrap());
+
+    // 1. Dark theme + HiDPI settings window renders WebDAV controls and bottom logging group cleanly.
+    let env = Env {
+        system_dark: true,
+        scale: 1.5,
+    };
+    let mut rt = Runtime::new(st, windows::view_settings_window, (820.0, 1400.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("set-webdav-enabled").is_some());
+    assert!(rt.find("set-webdav-url").is_none());
+    tap_key(&mut rt, "set-webdav-enabled");
+    assert!(rt.state.webdav_enabled);
+    assert!(rt.find("set-webdav-url").is_some());
+    assert!(rt.find("set-webdav-test").is_some());
+    assert!(rt.find("set-webdav-pull").is_some());
+    assert!(rt.find("set-webdav-push").is_some());
+    assert!(rt.find("set-log-level").is_some());
+
+    // 2. Save WebDAV settings only -> must NOT trigger auto-upload (0 PUTs).
+    let mut st = rt.state;
+    st.webdav_server_url_edit = TextEdit::new(&base_url);
+    st.webdav_username_edit = TextEdit::new("alice");
+    st.webdav_password_edit = TextEdit::new("app-secret");
+    st.webdav_remote_path_edit = TextEdit::new("slex/config.toml");
+    st.webdav_auto_upload = true;
+    st.webdav_auto_pull = true;
+    st.save_config();
+    pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        0,
+        "saving only [webdav] fields must NOT trigger any PUT"
+    );
+
+    // 3. Test real connection against mock WebDAV server.
+    st.webdav_test_connection();
+    assert!(st.webdav_busy);
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert!(!st.webdav_status_is_error);
+    assert!(
+        st.webdav_status_text
+            .as_deref()
+            .is_some_and(|m| m.contains("连接成功"))
+    );
+
+    // 4. Business config edit triggers real auto-upload (1 PUT).
+    st.auto_copy_result = true;
+    st.save_config();
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved && !s.webdav_busy
+    });
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        1
+    );
+
+    // 5. Quick preference change triggers real auto-upload (2nd PUT).
+    st.set_mini_source_lang(Language::Ja);
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        2
+    );
+
+    // 6. Seed remote with non-preset ocr.preferred_language="fr", active translator, and default OCR engine.
+    let mut remote_cfg = AppConfig::default();
+    remote_cfg.network.proxy_mode = ProxyMode::Direct;
+    remote_cfg.ui.theme = ThemePreference::Dark;
+    remote_cfg.ui.font_size = 16;
+    remote_cfg.ui.auto_copy_result = false;
+    remote_cfg.hotkeys.translate_input = "Alt+Q".into();
+    remote_cfg.ocr.preferred_language = Some("fr".into());
+    remote_cfg.translators.push(TranslatorConfig {
+        id: "second_tr".into(),
+        name: "Second Translator".into(),
+        enabled: true,
+        kind: TranslatorKind::Mock {
+            latency_ms: 5,
+            chunk_delay_ms: 0,
+            simulate_error: None,
+        },
+    });
+    remote_cfg.ui.active_translator_id = Some("second_tr".into());
+    remote_cfg.ocr.engines.push(OcrEngineConfig {
+        id: "second_ocr".into(),
+        name: "Second OCR".into(),
+        enabled: true,
+        kind: OcrBackendConfig::Mock {
+            fixed_text: "ok".into(),
+        },
+    });
+    remote_cfg.ocr.default_engine_id = Some("second_ocr".into());
+    let (remote_toml, _) = slex_core::webdav::serialize_sync_payload(&remote_cfg).unwrap();
+    dav_store
+        .lock()
+        .unwrap()
+        .files
+        .insert("/slex/config.toml".into(), remote_toml.into_bytes());
+
+    // Pull via real backend -> hydrates drafts, switches active translator & OCR engine,
+    // preserves local window placement + [webdav] + non-preset ocr.preferred_language="fr",
+    // and produces ZERO bounce-back PUTs even after driving full auto-save debounce ticks!
+    st.poll_tick(10.0); // sync observed candidate before pulling
+    let puts_before_pull = dav_store.lock().unwrap().put_count.load(Ordering::SeqCst);
+    st.webdav_download_now();
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert!(!st.webdav_status_is_error, "status: {:?}", st.webdav_status_text);
+    assert_eq!(st.config.ui.theme, ThemePreference::Dark);
+    assert_eq!(st.config.ui.font_size, 16);
+    assert_eq!(st.hk_input_edit.text, "Alt+Q");
+    assert_eq!(st.active_provider_id.as_deref(), Some("second_tr"));
+    assert_eq!(
+        st.active_ocr_engine().map(|e| e.id.as_str()),
+        Some("second_ocr")
+    );
+    assert_eq!(st.config.ocr.preferred_language.as_deref(), Some("fr"));
+    assert_eq!(
+        st.current_ocr_language_hint().as_deref(),
+        Some("fr"),
+        "non-preset preferred_language must also be used at OCR runtime"
+    );
+    assert_eq!(st.config.ui.mini_window, Some(local_placement));
+    assert_eq!(st.config.webdav.password, "app-secret");
+
+    // Drive full auto-save debounce window AND wait briefly to verify zero async bounce-back PUTs!
+    st.poll_tick(11.0);
+    st.poll_tick(12.5);
+    assert!(st.auto_save_due_at.is_none());
+    assert!(st.pending_config_op.is_none());
+    assert!(!st.webdav_busy);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    st.poll_tick(13.0);
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        puts_before_pull,
+        "pulling remote config (even with non-preset preferred_language) must cause 0 bounce-back PUTs"
+    );
+
+    // 7. Conflict guard (Downloading phase): local edit during in-flight pull aborts applying remote config.
+    let req_id = 999;
+    let target = slex_core::webdav::WebDavTargetIdentity::from_config(&st.config.webdav);
+    let snap = state::WebDavPullSnapshot {
+        base_committed_hash: slex_core::webdav::syncable_config_hash(&st.config).ok(),
+        base_candidate_hash: slex_core::webdav::syncable_config_hash(&st.config).ok(),
+        base_draft_revision: st.draft_revision,
+    };
+    st.webdav_busy = true;
+    st.webdav_busy_kind = Some(state::WebDavBusyKind::Downloading);
+    st.active_webdav_request = Some(state::ActiveWebDavRequest {
+        request_id: req_id,
+        kind: state::WebDavBusyKind::Downloading,
+        target: target.clone(),
+        is_auto: true,
+        pull_snapshot: Some(snap),
+    });
+
+    // While active request 999 is in flight, zero and mismatched request_ids MUST be ignored!
+    assert!(!st.apply_backend_event(BackendEvent::WebDavOpFailed {
+        op: WebDavOpKind::Download,
+        request_id: 0,
+        is_auto: false,
+        error: "zero id".into(),
+    }));
+    assert!(!st.apply_backend_event(BackendEvent::WebDavOpFailed {
+        op: WebDavOpKind::Download,
+        request_id: 12345,
+        is_auto: false,
+        error: "stale id".into(),
+    }));
+    assert!(st.webdav_busy);
+
+    // User edits draft while pull is in flight -> download completion aborts cleanly
+    st.hk_input_edit = TextEdit::new("Alt+Z");
+    st.poll_tick(15.0);
+    let (other_toml, other_hash) =
+        slex_core::webdav::serialize_sync_payload(&AppConfig::default()).unwrap();
+    assert!(st.apply_backend_event(BackendEvent::WebDavDownloadSucceeded {
+        request_id: req_id,
+        is_startup: true,
+        remote_toml: other_toml,
+        synced_hash: other_hash,
+    }));
+    assert!(st.webdav_status_is_error);
+    assert_eq!(
+        st.hk_input_edit.text, "Alt+Z",
+        "local edit made during download must NEVER be clobbered"
+    );
+
+    // 8. Conflict guard (Applying phase) + quick-preference persistence across rollback (P1-1, P2-10):
+    st.hk_input_edit = TextEdit::new("Alt+Q"); // revert draft to committed
+    st.poll_tick(15.5);
+    let apply_tx_id = 777;
+    let target_fp = (
+        st.config.webdav.enabled,
+        target.clone(),
+        st.config.webdav.password.clone(),
+    );
+    let apply_snap = state::WebDavPullSnapshot {
+        base_committed_hash: slex_core::webdav::syncable_config_hash(&st.config).ok(),
+        base_candidate_hash: slex_core::webdav::syncable_config_hash(&st.config).ok(),
+        base_draft_revision: st.draft_revision,
+    };
+    st.pending_config_op = Some(state::PendingConfigOp::WebDavPull {
+        tx_id: apply_tx_id,
+        candidate: Box::new(AppConfig::default()),
+        synced_hash: "h".into(),
+        target: target.clone(),
+        target_fp,
+        is_startup: false,
+        pull_snapshot: Some(apply_snap),
+    });
+    st.config_save_state = ConfigSaveState::Applying;
+    st.webdav_busy = true;
+    st.webdav_busy_kind = Some(state::WebDavBusyKind::Applying);
+    // Quick preference edit during Applying must trigger conflict rollback AND persist to disk!
+    st.set_mini_source_lang(Language::Fr);
+    assert!(st.apply_backend_event(BackendEvent::ConfigUpdated { tx_id: apply_tx_id }));
+    assert!(matches!(
+        st.pending_config_op,
+        Some(state::PendingConfigOp::Rollback {
+            webdav_pull_target_fp: Some(_),
+            ..
+        })
+    ));
+    pump_until(&mut st, |s| s.pending_config_op.is_none() && !s.webdav_busy);
+    let disk_after_rollback = ConfigStore::load_or_default(&st.config_path).unwrap();
+    assert_eq!(
+        disk_after_rollback.ui.mini_source_lang,
+        Some(Language::Fr),
+        "quick preference made during Applying rollback must persist to disk"
+    );
+    assert!(
+        st.is_webdav_conflicted(),
+        "pull conflict must pause auto-upload until user explicitly resolves"
+    );
+
+    // Explicitly resolve the conflict via manual upload so auto-upload resumes for step 9.
+    st.webdav_upload_now();
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert!(!st.is_webdav_conflicted());
+
+    // 9. True A -> B (uploading) -> A coalescing test (P2-9):
+    // Start at A (synced with server), simulate B uploading, commit A back while B is in flight,
+    // finish B -> verify drain_pending_auto_upload actually PUTs A to the mock server!
+    st.auto_copy_result = false;
+    st.save_config();
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved && !s.webdav_busy
+    });
+    let hash_a = slex_core::webdav::syncable_config_hash(&st.config).unwrap();
+    let mut cfg_b = st.config.clone();
+    cfg_b.ui.auto_copy_result = true;
+    let hash_b = slex_core::webdav::syncable_config_hash(&cfg_b).unwrap();
+    st.last_synced_state = Some((target.clone(), hash_a.clone()));
+    // Commit B locally while simulating B's upload is still in flight
+    st.config = cfg_b;
+    st.webdav_busy = true;
+    st.webdav_busy_kind = Some(state::WebDavBusyKind::Uploading);
+    st.active_webdav_request = Some(state::ActiveWebDavRequest {
+        request_id: 888,
+        kind: state::WebDavBusyKind::Uploading,
+        target: target.clone(),
+        is_auto: true,
+        pull_snapshot: None,
+    });
+    // Now user reverts back to A (whose hash == last_synced_state hash_a!) while B is uploading
+    st.auto_copy_result = false;
+    st.save_config();
+    pump_until(&mut st, |s| s.config_save_state == ConfigSaveState::Saved);
+    assert!(
+        st.pending_auto_upload_config.is_some(),
+        "reverting to A while B is uploading must queue A even though last_synced_state == hash_a"
+    );
+    let puts_before_b_finish = dav_store.lock().unwrap().put_count.load(Ordering::SeqCst);
+    // B finishes uploading -> drain_pending_auto_upload must immediately upload A!
+    assert!(st.apply_backend_event(BackendEvent::WebDavUploadSucceeded {
+        request_id: 888,
+        is_auto: true,
+        synced_hash: hash_b,
+        bytes: 128,
+    }));
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        puts_before_b_finish + 1,
+        "A must be uploaded to server after B finishes"
+    );
+    let remote_final = String::from_utf8(
+        dav_store
+            .lock()
+            .unwrap()
+            .files
+            .get("/slex/config.toml")
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        slex_core::webdav::syncable_config_hash(
+            &slex_core::webdav::validate_remote_toml(&remote_final).unwrap()
+        )
+        .unwrap(),
+        hash_a,
+        "remote server must end up holding A, not B"
+    );
+
+    // 9b. Upload failure clears last_synced_state so A -> B(timeout/fail) -> A still uploads A (P1-4).
+    st.last_synced_state = Some((target.clone(), hash_a));
+    st.webdav_busy = true;
+    st.webdav_busy_kind = Some(state::WebDavBusyKind::Uploading);
+    st.active_webdav_request = Some(state::ActiveWebDavRequest {
+        request_id: 887,
+        kind: state::WebDavBusyKind::Uploading,
+        target: target.clone(),
+        is_auto: true,
+        pull_snapshot: None,
+    });
+    st.pending_auto_upload_config = Some(st.config.clone());
+    let puts_before_fail = dav_store.lock().unwrap().put_count.load(Ordering::SeqCst);
+    assert!(st.apply_backend_event(BackendEvent::WebDavOpFailed {
+        op: WebDavOpKind::Upload,
+        request_id: 887,
+        is_auto: true,
+        error: "timeout".into(),
+    }));
+    pump_until(&mut st, |s| !s.webdav_busy);
+    assert_eq!(
+        dav_store.lock().unwrap().put_count.load(Ordering::SeqCst),
+        puts_before_fail + 1,
+        "failed/timed-out upload must invalidate last_synced_state so queued A still uploads"
+    );
+
+    // 9c. Quick preference made during PendingConfigOp::Save survives Save completion (P1-2).
+    st.auto_copy_result = true;
+    st.save_config();
+    assert!(matches!(
+        st.pending_config_op,
+        Some(state::PendingConfigOp::Save { .. })
+    ));
+    st.set_mini_source_lang(Language::En);
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved && !s.webdav_busy
+    });
+    let disk_after_save = ConfigStore::load_or_default(&st.config_path).unwrap();
+    assert_eq!(
+        disk_after_save.ui.mini_source_lang,
+        Some(Language::En),
+        "quick preference made during normal Save must not be overwritten by old Save snapshot"
+    );
+
+    // 10. Toggling auto_upload off drops queued upload, and changing URL cancels active request.
+    st.webdav_busy = true;
+    st.webdav_busy_kind = Some(state::WebDavBusyKind::Testing);
+    st.active_webdav_request = Some(state::ActiveWebDavRequest {
+        request_id: 889,
+        kind: state::WebDavBusyKind::Testing,
+        target,
+        is_auto: false,
+        pull_snapshot: None,
+    });
+    st.pending_auto_upload_config = Some(st.config.clone());
+    st.webdav_auto_upload = false;
+    st.poll_tick(16.0);
+    assert!(st.pending_auto_upload_config.is_none());
+
+    assert!(st.webdav_busy);
+    st.webdav_server_url_edit = TextEdit::new("http://127.0.0.1:1/other/");
+    st.poll_tick(17.0);
+    assert!(st.webdav_status_text.is_none());
+    assert!(!st.webdav_busy);
+    assert!(st.active_webdav_request.is_none());
+    assert!(st.last_synced_state.is_none());
 }

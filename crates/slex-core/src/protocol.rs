@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cache::CacheStats;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
 use crate::text::TextCleanOptions;
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
 
@@ -19,6 +19,15 @@ pub enum OperationSlot {
 pub enum CacheOpKind {
     QueryStats,
     Clear,
+}
+
+/// Which `WebDAV` synchronization operation triggered a response or error event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavOpKind {
+    TestConnection,
+    Upload,
+    Download,
 }
 
 /// Origin of a translation request.
@@ -73,9 +82,37 @@ pub enum BackendCommand {
     ClearCache,
     /// Query current cache entry counts and database storage size.
     QueryCacheStats,
-    /// Transactionally validate and hot-reload backend configuration.
+    /// Transactionally validate and hot-reload backend configuration (`tx_id = 0`).
     /// On failure, the existing configuration remains active and `ConfigUpdateFailed` is emitted.
     UpdateConfig(Box<AppConfig>),
+    /// Transactionally validate and hot-reload backend configuration with a caller-assigned `tx_id`.
+    UpdateConfigWithTx {
+        tx_id: u64,
+        config: Box<AppConfig>,
+    },
+    /// Test connectivity and credentials against the configured `WebDAV` server.
+    WebDavTestConnection {
+        request_id: u64,
+        webdav: Box<WebDavConfig>,
+        network: NetworkConfig,
+    },
+    /// Upload the sanitized syncable configuration TOML to the configured `WebDAV` path.
+    WebDavUpload {
+        request_id: u64,
+        config: Box<AppConfig>,
+        is_auto: bool,
+    },
+    /// Download and validate the remote configuration TOML from the configured `WebDAV` path.
+    WebDavDownload {
+        request_id: u64,
+        webdav: Box<WebDavConfig>,
+        network: NetworkConfig,
+        is_startup: bool,
+    },
+    /// Cancel any in-flight or queued `WebDAV` synchronization operations.
+    CancelWebDav,
+    /// Cancel only queued (not yet started) automatic `WebDAV` uploads.
+    CancelPendingWebDavAutoUpload,
     /// Gracefully stop the background worker thread.
     Shutdown,
 }
@@ -161,8 +198,13 @@ pub enum BackendEvent {
         engine_id: String,
         error: String,
     },
-    ConfigUpdated,
+    ConfigUpdated {
+        #[serde(default)]
+        tx_id: u64,
+    },
     ConfigUpdateFailed {
+        #[serde(default)]
+        tx_id: u64,
         error: String,
     },
     CacheStatsUpdated {
@@ -179,6 +221,32 @@ pub enum BackendEvent {
         op: CacheOpKind,
         #[serde(default)]
         seq: u64,
+        error: String,
+    },
+    WebDavTestSucceeded {
+        #[serde(default)]
+        request_id: u64,
+        message: String,
+    },
+    WebDavUploadSucceeded {
+        #[serde(default)]
+        request_id: u64,
+        is_auto: bool,
+        synced_hash: String,
+        bytes: usize,
+    },
+    WebDavDownloadSucceeded {
+        #[serde(default)]
+        request_id: u64,
+        is_startup: bool,
+        remote_toml: String,
+        synced_hash: String,
+    },
+    WebDavOpFailed {
+        op: WebDavOpKind,
+        #[serde(default)]
+        request_id: u64,
+        is_auto: bool,
         error: String,
     },
 }

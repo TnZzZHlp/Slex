@@ -10,14 +10,15 @@ use crate::cache::{
     CacheStats, CacheStore, CachedOcrEntry, ocr_cache_key, ocr_config_fingerprint,
     translation_cache_key, translator_config_fingerprint,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
 use crate::error::CoreResult;
 use crate::http::build_http_client;
 use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine};
-use crate::protocol::{BackendEvent, CacheOpKind, OperationSlot, TriggerSource};
+use crate::protocol::{BackendEvent, CacheOpKind, OperationSlot, TriggerSource, WebDavOpKind};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
 use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
+use crate::webdav;
 
 /// Maximum queued streaming `ProviderDelta` events before shedding load.
 ///
@@ -248,6 +249,58 @@ pub(crate) enum InternalEvent {
         seq: u64,
         error: String,
     },
+    WebDavTestSucceeded {
+        request_id: u64,
+        message: String,
+    },
+    WebDavUploadSucceeded {
+        request_id: u64,
+        is_auto: bool,
+        synced_hash: String,
+        bytes: usize,
+    },
+    WebDavDownloadSucceeded {
+        request_id: u64,
+        is_startup: bool,
+        remote_toml: String,
+        synced_hash: String,
+    },
+    WebDavOpFailed {
+        op: WebDavOpKind,
+        request_id: u64,
+        is_auto: bool,
+        error: String,
+    },
+    WebDavOpCancelled {
+        request_id: u64,
+    },
+}
+
+struct ActiveWebDavOp {
+    request_id: u64,
+    is_mutating: bool,
+    suppressed: bool,
+    cancel: CancellationToken,
+    retry_cancel: CancellationToken,
+}
+
+enum PendingWebDavOp {
+    Test {
+        request_id: u64,
+        webdav: WebDavConfig,
+        network: NetworkConfig,
+    },
+    Upload {
+        request_id: u64,
+        config: Box<AppConfig>,
+        is_auto: bool,
+    },
+    Download {
+        request_id: u64,
+        webdav: WebDavConfig,
+        network: NetworkConfig,
+        is_startup: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -314,6 +367,9 @@ pub struct Scheduler {
     cache_writer_tx: Option<mpsc::UnboundedSender<CacheWorkerOp>>,
     cache_generation: u64,
     cache_op_seq: u64,
+    webdav_in_flight: Option<ActiveWebDavOp>,
+    pending_webdav_manual: Option<PendingWebDavOp>,
+    pending_webdav_auto_upload: Option<(u64, Box<AppConfig>)>,
 
     next_id: u64,
     active_translation: Option<ActiveOperation>,
@@ -349,6 +405,9 @@ impl Scheduler {
             cache_writer_tx,
             cache_generation: 1,
             cache_op_seq: 0,
+            webdav_in_flight: None,
+            pending_webdav_manual: None,
+            pending_webdav_auto_upload: None,
             next_id: 1,
             active_translation: None,
             active_ocr_op: None,
@@ -361,6 +420,234 @@ impl Scheduler {
     const fn next_cache_op_seq(&mut self) -> u64 {
         self.cache_op_seq = self.cache_op_seq.saturating_add(1);
         self.cache_op_seq
+    }
+
+    /// Cancels queued `WebDAV` operations, read-only in-flight ops, and any follow-up
+    /// `MKCOL` / retry `PUT` on mutating ops (called on target change or disable).
+    ///
+    /// An already-dispatched `PUT` is allowed to finish its single HTTP round-trip before the slot
+    /// is released so a subsequent `PUT` can never overlap on the wire.
+    pub fn cancel_webdav(&mut self) {
+        self.pending_webdav_manual = None;
+        self.pending_webdav_auto_upload = None;
+        if let Some(active) = self.webdav_in_flight.as_mut() {
+            active.suppressed = true;
+            active.retry_cancel.cancel();
+            if !active.is_mutating {
+                active.cancel.cancel();
+            }
+        }
+    }
+
+    /// Clears any queued (not yet started) automatic `WebDAV` upload without disturbing manual ops.
+    pub fn cancel_pending_webdav_auto_upload(&mut self) {
+        self.pending_webdav_auto_upload = None;
+    }
+
+    /// Cancels all `WebDAV` operations immediately, including mutating `PUT`s (called on shutdown).
+    pub fn cancel_webdav_for_shutdown(&mut self) {
+        self.pending_webdav_manual = None;
+        self.pending_webdav_auto_upload = None;
+        if let Some(active) = self.webdav_in_flight.take() {
+            active.retry_cancel.cancel();
+            active.cancel.cancel();
+        }
+    }
+
+    /// Tests connectivity against the configured `WebDAV` server in a background task.
+    pub fn start_webdav_test(
+        &mut self,
+        request_id: u64,
+        webdav_cfg: WebDavConfig,
+        network: NetworkConfig,
+    ) {
+        self.enqueue_webdav_op(PendingWebDavOp::Test {
+            request_id,
+            webdav: webdav_cfg,
+            network,
+        });
+    }
+
+    /// Uploads the syncable `AppConfig` TOML to the configured `WebDAV` server.
+    pub fn start_webdav_upload(&mut self, request_id: u64, app_cfg: AppConfig, is_auto: bool) {
+        if is_auto {
+            if self.webdav_in_flight.is_some() || self.pending_webdav_manual.is_some() {
+                // Coalesce to the latest auto-upload without preempting manual ops or startup pull.
+                self.pending_webdav_auto_upload = Some((request_id, Box::new(app_cfg)));
+                return;
+            }
+            self.spawn_webdav_op(PendingWebDavOp::Upload {
+                request_id,
+                config: Box::new(app_cfg),
+                is_auto: true,
+            });
+            return;
+        }
+        self.enqueue_webdav_op(PendingWebDavOp::Upload {
+            request_id,
+            config: Box::new(app_cfg),
+            is_auto: false,
+        });
+    }
+
+    /// Downloads and validates the remote `AppConfig` TOML from the configured `WebDAV` server.
+    pub fn start_webdav_download(
+        &mut self,
+        request_id: u64,
+        webdav_cfg: WebDavConfig,
+        network: NetworkConfig,
+        is_startup: bool,
+    ) {
+        self.enqueue_webdav_op(PendingWebDavOp::Download {
+            request_id,
+            webdav: webdav_cfg,
+            network,
+            is_startup,
+        });
+    }
+
+    fn enqueue_webdav_op(&mut self, op: PendingWebDavOp) {
+        if matches!(op, PendingWebDavOp::Upload { is_auto: false, .. }) {
+            // A newer manual upload supersedes any older queued auto-upload (P2-7).
+            self.pending_webdav_auto_upload = None;
+        }
+        if let Some(active) = &self.webdav_in_flight {
+            if !active.is_mutating {
+                // Safe to cancel read-only ops (test/download) when superseded by a newer request.
+                active.cancel.cancel();
+            }
+            // Never overlap a new op with an in-flight PUT; run strictly after it finishes.
+            self.pending_webdav_manual = Some(op);
+            return;
+        }
+        self.spawn_webdav_op(op);
+    }
+
+    fn drain_next_webdav_op(&mut self) {
+        if self.webdav_in_flight.is_some() {
+            return;
+        }
+        if let Some(manual) = self.pending_webdav_manual.take() {
+            self.spawn_webdav_op(manual);
+        } else if let Some((request_id, config)) = self.pending_webdav_auto_upload.take() {
+            self.spawn_webdav_op(PendingWebDavOp::Upload {
+                request_id,
+                config,
+                is_auto: true,
+            });
+        }
+    }
+
+    fn spawn_webdav_op(&mut self, op: PendingWebDavOp) {
+        let cancel = CancellationToken::new();
+        let retry_cancel = CancellationToken::new();
+        let internal_tx = self.internal_tx.clone();
+        match op {
+            PendingWebDavOp::Test {
+                request_id,
+                webdav,
+                network,
+            } => {
+                self.webdav_in_flight = Some(ActiveWebDavOp {
+                    request_id,
+                    is_mutating: false,
+                    suppressed: false,
+                    cancel: cancel.clone(),
+                    retry_cancel,
+                });
+                tokio::spawn(async move {
+                    let ev = match webdav::test_connection(&webdav, &network, &cancel).await {
+                        Ok(message) => InternalEvent::WebDavTestSucceeded {
+                            request_id,
+                            message,
+                        },
+                        Err(err) if err.is_cancelled() => {
+                            InternalEvent::WebDavOpCancelled { request_id }
+                        }
+                        Err(err) => InternalEvent::WebDavOpFailed {
+                            op: WebDavOpKind::TestConnection,
+                            request_id,
+                            is_auto: false,
+                            error: err.to_string(),
+                        },
+                    };
+                    let _ = internal_tx.send(ev).await;
+                });
+            }
+            PendingWebDavOp::Upload {
+                request_id,
+                config,
+                is_auto,
+            } => {
+                self.webdav_in_flight = Some(ActiveWebDavOp {
+                    request_id,
+                    is_mutating: true,
+                    suppressed: false,
+                    cancel: cancel.clone(),
+                    retry_cancel: retry_cancel.clone(),
+                });
+                tokio::spawn(async move {
+                    let ev = match webdav::upload_config_with_retry_cancel(
+                        &config,
+                        &cancel,
+                        &retry_cancel,
+                    )
+                    .await
+                    {
+                        Ok(res) => InternalEvent::WebDavUploadSucceeded {
+                            request_id,
+                            is_auto,
+                            synced_hash: res.synced_hash,
+                            bytes: res.bytes,
+                        },
+                        Err(err) if err.is_cancelled() => {
+                            InternalEvent::WebDavOpCancelled { request_id }
+                        }
+                        Err(err) => InternalEvent::WebDavOpFailed {
+                            op: WebDavOpKind::Upload,
+                            request_id,
+                            is_auto,
+                            error: err.to_string(),
+                        },
+                    };
+                    let _ = internal_tx.send(ev).await;
+                });
+            }
+            PendingWebDavOp::Download {
+                request_id,
+                webdav,
+                network,
+                is_startup,
+            } => {
+                self.webdav_in_flight = Some(ActiveWebDavOp {
+                    request_id,
+                    is_mutating: false,
+                    suppressed: false,
+                    cancel: cancel.clone(),
+                    retry_cancel,
+                });
+                tokio::spawn(async move {
+                    let ev = match webdav::download_config(&webdav, &network, &cancel).await {
+                        Ok(res) => InternalEvent::WebDavDownloadSucceeded {
+                            request_id,
+                            is_startup,
+                            remote_toml: res.remote_toml,
+                            synced_hash: res.synced_hash,
+                        },
+                        Err(err) if err.is_cancelled() => {
+                            InternalEvent::WebDavOpCancelled { request_id }
+                        }
+                        Err(err) => InternalEvent::WebDavOpFailed {
+                            op: WebDavOpKind::Download,
+                            request_id,
+                            is_auto: is_startup,
+                            error: err.to_string(),
+                        },
+                    };
+                    let _ = internal_tx.send(ev).await;
+                });
+            }
+        }
     }
 
     const fn bump_cache_generation(&mut self) {
@@ -441,7 +728,7 @@ impl Scheduler {
 
     /// Transactionally validates and builds new engines before replacing active configuration.
     /// On error, existing config and engines remain untouched and `ConfigUpdateFailed` is emitted.
-    pub fn update_config(&mut self, new_config: AppConfig) {
+    pub fn update_config(&mut self, tx_id: u64, new_config: AppConfig) {
         match build_runtime_engines(&new_config, self.system_ocr.as_ref()) {
             Ok((translators, ocr_engines)) => {
                 if self.config.cache.enabled != new_config.cache.enabled {
@@ -482,11 +769,12 @@ impl Scheduler {
                         error: "OCR 引擎配置已变更，当前识别已取消".into(),
                     });
                 }
-                self.commit(BackendEvent::ConfigUpdated);
+                self.commit(BackendEvent::ConfigUpdated { tx_id });
             }
             Err(err) => {
                 warn!(error = %err, "transactional config update rejected");
                 self.commit(BackendEvent::ConfigUpdateFailed {
+                    tx_id,
                     error: err.to_string(),
                 });
             }
@@ -1247,6 +1535,100 @@ impl Scheduler {
             }
             InternalEvent::CacheError { op, seq, error } => {
                 self.commit(BackendEvent::CacheError { op, seq, error });
+            }
+            InternalEvent::WebDavTestSucceeded {
+                request_id,
+                message,
+            } => {
+                if let Some(active) = self.webdav_in_flight.take() {
+                    if active.request_id == request_id {
+                        if !active.suppressed {
+                            self.commit(BackendEvent::WebDavTestSucceeded {
+                                request_id,
+                                message,
+                            });
+                        }
+                        self.drain_next_webdav_op();
+                    } else {
+                        self.webdav_in_flight = Some(active);
+                    }
+                }
+            }
+            InternalEvent::WebDavUploadSucceeded {
+                request_id,
+                is_auto,
+                synced_hash,
+                bytes,
+            } => {
+                if let Some(active) = self.webdav_in_flight.take() {
+                    if active.request_id == request_id {
+                        if !active.suppressed {
+                            self.commit(BackendEvent::WebDavUploadSucceeded {
+                                request_id,
+                                is_auto,
+                                synced_hash,
+                                bytes,
+                            });
+                        }
+                        self.drain_next_webdav_op();
+                    } else {
+                        self.webdav_in_flight = Some(active);
+                    }
+                }
+            }
+            InternalEvent::WebDavDownloadSucceeded {
+                request_id,
+                is_startup,
+                remote_toml,
+                synced_hash,
+            } => {
+                if let Some(active) = self.webdav_in_flight.take() {
+                    if active.request_id == request_id {
+                        if !active.suppressed {
+                            self.commit(BackendEvent::WebDavDownloadSucceeded {
+                                request_id,
+                                is_startup,
+                                remote_toml,
+                                synced_hash,
+                            });
+                        }
+                        self.drain_next_webdav_op();
+                    } else {
+                        self.webdav_in_flight = Some(active);
+                    }
+                }
+            }
+            InternalEvent::WebDavOpFailed {
+                op,
+                request_id,
+                is_auto,
+                error,
+            } => {
+                if let Some(active) = self.webdav_in_flight.take() {
+                    if active.request_id == request_id {
+                        if !active.suppressed {
+                            self.commit(BackendEvent::WebDavOpFailed {
+                                op,
+                                request_id,
+                                is_auto,
+                                error,
+                            });
+                        }
+                        self.drain_next_webdav_op();
+                    } else {
+                        self.webdav_in_flight = Some(active);
+                    }
+                }
+            }
+            InternalEvent::WebDavOpCancelled { request_id } => {
+                if self
+                    .webdav_in_flight
+                    .as_ref()
+                    .is_some_and(|active| active.request_id == request_id)
+                {
+                    self.webdav_in_flight = None;
+                    self.drain_next_webdav_op();
+                }
             }
         }
     }

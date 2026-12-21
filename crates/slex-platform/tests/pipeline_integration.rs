@@ -621,7 +621,7 @@ async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dy
         .send(BackendCommand::UpdateConfig(Box::new(updated_cfg)))
         .unwrap();
     let ev = handle.recv_event().await.unwrap();
-    assert!(matches!(ev, BackendEvent::ConfigUpdated));
+    assert!(matches!(ev, BackendEvent::ConfigUpdated { .. }));
 
     assert!(handle.shutdown_and_wait(Duration::from_secs(2)));
 }
@@ -1106,7 +1106,7 @@ async fn translation_and_ocr_cache_hits_bypass_clear_and_config_toggle() {
         .send(BackendCommand::UpdateConfig(Box::new(cfg)))
         .unwrap();
     loop {
-        if matches!(next_ev(&mut handle).await, BackendEvent::ConfigUpdated) {
+        if matches!(next_ev(&mut handle).await, BackendEvent::ConfigUpdated { .. }) {
             break;
         }
     }
@@ -1295,7 +1295,7 @@ async fn cache_clear_barrier_blocks_inflight_ocr_from_repopulating_cleared_db() 
             .await
             .unwrap()
             .unwrap();
-        if matches!(ev, BackendEvent::ConfigUpdated) {
+        if matches!(ev, BackendEvent::ConfigUpdated { .. }) {
             break;
         }
     }
@@ -1337,7 +1337,7 @@ async fn cache_clear_barrier_blocks_inflight_ocr_from_repopulating_cleared_db() 
             .unwrap()
             .unwrap();
         match ev {
-            BackendEvent::ConfigUpdated => saw_cfg = true,
+            BackendEvent::ConfigUpdated { .. } => saw_cfg = true,
             BackendEvent::TranslationFinished { .. } => saw_trans_done = true,
             _ => {}
         }

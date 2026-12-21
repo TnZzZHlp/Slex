@@ -15,7 +15,7 @@ use crate::state::{
     SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS,
     SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS,
     SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind, TranslatorPreset,
-    choice_index_for_language, language_label, target_language_label,
+    WebDavBusyKind, choice_index_for_language, language_label, target_language_label,
 };
 use crate::theme::{SlexTheme, typo};
 use crate::updater::UpdateUiStatus;
@@ -527,6 +527,220 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         t,
     );
 
+    let webdav_status_subtitle = s.webdav_status_summary();
+    let webdav_action_btn = |key: &'static str,
+                             label: &'static str,
+                             primary: bool,
+                             on_press: fn(&mut SlexAppState)| {
+        let busy = s.webdav_busy;
+        let fill = if busy {
+            t.toolbar_bg.alpha(0.55)
+        } else if primary {
+            t.primary
+        } else {
+            t.toolbar_bg
+        };
+        let hover_fill = if primary {
+            t.primary_hover
+        } else {
+            t.hover_bg
+        };
+        let fg = if busy {
+            t.text_secondary.alpha(0.55)
+        } else if primary {
+            t.on_primary
+        } else {
+            t.text_primary
+        };
+        let mut btn = row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(!busy)
+            .items_center()
+            .px(11.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(fill)
+            .motion(motion::SNAPPY)
+            .child(text(label).font(typo::LABEL_LG).color(fg));
+        if busy || !primary {
+            btn = btn.border(1.0, t.border.alpha(if busy { 0.55 } else { 1.0 }));
+        }
+        if !busy {
+            btn = btn.hover_fill(hover_fill).on_press(on_press);
+        }
+        btn
+    };
+
+    let mut webdav_rows = vec![setting_row(
+        "启用 WebDAV 同步",
+        Some("通过 WebDAV 跨设备同步配置（明文 TOML），自动排除本机窗口坐标与 WebDAV 凭据"),
+        toggle_switch(
+            "set-webdav-enabled",
+            "启用 WebDAV 同步",
+            s.webdav_enabled,
+            t,
+            |st| st.webdav_enabled = !st.webdav_enabled,
+        ),
+        t,
+    )];
+
+    if s.webdav_enabled {
+        webdav_rows.push(setting_row(
+            "服务器地址",
+            Some("支持坚果云、Nextcloud、Alist 等标准 WebDAV 地址"),
+            styled_text_input(
+                "set-webdav-url",
+                "WebDAV 服务器地址",
+                "https://dav.jianguoyun.com/dav/",
+                &s.webdav_server_url_edit,
+                260.0,
+                t,
+                |st| &mut st.webdav_server_url_edit,
+            ),
+            t,
+        ));
+        webdav_rows.push(setting_row(
+            "用户名",
+            Some("WebDAV 登录账号或邮箱"),
+            styled_text_input(
+                "set-webdav-user",
+                "WebDAV 用户名",
+                "your@email.com",
+                &s.webdav_username_edit,
+                260.0,
+                t,
+                |st| &mut st.webdav_username_edit,
+            ),
+            t,
+        ));
+        webdav_rows.push(setting_row(
+            "密码",
+            Some("WebDAV 密码或应用专用密码（仅保存在本机）"),
+            styled_secret_input(
+                "set-webdav-pass",
+                "WebDAV 密码",
+                "输入密码或应用专用密码",
+                &s.webdav_password_edit,
+                260.0,
+                t,
+                |st| &mut st.webdav_password_edit,
+            ),
+            t,
+        ));
+        webdav_rows.push(setting_row(
+            "远端文件路径",
+            Some("相对于服务器地址的配置保存路径，默认 slex/config.toml"),
+            styled_text_input(
+                "set-webdav-path",
+                "远端文件路径",
+                "slex/config.toml",
+                &s.webdav_remote_path_edit,
+                260.0,
+                t,
+                |st| &mut st.webdav_remote_path_edit,
+            ),
+            t,
+        ));
+        webdav_rows.push(setting_row(
+            "配置变更后自动上传",
+            Some("翻译来源、OCR、快捷键或外观等业务配置保存后自动上传到 WebDAV"),
+            toggle_switch(
+                "set-webdav-auto-upload",
+                "配置变更后自动上传",
+                s.webdav_auto_upload,
+                t,
+                |st| st.webdav_auto_upload = !st.webdav_auto_upload,
+            ),
+            t,
+        ));
+        webdav_rows.push(setting_row(
+            "启动时自动检查拉取",
+            Some("应用启动后自动拉取远端最新配置（保留本机窗口坐标与 WebDAV 凭据）"),
+            toggle_switch(
+                "set-webdav-auto-pull",
+                "启动时自动检查拉取",
+                s.webdav_auto_pull,
+                t,
+                |st| st.webdav_auto_pull = !st.webdav_auto_pull,
+            ),
+            t,
+        ));
+
+        let test_label = if s.webdav_busy_kind == Some(WebDavBusyKind::Testing) {
+            "测试中..."
+        } else {
+            "测试连接"
+        };
+        let pull_label = match s.webdav_busy_kind {
+            Some(WebDavBusyKind::Downloading) => "拉取中...",
+            Some(WebDavBusyKind::Applying) => "应用中...",
+            _ => "拉取配置",
+        };
+        let push_label = if s.webdav_busy_kind == Some(WebDavBusyKind::Uploading) {
+            "上传中..."
+        } else {
+            "上传配置"
+        };
+        let webdav_actions = row()
+            .items_center()
+            .gap(6.0)
+            .child(webdav_action_btn(
+                "set-webdav-test",
+                test_label,
+                false,
+                SlexAppState::webdav_test_connection,
+            ))
+            .child(webdav_action_btn(
+                "set-webdav-pull",
+                pull_label,
+                false,
+                SlexAppState::webdav_download_now,
+            ))
+            .child(webdav_action_btn(
+                "set-webdav-push",
+                push_label,
+                true,
+                SlexAppState::webdav_upload_now,
+            ));
+
+        let status_color = if s.webdav_status_is_error {
+            t.error
+        } else {
+            t.text_secondary
+        };
+        webdav_rows.push(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(16.0)
+                .px(16.0)
+                .py(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("同步操作")
+                                .font(typo::LABEL_LG)
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(&webdav_status_subtitle)
+                                .font(typo::LABEL_SM)
+                                .color(status_color)
+                                .wrap(),
+                        ),
+                )
+                .child(webdav_actions),
+        );
+    }
+
+    let webdav_group = settings_group("WebDAV 配置同步", webdav_rows, t);
+
     let log_subtitle = format!(
         "日志自动轮换写入 {}（单文件 5 MB，保留 5 份）",
         s.log_dir_display()
@@ -563,6 +777,7 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         .child(interaction_group)
         .child(network_group)
         .child(cache_group)
+        .child(webdav_group)
         .child(logging_group)
 }
 
@@ -1150,7 +1365,9 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                 ));
 
             match &draft.kind {
-                OcrDraftKind::SystemNative { language_hint_idx } => {
+                OcrDraftKind::SystemNative {
+                    language_hint_idx, ..
+                } => {
                     let eid_lang = draft.id.clone();
                     form = form.child(form_field_row(
                         "首选识别语种",

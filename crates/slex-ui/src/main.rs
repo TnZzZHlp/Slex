@@ -40,6 +40,7 @@ fn setup_backend(s: &mut SlexAppState, waker: Waker) {
     {
         Ok(handle) => {
             s.backend = Some(handle);
+            s.maybe_trigger_startup_webdav_pull();
         }
         Err(e) => {
             tracing::error!("failed to spawn slex-core backend: {e}");

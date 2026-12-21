@@ -10,17 +10,19 @@ pub mod scheduler;
 pub mod text;
 pub mod translator;
 pub mod types;
+pub mod webdav;
 
 pub use cache::{CacheStats, CacheStore, default_cache_path_for_config};
 pub use config::{
     AppConfig, CacheConfig, ConfigStore, LogLevel, OcrOutputView, ProxyMode, SavedWindowPlacement,
-    ThemePreference, UiConfig,
+    ThemePreference, UiConfig, WebDavConfig,
 };
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
 pub use ocr::OcrEngine;
 pub use protocol::{
     BackendCommand, BackendEvent, CacheOpKind, OperationSlot, ProviderDescriptor, TriggerSource,
+    WebDavOpKind,
 };
 pub use runtime::BackendHandle;
 pub use text::{TextCleanOptions, clean_text};

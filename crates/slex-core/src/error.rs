@@ -38,6 +38,9 @@ pub enum CoreError {
 
     #[error("cache error: {0}")]
     Cache(String),
+
+    #[error("webdav sync error: {0}")]
+    WebDav(String),
 }
 
 impl CoreError {

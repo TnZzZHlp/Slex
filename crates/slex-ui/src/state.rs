@@ -7,12 +7,15 @@ use rune_update::service::{Answer as UpdateAnswer, Ticket as UpdateTicket, Updat
 use slex_core::cache::ocr_config_fingerprint;
 use slex_core::config::{
     OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind, default_system_ocr_name,
-    default_vlm_ocr_prompt,
+    default_vlm_ocr_prompt, default_webdav_remote_path,
+};
+use slex_core::webdav::{
+    WebDavTargetIdentity, parse_and_merge_pulled_toml, syncable_config_hash,
 };
 use slex_core::{
     AppConfig, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats, ConfigStore,
     ImageData, Language, LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode, Rect,
-    RequestId, SavedWindowPlacement, ThemePreference, TriggerSource,
+    RequestId, SavedWindowPlacement, ThemePreference, TriggerSource, WebDavConfig, WebDavOpKind,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -273,10 +276,61 @@ pub enum ConfigSaveState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebDavBusyKind {
+    Testing,
+    Uploading,
+    Downloading,
+    Applying,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebDavPullSnapshot {
+    pub base_committed_hash: Option<String>,
+    pub base_candidate_hash: Option<String>,
+    pub base_draft_revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveWebDavRequest {
+    pub request_id: u64,
+    pub kind: WebDavBusyKind,
+    pub target: WebDavTargetIdentity,
+    pub is_auto: bool,
+    pub pull_snapshot: Option<WebDavPullSnapshot>,
+}
+
 #[derive(Clone, Debug)]
 pub enum PendingConfigOp {
-    Save(Box<AppConfig>),
-    Rollback { disk_error: String },
+    Save {
+        tx_id: u64,
+        candidate: Box<AppConfig>,
+    },
+    WebDavPull {
+        tx_id: u64,
+        candidate: Box<AppConfig>,
+        synced_hash: String,
+        target: WebDavTargetIdentity,
+        target_fp: (bool, WebDavTargetIdentity, String),
+        is_startup: bool,
+        pull_snapshot: Option<WebDavPullSnapshot>,
+    },
+    Rollback {
+        tx_id: u64,
+        disk_error: String,
+        webdav_pull_target_fp: Option<(bool, WebDavTargetIdentity, String)>,
+        is_conflict: bool,
+    },
+}
+
+impl PendingConfigOp {
+    pub const fn tx_id(&self) -> u64 {
+        match self {
+            Self::Save { tx_id, .. }
+            | Self::WebDavPull { tx_id, .. }
+            | Self::Rollback { tx_id, .. } => *tx_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +473,7 @@ impl OcrPreset {
 pub enum OcrDraftKind {
     SystemNative {
         language_hint_idx: usize,
+        custom_language_hint: Option<String>,
     },
     VlmOpenAi {
         base_url: TextEdit,
@@ -443,11 +498,15 @@ impl OcrEngineDraft {
     pub fn from_config(cfg: &OcrEngineConfig) -> Self {
         let kind = match &cfg.kind {
             OcrBackendConfig::SystemNative { language_hint } => {
-                let language_hint_idx = SETTINGS_OCR_NATIVE_LANG_CHOICES
+                let matched_idx = SETTINGS_OCR_NATIVE_LANG_CHOICES
                     .iter()
-                    .position(|(code, _)| code.map(str::to_string) == *language_hint)
-                    .unwrap_or(0);
-                OcrDraftKind::SystemNative { language_hint_idx }
+                    .position(|(code, _)| code.map(str::to_string) == *language_hint);
+                let (language_hint_idx, custom_language_hint) =
+                    matched_idx.map_or_else(|| (0, language_hint.clone()), |idx| (idx, None));
+                OcrDraftKind::SystemNative {
+                    language_hint_idx,
+                    custom_language_hint,
+                }
             }
             OcrBackendConfig::VlmOpenAi {
                 base_url,
@@ -474,10 +533,15 @@ impl OcrEngineDraft {
 
     pub fn to_config(&self) -> OcrEngineConfig {
         let kind = match &self.kind {
-            OcrDraftKind::SystemNative { language_hint_idx } => {
-                let language_hint = SETTINGS_OCR_NATIVE_LANG_CHOICES
-                    .get(*language_hint_idx)
-                    .and_then(|(code, _)| code.map(str::to_string));
+            OcrDraftKind::SystemNative {
+                language_hint_idx,
+                custom_language_hint,
+            } => {
+                let language_hint = custom_language_hint.clone().or_else(|| {
+                    SETTINGS_OCR_NATIVE_LANG_CHOICES
+                        .get(*language_hint_idx)
+                        .and_then(|(code, _)| code.map(str::to_string))
+                });
                 OcrBackendConfig::SystemNative { language_hint }
             }
             OcrDraftKind::VlmOpenAi {
@@ -525,11 +589,16 @@ impl OcrEngineDraft {
 
     pub fn summary_meta(&self) -> String {
         match &self.kind {
-            OcrDraftKind::SystemNative { language_hint_idx } => {
-                let lang = SETTINGS_OCR_NATIVE_LANG_LABELS
-                    .get(*language_hint_idx)
-                    .copied()
-                    .unwrap_or("自动识别");
+            OcrDraftKind::SystemNative {
+                language_hint_idx,
+                custom_language_hint,
+            } => {
+                let lang = custom_language_hint.as_deref().unwrap_or_else(|| {
+                    SETTINGS_OCR_NATIVE_LANG_LABELS
+                        .get(*language_hint_idx)
+                        .copied()
+                        .unwrap_or("自动识别")
+                });
                 format!("离线本地引擎 · 首选语种：{lang}")
             }
             OcrDraftKind::VlmOpenAi {
@@ -925,6 +994,7 @@ pub struct SlexAppState {
 
     // OCR Panel state
     pub ocr_lang_idx: usize,
+    pub ocr_lang_dirty: bool,
     pub ocr_mode: OcrOutputMode,
     pub ocr_render_markdown: bool,
     pub math_client: rune_kit::math::Client,
@@ -976,6 +1046,26 @@ pub struct SlexAppState {
     pub cache_stats_error: Option<String>,
     pub cache_clearing: bool,
     pub last_cache_event_seq: u64,
+    pub webdav_enabled: bool,
+    pub webdav_server_url_edit: TextEdit,
+    pub webdav_username_edit: TextEdit,
+    pub webdav_password_edit: TextEdit,
+    pub webdav_remote_path_edit: TextEdit,
+    pub webdav_auto_upload: bool,
+    pub webdav_auto_pull: bool,
+    pub webdav_busy: bool,
+    pub webdav_busy_kind: Option<WebDavBusyKind>,
+    pub webdav_status_text: Option<String>,
+    pub webdav_status_is_error: bool,
+    pub next_webdav_request_id: u64,
+    pub active_webdav_request: Option<ActiveWebDavRequest>,
+    pub pending_auto_upload_config: Option<AppConfig>,
+    pub last_synced_state: Option<(WebDavTargetIdentity, String)>,
+    pub last_observed_webdav_fingerprint: (bool, WebDavTargetIdentity, String),
+    pub last_observed_webdav_auto_upload: bool,
+    pub next_config_tx_id: u64,
+    pub quick_pref_disk_dirty: bool,
+    pub webdav_conflicted_targets: Vec<WebDavTargetIdentity>,
     pub ui_font_dirty: bool,
     pub ui_width_dirty: bool,
     pub ui_opacity_dirty: bool,
@@ -1090,6 +1180,18 @@ impl SlexAppState {
         let log_level_idx = log_level_to_idx(config.ui.log_level);
         let cache_enabled = config.cache.enabled;
         let cache_ttl_idx = cache_ttl_to_idx(config.cache.ttl_hours);
+        let webdav_enabled = config.webdav.enabled;
+        let webdav_server_url_edit = TextEdit::new(&config.webdav.server_url);
+        let webdav_username_edit = TextEdit::new(&config.webdav.username);
+        let webdav_password_edit = TextEdit::new(&config.webdav.password);
+        let webdav_remote_path_edit = TextEdit::new(&config.webdav.remote_path);
+        let webdav_auto_upload = config.webdav.auto_upload_on_change;
+        let webdav_auto_pull = config.webdav.auto_pull_on_startup;
+        let last_observed_webdav_fingerprint = (
+            config.webdav.enabled,
+            WebDavTargetIdentity::from_config(&config.webdav),
+            config.webdav.password.clone(),
+        );
         let default_window_pinned = config.ui.default_pinned;
         let auto_copy_result = config.ui.auto_copy_result;
         let auto_hide_on_blur = config.ui.auto_hide_on_blur;
@@ -1166,6 +1268,7 @@ impl SlexAppState {
             copied_clear_at: None,
 
             ocr_lang_idx,
+            ocr_lang_dirty: false,
             ocr_mode,
             ocr_render_markdown,
             math_client: rune_kit::math::Client::default(),
@@ -1216,6 +1319,26 @@ impl SlexAppState {
             cache_stats_error: None,
             cache_clearing: false,
             last_cache_event_seq: 0,
+            webdav_enabled,
+            webdav_server_url_edit,
+            webdav_username_edit,
+            webdav_password_edit,
+            webdav_remote_path_edit,
+            webdav_auto_upload,
+            webdav_auto_pull,
+            webdav_busy: false,
+            webdav_busy_kind: None,
+            webdav_status_text: None,
+            webdav_status_is_error: false,
+            next_webdav_request_id: 1,
+            active_webdav_request: None,
+            pending_auto_upload_config: None,
+            last_synced_state: None,
+            last_observed_webdav_fingerprint,
+            last_observed_webdav_auto_upload: webdav_auto_upload,
+            next_config_tx_id: 1,
+            quick_pref_disk_dirty: false,
+            webdav_conflicted_targets: Vec::new(),
             ui_font_dirty: false,
             ui_width_dirty: false,
             ui_opacity_dirty: false,
@@ -2476,10 +2599,12 @@ impl SlexAppState {
     }
 
     pub fn select_ocr_lang_and_rerun(&mut self, idx: usize) {
-        let changed = self.ocr_lang_idx != idx;
+        let changed = self.ocr_lang_idx != idx
+            || (!self.ocr_lang_dirty && self.config.ocr.preferred_language.is_some());
         self.ocr_lang_idx = idx;
         self.ocr_dropdown = None;
         if changed {
+            self.ocr_lang_dirty = true;
             let lang_hint = self.current_ocr_language_hint();
             self.persist_quick_preference_update(|cfg| {
                 cfg.ocr.preferred_language = lang_hint;
@@ -2496,6 +2621,9 @@ impl SlexAppState {
     }
 
     pub fn current_ocr_language_hint(&self) -> Option<String> {
+        if !self.ocr_lang_dirty {
+            return self.config.ocr.preferred_language.clone();
+        }
         OCR_LANG_HINTS
             .get(self.ocr_lang_idx)
             .and_then(|opt| opt.map(str::to_string))
@@ -2577,6 +2705,569 @@ impl SlexAppState {
         if !self.send_backend_cmd_to(BackendCommand::ClearCache, NoticeTarget::Settings) {
             self.cache_clearing = false;
         }
+    }
+
+    fn alloc_webdav_request_id(&mut self) -> u64 {
+        let id = self.next_webdav_request_id.max(1);
+        self.next_webdav_request_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_config_tx_id(&mut self) -> u64 {
+        let id = self.next_config_tx_id.max(1);
+        self.next_config_tx_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn clear_active_webdav_op(&mut self) {
+        self.active_webdav_request = None;
+        self.webdav_busy = false;
+        self.webdav_busy_kind = None;
+    }
+
+    /// Returns `true` if the current `WebDAV` target has an unresolved pull conflict/failure.
+    pub fn is_webdav_conflicted(&self) -> bool {
+        let target = WebDavTargetIdentity::from_config(&self.build_candidate_config().webdav);
+        self.webdav_conflicted_targets.contains(&target)
+    }
+
+    fn mark_webdav_target_conflicted(&mut self, target: WebDavTargetIdentity) {
+        if !self.webdav_conflicted_targets.contains(&target) {
+            self.webdav_conflicted_targets.push(target);
+        }
+    }
+
+    fn clear_webdav_target_conflicted(&mut self, target: &WebDavTargetIdentity) {
+        self.webdav_conflicted_targets.retain(|t| t != target);
+    }
+
+    fn drain_pending_auto_upload(&mut self) {
+        if self.active_webdav_request.is_some()
+            || self.webdav_busy
+            || self.is_demo_scene
+            || self.config_load_error.is_some()
+        {
+            return;
+        }
+        let Some(pending_cfg) = self.pending_auto_upload_config.take() else {
+            return;
+        };
+        // Re-validate against LIVE UI switches, credentials, target, and per-target conflict state.
+        if !self.webdav_enabled
+            || !self.webdav_auto_upload
+            || !self.config.webdav.enabled
+            || !self.config.webdav.auto_upload_on_change
+            || !self.config.webdav.is_configured()
+        {
+            return;
+        }
+        let live_fp = self.current_webdav_fingerprint();
+        let pending_fp = (
+            pending_cfg.webdav.enabled,
+            WebDavTargetIdentity::from_config(&pending_cfg.webdav),
+            pending_cfg.webdav.password.clone(),
+        );
+        if live_fp != pending_fp {
+            return;
+        }
+        let live_target = live_fp.1;
+        if self.webdav_conflicted_targets.contains(&live_target) {
+            return;
+        }
+        let hash = syncable_config_hash(&pending_cfg).ok();
+        if let Some(h) = &hash
+            && self
+                .last_synced_state
+                .as_ref()
+                .is_some_and(|(t, synced)| *t == live_target && synced == h)
+        {
+            return;
+        }
+        self.trigger_webdav_upload_with(pending_cfg, true);
+    }
+
+    fn maybe_schedule_auto_upload(&mut self, cfg: &AppConfig, prev_sync_hash: Option<&str>) {
+        if self.is_demo_scene
+            || self.config_load_error.is_some()
+            || !self.webdav_enabled
+            || !self.webdav_auto_upload
+            || !cfg.webdav.enabled
+            || !cfg.webdav.auto_upload_on_change
+            || !cfg.webdav.is_configured()
+        {
+            return;
+        }
+        // If conflict protection is active for THIS target, only queue new commits while a manual
+        // upload is actively resolving the conflict for this target; otherwise keep paused.
+        let target = WebDavTargetIdentity::from_config(&cfg.webdav);
+        let manual_upload_resolving = self.active_webdav_request.as_ref().is_some_and(|r| {
+            r.kind == WebDavBusyKind::Uploading && !r.is_auto && r.target == target
+        });
+        if self.webdav_conflicted_targets.contains(&target) && !manual_upload_resolving {
+            return;
+        }
+        // Never upload to an outdated server/credentials while live UI edits are unsaved (P1-3).
+        let cfg_fp = (
+            cfg.webdav.enabled,
+            WebDavTargetIdentity::from_config(&cfg.webdav),
+            cfg.webdav.password.clone(),
+        );
+        if self.current_webdav_fingerprint() != cfg_fp {
+            return;
+        }
+        let Ok(next_hash) = syncable_config_hash(cfg) else {
+            return;
+        };
+        // If the syncable business config did not change at all (e.g. only `[webdav]` changed
+        // during an in-flight connection test), never queue an upload (P1-5).
+        if prev_sync_hash == Some(next_hash.as_str()) {
+            return;
+        }
+        // Check busy state BEFORE last_synced_state deduplication so A -> B (uploading) -> A
+        // always queues A to overwrite B once B completes (P1-02).
+        if self.active_webdav_request.is_some() || self.webdav_busy {
+            self.pending_auto_upload_config = Some(cfg.clone());
+            return;
+        }
+        let target = WebDavTargetIdentity::from_config(&cfg.webdav);
+        if self
+            .last_synced_state
+            .as_ref()
+            .is_some_and(|(t, h)| *t == target && *h == next_hash)
+        {
+            return;
+        }
+        self.trigger_webdav_upload_with(cfg.clone(), true);
+    }
+
+    fn invalidate_webdav_on_target_change(&mut self, new_fp: (bool, WebDavTargetIdentity, String)) {
+        // Conflict records are keyed per-target in `webdav_conflicted_targets`, so temporarily
+        // editing server/path/password or toggling enabled can never bypass an unresolved conflict (P1-2).
+        self.last_observed_webdav_fingerprint = new_fp;
+        self.last_synced_state = None;
+        self.pending_auto_upload_config = None;
+        // Do not cancel an already-applying config transaction, only network ops.
+        let is_applying = self.webdav_busy_kind == Some(WebDavBusyKind::Applying);
+        if !is_applying {
+            if self.active_webdav_request.is_some() {
+                self.clear_active_webdav_op();
+                if self.backend.is_some() {
+                    let _ = self.send_backend_cmd_to(
+                        BackendCommand::CancelWebDav,
+                        NoticeTarget::Settings,
+                    );
+                }
+            }
+            self.webdav_status_text = None;
+            self.webdav_status_is_error = false;
+        }
+    }
+
+    /// Tests `WebDAV` connectivity using the current Settings draft (without waiting for auto-save).
+    pub fn webdav_test_connection(&mut self) {
+        if self.webdav_busy {
+            return;
+        }
+        if self.is_demo_scene {
+            self.webdav_status_is_error = false;
+            self.webdav_status_text = Some("演示模式：WebDAV 连接成功".into());
+            return;
+        }
+        let candidate = self.build_candidate_config();
+        if let Err(err) = slex_core::webdav::validate_server_url(&candidate.webdav.server_url) {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some(err.to_string());
+            return;
+        }
+        let request_id = self.alloc_webdav_request_id();
+        let target = WebDavTargetIdentity::from_config(&candidate.webdav);
+        self.webdav_busy = true;
+        self.webdav_busy_kind = Some(WebDavBusyKind::Testing);
+        self.webdav_status_is_error = false;
+        self.webdav_status_text = Some("正在测试 WebDAV 连接...".into());
+        self.active_webdav_request = Some(ActiveWebDavRequest {
+            request_id,
+            kind: WebDavBusyKind::Testing,
+            target,
+            is_auto: false,
+            pull_snapshot: None,
+        });
+        if !self.send_backend_cmd_to(
+            BackendCommand::WebDavTestConnection {
+                request_id,
+                webdav: Box::new(candidate.webdav),
+                network: candidate.network,
+            },
+            NoticeTarget::Settings,
+        ) {
+            self.clear_active_webdav_op();
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("后端未就绪，无法测试连接".into());
+        }
+    }
+
+    /// Uploads the current Settings draft configuration to the configured `WebDAV` path.
+    pub fn webdav_upload_now(&mut self) {
+        if self.webdav_busy {
+            return;
+        }
+        if self.is_demo_scene {
+            self.webdav_status_is_error = false;
+            self.webdav_status_text = Some("演示模式：配置已上传至 WebDAV".into());
+            return;
+        }
+        if self.config_load_error.is_some() {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("原始配置文件加载失败，已阻止上传".into());
+            return;
+        }
+        let candidate = self.build_candidate_config();
+        if let Err(err) = slex_core::webdav::validate_server_url(&candidate.webdav.server_url) {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some(err.to_string());
+            return;
+        }
+        if let Err(err) = candidate.validate() {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some(format!("当前配置校验失败，无法上传：{err}"));
+            return;
+        }
+        // Manual upload supersedes any older queued auto-upload (P1-1).
+        self.pending_auto_upload_config = None;
+        self.trigger_webdav_upload_with(candidate, false);
+    }
+
+    /// Pulls and applies the remote configuration from `WebDAV` (preserving local windows & `WebDAV` settings).
+    pub fn webdav_download_now(&mut self) {
+        if self.webdav_busy {
+            return;
+        }
+        if self.is_demo_scene {
+            self.webdav_status_is_error = false;
+            self.webdav_status_text = Some("演示模式：已从 WebDAV 拉取配置".into());
+            return;
+        }
+        if self.config_load_error.is_some() {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("原始配置文件加载失败，请先修复或删除后再拉取".into());
+            return;
+        }
+        if self.pending_config_op.is_some() || self.config_save_state == ConfigSaveState::Applying {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("当前有配置正在保存或回滚，请稍后再拉取".into());
+            return;
+        }
+        let candidate = self.build_candidate_config();
+        if let Err(err) = slex_core::webdav::validate_server_url(&candidate.webdav.server_url) {
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some(err.to_string());
+            return;
+        }
+        let request_id = self.alloc_webdav_request_id();
+        let target = WebDavTargetIdentity::from_config(&candidate.webdav);
+        let pull_snapshot = WebDavPullSnapshot {
+            base_committed_hash: syncable_config_hash(&self.config).ok(),
+            base_candidate_hash: syncable_config_hash(&candidate).ok(),
+            base_draft_revision: self.draft_revision,
+        };
+        self.webdav_busy = true;
+        self.webdav_busy_kind = Some(WebDavBusyKind::Downloading);
+        self.webdav_status_is_error = false;
+        self.webdav_status_text = Some("正在从 WebDAV 拉取配置...".into());
+        self.active_webdav_request = Some(ActiveWebDavRequest {
+            request_id,
+            kind: WebDavBusyKind::Downloading,
+            target,
+            is_auto: false,
+            pull_snapshot: Some(pull_snapshot),
+        });
+        if !self.send_backend_cmd_to(
+            BackendCommand::WebDavDownload {
+                request_id,
+                webdav: Box::new(candidate.webdav),
+                network: candidate.network,
+                is_startup: false,
+            },
+            NoticeTarget::Settings,
+        ) {
+            self.clear_active_webdav_op();
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("后端未就绪，无法拉取配置".into());
+        }
+    }
+
+    /// Triggers an automatic background `WebDAV` pull on app startup when enabled and configured.
+    pub fn maybe_trigger_startup_webdav_pull(&mut self) {
+        if self.is_demo_scene
+            || self.config_load_error.is_some()
+            || self.webdav_busy
+            || !self.config.webdav.enabled
+            || !self.config.webdav.auto_pull_on_startup
+            || !self.config.webdav.is_configured()
+        {
+            return;
+        }
+        let request_id = self.alloc_webdav_request_id();
+        let target = WebDavTargetIdentity::from_config(&self.config.webdav);
+        let candidate = self.build_candidate_config();
+        let pull_snapshot = WebDavPullSnapshot {
+            base_committed_hash: syncable_config_hash(&self.config).ok(),
+            base_candidate_hash: syncable_config_hash(&candidate).ok(),
+            base_draft_revision: self.draft_revision,
+        };
+        self.webdav_busy = true;
+        self.webdav_busy_kind = Some(WebDavBusyKind::Downloading);
+        self.webdav_status_is_error = false;
+        self.webdav_status_text = Some("启动时正在检查远端配置...".into());
+        self.active_webdav_request = Some(ActiveWebDavRequest {
+            request_id,
+            kind: WebDavBusyKind::Downloading,
+            target,
+            is_auto: true,
+            pull_snapshot: Some(pull_snapshot),
+        });
+        if !self.send_backend_cmd_to(
+            BackendCommand::WebDavDownload {
+                request_id,
+                webdav: Box::new(self.config.webdav.clone()),
+                network: self.config.network.clone(),
+                is_startup: true,
+            },
+            NoticeTarget::Settings,
+        ) {
+            self.clear_active_webdav_op();
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("启动自动拉取失败：后端未就绪".into());
+        }
+    }
+
+    fn trigger_webdav_upload_with(&mut self, cfg: AppConfig, is_auto: bool) {
+        let request_id = self.alloc_webdav_request_id();
+        let target = WebDavTargetIdentity::from_config(&cfg.webdav);
+        self.webdav_busy = true;
+        self.webdav_busy_kind = Some(WebDavBusyKind::Uploading);
+        self.webdav_status_is_error = false;
+        self.webdav_status_text = Some(if is_auto {
+            "正在自动上传配置至 WebDAV...".into()
+        } else {
+            "正在上传配置至 WebDAV...".into()
+        });
+        self.active_webdav_request = Some(ActiveWebDavRequest {
+            request_id,
+            kind: WebDavBusyKind::Uploading,
+            target,
+            is_auto,
+            pull_snapshot: None,
+        });
+        if !self.send_backend_cmd_to(
+            BackendCommand::WebDavUpload {
+                request_id,
+                config: Box::new(cfg),
+                is_auto,
+            },
+            NoticeTarget::Settings,
+        ) {
+            self.clear_active_webdav_op();
+            self.webdav_status_is_error = true;
+            self.webdav_status_text = Some("后端未就绪，无法上传配置".into());
+        }
+    }
+
+    fn hydrate_drafts_from_config(&mut self, cfg: &AppConfig) {
+        self.general_source_lang = cfg.language.default_source.clone();
+        self.general_target_lang = cfg.language.default_target.clone();
+        self.source_lang = cfg
+            .ui
+            .mini_source_lang
+            .clone()
+            .unwrap_or_else(|| cfg.language.default_source.clone());
+        self.target_lang = cfg
+            .ui
+            .mini_target_lang
+            .clone()
+            .unwrap_or_else(|| cfg.language.default_target.clone());
+
+        self.ocr_merge_lines = cfg.text_clean.merge_line_breaks;
+        self.ocr_auto_translate = matches!(cfg.ocr.default_mode, OcrMode::TranslateAndShow);
+        self.ocr_mode = match cfg.ocr.output_view {
+            OcrOutputView::Original => OcrOutputMode::Original,
+            OcrOutputView::Translated => OcrOutputMode::Translated,
+        };
+        self.ocr_render_markdown = cfg.ocr.render_markdown;
+        self.ocr_lang_idx = ocr_lang_hint_to_idx(cfg.ocr.preferred_language.as_deref());
+        self.ocr_lang_dirty = false;
+        self.draft_ocr_engines = cfg
+            .ocr
+            .engines
+            .iter()
+            .map(OcrEngineDraft::from_config)
+            .collect();
+        self.editing_ocr_engine_id = None;
+
+        self.proxy_mode_idx = match cfg.network.effective_proxy_mode() {
+            ProxyMode::System => 0,
+            ProxyMode::Direct => 1,
+            ProxyMode::Custom => 2,
+        };
+        self.proxy_url_edit = TextEdit::new(cfg.network.proxy_url.as_deref().unwrap_or(""));
+
+        self.draft_translators = cfg
+            .translators
+            .iter()
+            .map(TranslatorDraft::from_config)
+            .collect();
+        self.editing_translator_id = None;
+
+        self.hk_input_edit = TextEdit::new(&cfg.hotkeys.translate_input);
+        self.hk_selection_edit = TextEdit::new(&cfg.hotkeys.translate_selection);
+        self.hk_ocr_edit = TextEdit::new(&cfg.hotkeys.ocr_translate);
+        self.hk_ocr_silent_edit = TextEdit::new(&cfg.hotkeys.ocr_silent_copy);
+        self.disable_hotkeys_in_fullscreen = cfg.hotkeys.disable_in_fullscreen;
+
+        let theme_idx = match cfg.ui.theme {
+            ThemePreference::System => 0,
+            ThemePreference::Light => 1,
+            ThemePreference::Dark => 2,
+        };
+        self.apply_appearance_theme_idx(theme_idx);
+        self.font_size_idx = font_size_to_idx(cfg.ui.font_size);
+        self.mini_width_idx = mini_width_to_idx(cfg.ui.mini_width);
+        self.window_opacity_idx = opacity_pct_to_idx(cfg.ui.window_opacity_pct);
+        self.log_level_idx = log_level_to_idx(cfg.ui.log_level);
+        self.ui_font_dirty = false;
+        self.ui_width_dirty = false;
+        self.ui_opacity_dirty = false;
+        self.default_window_pinned = cfg.ui.default_pinned;
+        self.auto_copy_result = cfg.ui.auto_copy_result;
+        self.auto_hide_on_blur = cfg.ui.auto_hide_on_blur;
+
+        self.cache_enabled = cfg.cache.enabled;
+        self.cache_ttl_idx = cache_ttl_to_idx(cfg.cache.ttl_hours);
+        self.cache_ttl_dirty = false;
+
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    fn current_webdav_fingerprint(&self) -> (bool, WebDavTargetIdentity, String) {
+        let candidate = self.build_candidate_config();
+        (
+            candidate.webdav.enabled,
+            WebDavTargetIdentity::from_config(&candidate.webdav),
+            candidate.webdav.password,
+        )
+    }
+
+    fn flush_quick_pref_disk_dirty(&mut self, allow_auto_upload: bool) {
+        if !self.quick_pref_disk_dirty || self.is_demo_scene || self.config_load_error.is_some() {
+            return;
+        }
+        if self.config.validate().is_ok()
+            && ConfigStore::save_atomic(&self.config_path, &self.config).is_ok()
+        {
+            self.quick_pref_disk_dirty = false;
+            if allow_auto_upload {
+                let committed = self.config.clone();
+                self.maybe_schedule_auto_upload(&committed, None);
+            }
+        }
+    }
+
+    fn apply_pulled_webdav_config(
+        &mut self,
+        merged: AppConfig,
+        synced_hash: String,
+        target: WebDavTargetIdentity,
+        is_startup: bool,
+        pull_snapshot: Option<WebDavPullSnapshot>,
+    ) {
+        if self.pending_config_op.is_some() || self.config_save_state == ConfigSaveState::Applying {
+            self.clear_active_webdav_op();
+            self.webdav_status_is_error = true;
+            self.webdav_status_text =
+                Some("当前有配置正在保存或回滚，已中止应用远端配置，请稍后重试".into());
+            if !is_startup {
+                self.settings_notice = self.webdav_status_text.clone();
+            }
+            return;
+        }
+
+        self.auto_save_due_at = None;
+        self.auto_save_pending_after_apply = false;
+
+        if self.backend.is_some() {
+            let tx_id = self.alloc_config_tx_id();
+            let target_fp = self.current_webdav_fingerprint();
+            self.pending_config_op = Some(PendingConfigOp::WebDavPull {
+                tx_id,
+                candidate: Box::new(merged.clone()),
+                synced_hash,
+                target: target.clone(),
+                target_fp,
+                is_startup,
+                pull_snapshot,
+            });
+            self.config_save_state = ConfigSaveState::Applying;
+            self.webdav_busy = true;
+            self.webdav_busy_kind = Some(WebDavBusyKind::Applying);
+            self.webdav_status_is_error = false;
+            self.webdav_status_text = Some("正在校验并应用远端配置...".into());
+            self.active_webdav_request = Some(ActiveWebDavRequest {
+                request_id: 0,
+                kind: WebDavBusyKind::Applying,
+                target,
+                is_auto: is_startup,
+                pull_snapshot: None,
+            });
+            if !self.send_backend_cmd_to(
+                BackendCommand::UpdateConfigWithTx {
+                    tx_id,
+                    config: Box::new(merged),
+                },
+                NoticeTarget::Settings,
+            ) {
+                self.pending_config_op = None;
+                self.config_save_state = ConfigSaveState::Failed;
+                self.clear_active_webdav_op();
+                self.webdav_status_is_error = true;
+                self.webdav_status_text = Some("拉取成功，但发送配置到后端失败".into());
+                if !is_startup {
+                    self.settings_notice = self.webdav_status_text.clone();
+                }
+            }
+        } else {
+            match ConfigStore::save_atomic(&self.config_path, &merged) {
+                Ok(()) => {
+                    self.apply_committed_config(merged, true);
+                    self.config_save_state = ConfigSaveState::Saved;
+                    self.saved_clear_at = Some(self.clock_now + 1.4);
+                    self.last_synced_state = Some((target, synced_hash));
+                    self.clear_active_webdav_op();
+                    self.webdav_status_is_error = false;
+                    self.webdav_status_text = Some(if is_startup {
+                        "启动时已从 WebDAV 拉取并应用最新配置".into()
+                    } else {
+                        "已从 WebDAV 拉取并应用配置".into()
+                    });
+                }
+                Err(err) => {
+                    self.config_save_state = ConfigSaveState::Failed;
+                    self.clear_active_webdav_op();
+                    self.webdav_status_is_error = true;
+                    self.webdav_status_text = Some(format!("拉取配置写入磁盘失败：{err}"));
+                    if !is_startup {
+                        self.settings_notice = self.webdav_status_text.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns a human-readable subtitle for the `WebDAV` sync action row.
+    pub fn webdav_status_summary(&self) -> String {
+        if let Some(status) = &self.webdav_status_text {
+            return status.clone();
+        }
+        "同步翻译来源、OCR、快捷键与外观等配置，自动排除本机窗口位置与 WebDAV 凭据".into()
     }
 
     /// Returns the display label for the cache TTL dropdown, preserving custom non-preset
@@ -2872,11 +3563,18 @@ impl SlexAppState {
         // Transactional save: when backend is active, validate & apply in backend FIRST,
         // and only persist to disk on `BackendEvent::ConfigUpdated` so disk and runtime never diverge.
         if self.backend.is_some() {
-            self.pending_config_op = Some(PendingConfigOp::Save(Box::new(candidate.clone())));
+            let tx_id = self.alloc_config_tx_id();
+            self.pending_config_op = Some(PendingConfigOp::Save {
+                tx_id,
+                candidate: Box::new(candidate.clone()),
+            });
             self.config_save_state = ConfigSaveState::Applying;
             self.settings_notice = None;
             if !self.send_backend_cmd_to(
-                BackendCommand::UpdateConfig(Box::new(candidate)),
+                BackendCommand::UpdateConfigWithTx {
+                    tx_id,
+                    config: Box::new(candidate),
+                },
                 NoticeTarget::Settings,
             ) {
                 self.pending_config_op = None;
@@ -2885,7 +3583,7 @@ impl SlexAppState {
         } else {
             match ConfigStore::save_atomic(&self.config_path, &candidate) {
                 Ok(()) => {
-                    self.apply_committed_config(candidate);
+                    self.apply_committed_config(candidate, false);
                     self.config_save_state = ConfigSaveState::Saved;
                     self.saved_clear_at = Some(self.clock_now + 1.4);
                     self.settings_notice = Some("配置已写入磁盘（后端未运行）".into());
@@ -2900,7 +3598,7 @@ impl SlexAppState {
 
     /// Merges newly committed config into live UI state without clobbering in-flight or completed
     /// results for providers / OCR engines that remain compatible.
-    fn apply_committed_config(&mut self, candidate: AppConfig) {
+    fn apply_committed_config(&mut self, candidate: AppConfig, from_webdav_pull: bool) {
         let prev_providers = std::mem::take(&mut self.providers);
         let mut merged = providers_from_config(&candidate.translators);
         for item in &mut merged {
@@ -2914,7 +3612,15 @@ impl SlexAppState {
             }
         }
         self.providers = merged;
-        if !self
+        if from_webdav_pull {
+            self.active_provider_id = candidate
+                .ui
+                .active_translator_id
+                .as_deref()
+                .filter(|id| self.providers.iter().any(|p| p.enabled && p.id == *id))
+                .map(str::to_string)
+                .or_else(|| first_enabled_provider_id(&self.providers));
+        } else if !self
             .active_provider_id
             .as_ref()
             .is_some_and(|id| self.providers.iter().any(|p| p.id == *id && p.enabled))
@@ -2961,9 +3667,12 @@ impl SlexAppState {
                 {
                     return true;
                 }
-                let new_effective_lang = self
-                    .current_ocr_language_hint()
-                    .or_else(|| updated.default_language_hint.clone());
+                let new_effective_lang = if from_webdav_pull {
+                    candidate.ocr.preferred_language.clone()
+                } else {
+                    self.current_ocr_language_hint()
+                }
+                .or_else(|| updated.default_language_hint.clone());
                 new_effective_lang != self.ocr_session.target_lang_hint
             });
         if running_target_invalidated {
@@ -2971,10 +3680,18 @@ impl SlexAppState {
             let _ = self.send_backend_cmd_to(BackendCommand::CancelOcr, NoticeTarget::Ocr);
         }
         self.ocr_engines = merged_ocr;
-        self.active_ocr_engine_idx = prev_active_ocr_id
-            .as_deref()
-            .and_then(|id| self.ocr_engines.iter().position(|e| e.id == id))
-            .unwrap_or(0);
+        if from_webdav_pull {
+            self.active_ocr_engine_idx = candidate
+                .ocr
+                .resolve_default_engine_id()
+                .and_then(|id| self.ocr_engines.iter().position(|e| e.id == id))
+                .unwrap_or(0);
+        } else {
+            self.active_ocr_engine_idx = prev_active_ocr_id
+                .as_deref()
+                .and_then(|id| self.ocr_engines.iter().position(|e| e.id == id))
+                .unwrap_or(0);
+        }
 
         let hotkeys_changed = candidate.hotkeys.translate_input != self.config.hotkeys.translate_input
             || candidate.hotkeys.translate_selection != self.config.hotkeys.translate_selection
@@ -2988,7 +3705,9 @@ impl SlexAppState {
             self.ui_width_dirty = false;
             self.ui_opacity_dirty = false;
             self.cache_ttl_dirty = false;
+            self.ocr_lang_dirty = false;
         }
+        let prev_sync_hash = syncable_config_hash(&self.config).ok();
         self.config = candidate;
         self.last_failed_candidate = None;
         self.config_rollback_failed = false;
@@ -2996,13 +3715,22 @@ impl SlexAppState {
             crate::logging::set_log_level(self.config.ui.log_level);
         }
 
-        if self.auto_save_pending_after_apply || self.build_candidate_config() != self.config {
-            self.auto_save_pending_after_apply = false;
-            if self.auto_save_due_at.is_none() {
-                self.auto_save_due_at = Some(self.clock_now + 0.10);
-            }
-        } else {
+        let committed = self.config.clone();
+        if from_webdav_pull {
+            self.hydrate_drafts_from_config(&committed);
             self.last_observed_candidate = self.build_candidate_config();
+            self.auto_save_pending_after_apply = false;
+            self.auto_save_due_at = None;
+        } else {
+            self.maybe_schedule_auto_upload(&committed, prev_sync_hash.as_deref());
+            if self.auto_save_pending_after_apply || self.build_candidate_config() != self.config {
+                self.auto_save_pending_after_apply = false;
+                if self.auto_save_due_at.is_none() {
+                    self.auto_save_due_at = Some(self.clock_now + 0.10);
+                }
+            } else {
+                self.last_observed_candidate = self.build_candidate_config();
+            }
         }
 
         if hotkeys_changed && let Some(app) = self.app_handle.clone() {
@@ -3023,7 +3751,14 @@ impl SlexAppState {
         let candidate = self.build_candidate_config();
         if self.config_save_state == ConfigSaveState::Applying {
             let differs_from_in_flight = match &self.pending_config_op {
-                Some(PendingConfigOp::Save(in_flight)) => candidate != **in_flight,
+                Some(PendingConfigOp::Save {
+                    candidate: in_flight,
+                    ..
+                }) => candidate != **in_flight,
+                Some(PendingConfigOp::WebDavPull { .. }) => {
+                    // During WebDavPull Applying, only mark pending if local drafts actually changed (P2-5).
+                    candidate != self.last_observed_candidate || self.auto_save_due_at.is_some()
+                }
                 _ => self.auto_save_due_at.is_some(),
             };
             if differs_from_in_flight {
@@ -3058,8 +3793,19 @@ impl SlexAppState {
         {
             return;
         }
-        let has_in_flight_save = matches!(self.pending_config_op, Some(PendingConfigOp::Save(_)));
+        if self.quick_pref_disk_dirty
+            && matches!(self.pending_config_op, Some(PendingConfigOp::Rollback { .. }))
+            && self.config.validate().is_ok()
+            && ConfigStore::save_atomic(&self.config_path, &self.config).is_ok()
+        {
+            self.quick_pref_disk_dirty = false;
+        }
+        let has_in_flight_save = matches!(
+            self.pending_config_op,
+            Some(PendingConfigOp::Save { .. } | PendingConfigOp::WebDavPull { .. })
+        );
         let needs_save = has_in_flight_save
+            || self.quick_pref_disk_dirty
             || self.auto_save_due_at.is_some()
             || candidate != self.last_observed_candidate;
         if needs_save
@@ -3069,6 +3815,7 @@ impl SlexAppState {
         {
             self.config = candidate.clone();
             self.last_observed_candidate = candidate;
+            self.quick_pref_disk_dirty = false;
             self.auto_save_due_at = None;
             self.auto_save_pending_after_apply = false;
         }
@@ -3336,9 +4083,13 @@ impl SlexAppState {
             .draft_ocr_engines
             .iter_mut()
             .find(|item| item.id == engine_id)
-            && let OcrDraftKind::SystemNative { language_hint_idx } = &mut d.kind
+            && let OcrDraftKind::SystemNative {
+                language_hint_idx,
+                custom_language_hint,
+            } = &mut d.kind
         {
             *language_hint_idx = lang_idx;
+            *custom_language_hint = None;
             self.draft_revision = self.draft_revision.wrapping_add(1);
         }
         self.settings_dropdown = None;
@@ -3389,6 +4140,7 @@ impl SlexAppState {
         let kind = match preset {
             OcrPreset::SystemNative => OcrDraftKind::SystemNative {
                 language_hint_idx: 0,
+                custom_language_hint: None,
             },
             OcrPreset::OpenAiVlm | OcrPreset::CustomVlm => OcrDraftKind::VlmOpenAi {
                 base_url: TextEdit::new("https://api.openai.com/v1"),
@@ -3515,7 +4267,9 @@ impl SlexAppState {
             OcrOutputMode::Translated => OcrOutputView::Translated,
         };
         cfg.ocr.render_markdown = self.ocr_render_markdown;
-        cfg.ocr.preferred_language = self.current_ocr_language_hint();
+        if self.ocr_lang_dirty {
+            cfg.ocr.preferred_language = self.current_ocr_language_hint();
+        }
         cfg.ocr.engines = self
             .draft_ocr_engines
             .iter()
@@ -3540,6 +4294,7 @@ impl SlexAppState {
                     Some(trimmed.to_string())
                 }
             }
+            1 => self.config.network.proxy_url.clone(),
             _ => None,
         };
         cfg.translators = self
@@ -3575,6 +4330,20 @@ impl SlexAppState {
         if self.cache_ttl_dirty {
             cfg.cache.ttl_hours = idx_to_cache_ttl(self.cache_ttl_idx);
         }
+        let remote_path_trimmed = self.webdav_remote_path_edit.text.trim();
+        cfg.webdav = WebDavConfig {
+            enabled: self.webdav_enabled,
+            server_url: self.webdav_server_url_edit.text.trim().to_string(),
+            username: self.webdav_username_edit.text.trim().to_string(),
+            password: self.webdav_password_edit.text.clone(),
+            remote_path: if remote_path_trimmed.is_empty() {
+                default_webdav_remote_path()
+            } else {
+                remote_path_trimmed.to_string()
+            },
+            auto_upload_on_change: self.webdav_auto_upload,
+            auto_pull_on_startup: self.webdav_auto_pull,
+        };
         cfg.ui.mini_window = self.saved_mini_placement;
         cfg.ui.ocr_window = self.saved_ocr_placement;
         cfg.ui.settings_window = self.saved_settings_placement;
@@ -3593,6 +4362,7 @@ impl SlexAppState {
             return;
         }
 
+        let prev_sync_hash = syncable_config_hash(&self.config).ok();
         mutate(&mut self.config);
         self.last_observed_candidate
             .ui
@@ -3616,11 +4386,18 @@ impl SlexAppState {
             .clone_from(&self.config.ocr.preferred_language);
         self.last_observed_candidate.ocr.output_view = self.config.ocr.output_view;
 
-        if matches!(self.pending_config_op, Some(PendingConfigOp::Save(_))) {
+        if self.pending_config_op.is_some() {
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+            self.quick_pref_disk_dirty = true;
+            self.auto_save_pending_after_apply = true;
             return;
         }
-        if self.config.validate().is_ok() {
-            let _ = ConfigStore::save_atomic(&self.config_path, &self.config);
+        if self.config.validate().is_ok()
+            && ConfigStore::save_atomic(&self.config_path, &self.config).is_ok()
+        {
+            self.quick_pref_disk_dirty = false;
+            let committed = self.config.clone();
+            self.maybe_schedule_auto_upload(&committed, prev_sync_hash.as_deref());
         }
     }
 
@@ -3708,7 +4485,10 @@ impl SlexAppState {
         if self.placement_save_due_at.is_none() {
             return;
         }
-        if matches!(self.pending_config_op, Some(PendingConfigOp::Save(_))) {
+        if matches!(
+            self.pending_config_op,
+            Some(PendingConfigOp::Save { .. } | PendingConfigOp::WebDavPull { .. })
+        ) {
             return;
         }
         self.config.ui.mini_window = self.saved_mini_placement;
@@ -4190,28 +4970,82 @@ impl SlexAppState {
                 self.ocr_notice = Some(format!("OCR 识别失败：{error}"));
                 true
             }
-            BackendEvent::ConfigUpdated => {
+            BackendEvent::ConfigUpdated { tx_id } => {
+                let Some(pending) = &self.pending_config_op else {
+                    return false;
+                };
+                if tx_id != pending.tx_id() {
+                    return false;
+                }
                 let Some(op) = self.pending_config_op.take() else {
                     return false;
                 };
                 match op {
-                    PendingConfigOp::Save(candidate) => {
+                    PendingConfigOp::Save { mut candidate, .. } => {
+                        // Preserve any quick-preference updates made while Save was in flight (P1-2).
+                        if self.quick_pref_disk_dirty {
+                            candidate
+                                .ui
+                                .mini_source_lang
+                                .clone_from(&self.config.ui.mini_source_lang);
+                            candidate
+                                .ui
+                                .mini_target_lang
+                                .clone_from(&self.config.ui.mini_target_lang);
+                            candidate
+                                .ocr
+                                .preferred_language
+                                .clone_from(&self.config.ocr.preferred_language);
+                            candidate.ocr.output_view = self.config.ocr.output_view;
+                            if let Some(pref) = self.config.ui.active_translator_id.as_deref()
+                                && candidate
+                                    .translators
+                                    .iter()
+                                    .any(|t| t.enabled && t.id == pref)
+                            {
+                                candidate.ui.active_translator_id = Some(pref.to_string());
+                            }
+                            if let Some(pref) = self.config.ocr.default_engine_id.as_deref()
+                                && candidate
+                                    .ocr
+                                    .engines
+                                    .iter()
+                                    .any(|e| e.enabled && e.id == pref)
+                            {
+                                candidate.ocr.default_engine_id = Some(pref.to_string());
+                            }
+                        }
                         match ConfigStore::save_atomic(&self.config_path, &candidate) {
                             Ok(()) => {
-                                self.apply_committed_config(*candidate);
+                                let had_quick_pref =
+                                    std::mem::take(&mut self.quick_pref_disk_dirty);
+                                self.apply_committed_config(*candidate, false);
+                                if had_quick_pref {
+                                    // `self.config` already held the quick preference in memory before
+                                    // commit, so check against `last_synced_state` (prev = None) (P1-2).
+                                    let committed = self.config.clone();
+                                    self.maybe_schedule_auto_upload(&committed, None);
+                                }
                                 self.config_save_state = ConfigSaveState::Saved;
                                 self.saved_clear_at = Some(self.clock_now + 1.4);
                                 self.settings_notice = None;
                             }
                             Err(e) => {
                                 let disk_error = e.to_string();
+                                let rollback_tx_id = self.alloc_config_tx_id();
                                 // Initiate confirmed backend rollback to still-committed `self.config`.
                                 self.pending_config_op = Some(PendingConfigOp::Rollback {
+                                    tx_id: rollback_tx_id,
                                     disk_error: disk_error.clone(),
+                                    webdav_pull_target_fp: None,
+                                    is_conflict: false,
                                 });
                                 self.config_save_state = ConfigSaveState::Applying;
                                 if self.send_backend_cmd_to(
-                                    BackendCommand::UpdateConfig(Box::new(self.config.clone())),
+                                    BackendCommand::UpdateConfigWithTx {
+                                        tx_id: rollback_tx_id,
+                                        config: Box::new(self.config.clone()),
+                                    },
                                     NoticeTarget::Settings,
                                 ) {
                                     self.settings_notice = Some(format!(
@@ -4228,14 +5062,180 @@ impl SlexAppState {
                             }
                         }
                     }
-                    PendingConfigOp::Rollback { disk_error } => {
+                    PendingConfigOp::WebDavPull {
+                        candidate,
+                        synced_hash,
+                        target,
+                        target_fp,
+                        is_startup,
+                        pull_snapshot,
+                        ..
+                    } => {
+                        let target_still_matches =
+                            self.webdav_enabled && self.current_webdav_fingerprint() == target_fp;
+                        // Re-check for local edits OR WebDAV target/enable changes during Applying (P0-01, P1-5).
+                        let current_candidate = self.build_candidate_config();
+                        let local_changed_during_apply = !target_still_matches
+                            || pull_snapshot.as_ref().is_some_and(|snap| {
+                                let cur_cand_hash = syncable_config_hash(&current_candidate).ok();
+                                cur_cand_hash != snap.base_candidate_hash
+                                    || self.draft_revision != snap.base_draft_revision
+                                    || self.auto_save_due_at.is_some()
+                                    || self.auto_save_pending_after_apply
+                            });
+                        if local_changed_during_apply {
+                            let rollback_tx_id = self.alloc_config_tx_id();
+                            let reason = if target_still_matches {
+                                "拉取应用期间检测到本地配置已修改，已保留本地草稿并回滚"
+                            } else {
+                                "拉取应用期间同步目标已变更或关闭，已取消应用并回滚"
+                            }
+                            .to_string();
+                            self.pending_config_op = Some(PendingConfigOp::Rollback {
+                                tx_id: rollback_tx_id,
+                                disk_error: reason.clone(),
+                                webdav_pull_target_fp: Some(target_fp),
+                                is_conflict: true,
+                            });
+                            self.config_save_state = ConfigSaveState::Applying;
+                            if self.send_backend_cmd_to(
+                                BackendCommand::UpdateConfigWithTx {
+                                    tx_id: rollback_tx_id,
+                                    config: Box::new(self.config.clone()),
+                                },
+                                NoticeTarget::Settings,
+                            ) {
+                                if target_still_matches {
+                                    self.webdav_status_is_error = true;
+                                    self.webdav_status_text = Some(reason);
+                                }
+                            } else {
+                                self.pending_config_op = None;
+                                self.config_save_state = ConfigSaveState::Failed;
+                                self.mark_config_rollback_failed();
+                                self.clear_active_webdav_op();
+                                if target_still_matches {
+                                    self.webdav_status_is_error = true;
+                                    self.webdav_status_text = Some("拉取冲突且后端回滚发送失败".into());
+                                }
+                            }
+                            return true;
+                        }
+
+                        match ConfigStore::save_atomic(&self.config_path, &candidate) {
+                            Ok(()) => {
+                                self.quick_pref_disk_dirty = false;
+                                self.apply_committed_config(*candidate, true);
+                                self.config_save_state = ConfigSaveState::Saved;
+                                self.saved_clear_at = Some(self.clock_now + 1.4);
+                                self.settings_notice = None;
+                                self.clear_active_webdav_op();
+                                // Only attribute synced state & status to current target if unchanged (P2-03).
+                                if target_still_matches && self.webdav_enabled {
+                                    self.clear_webdav_target_conflicted(&target);
+                                    self.last_synced_state = Some((target, synced_hash));
+                                    self.webdav_status_is_error = false;
+                                    self.webdav_status_text = Some(if is_startup {
+                                        "启动时已从 WebDAV 拉取并应用最新配置".into()
+                                    } else {
+                                        "已从 WebDAV 拉取并应用配置".into()
+                                    });
+                                } else {
+                                    self.last_synced_state = None;
+                                    self.webdav_status_is_error = false;
+                                    self.webdav_status_text = None;
+                                }
+                                self.drain_pending_auto_upload();
+                            }
+                            Err(e) => {
+                                let disk_error = e.to_string();
+                                let rollback_tx_id = self.alloc_config_tx_id();
+                                self.pending_config_op = Some(PendingConfigOp::Rollback {
+                                    tx_id: rollback_tx_id,
+                                    disk_error: disk_error.clone(),
+                                    webdav_pull_target_fp: Some(target_fp),
+                                    is_conflict: false,
+                                });
+                                self.config_save_state = ConfigSaveState::Applying;
+                                if self.send_backend_cmd_to(
+                                    BackendCommand::UpdateConfigWithTx {
+                                        tx_id: rollback_tx_id,
+                                        config: Box::new(self.config.clone()),
+                                    },
+                                    NoticeTarget::Settings,
+                                ) {
+                                    if target_still_matches {
+                                        self.webdav_status_is_error = true;
+                                        self.webdav_status_text = Some(format!(
+                                            "拉取配置写入磁盘失败，正在回滚：{disk_error}"
+                                        ));
+                                    }
+                                    self.settings_notice = Some(format!(
+                                        "写入磁盘失败，正在回滚运行时配置：{disk_error}"
+                                    ));
+                                } else {
+                                    self.pending_config_op = None;
+                                    self.config_save_state = ConfigSaveState::Failed;
+                                    self.mark_config_rollback_failed();
+                                    self.clear_active_webdav_op();
+                                    if target_still_matches {
+                                        self.webdav_status_is_error = true;
+                                        self.webdav_status_text = Some(format!(
+                                            "拉取配置写入磁盘失败且回滚发送失败：{disk_error}"
+                                        ));
+                                    }
+                                    self.settings_notice = Some(format!(
+                                        "写入磁盘失败且回滚命令发送失败：{disk_error}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    PendingConfigOp::Rollback {
+                        disk_error,
+                        webdav_pull_target_fp,
+                        is_conflict,
+                        ..
+                    } => {
                         self.config_rollback_failed = false;
-                        if self.build_candidate_config() == self.config {
+                        let target_still_matches = webdav_pull_target_fp
+                            .as_ref()
+                            .is_some_and(|orig_fp| self.current_webdav_fingerprint() == *orig_fp);
+                        if webdav_pull_target_fp.is_some() {
+                            self.clear_active_webdav_op();
+                            if target_still_matches {
+                                self.webdav_status_is_error = true;
+                                self.webdav_status_text = Some(if is_conflict {
+                                    disk_error.clone()
+                                } else {
+                                    format!("拉取配置未应用，已回滚至原配置：{disk_error}")
+                                });
+                            } else {
+                                self.webdav_status_is_error = false;
+                                self.webdav_status_text = None;
+                            }
+                        }
+                        // Persist any quick-preference update made while Applying/Rollback was in flight.
+                        // Whenever a WebDAV pull rolled back (conflict OR disk-write failure), record
+                        // that target as conflicted even if password/enabled changed during Applying (P1-3).
+                        if let Some(orig_fp) = webdav_pull_target_fp {
+                            self.mark_webdav_target_conflicted(orig_fp.1);
+                            self.pending_auto_upload_config = None;
+                            self.flush_quick_pref_disk_dirty(false);
+                        } else {
+                            self.flush_quick_pref_disk_dirty(true);
+                            self.drain_pending_auto_upload();
+                        }
+                        if is_conflict || self.build_candidate_config() == self.config {
                             self.config_save_state = ConfigSaveState::Idle;
                             self.settings_notice = None;
                             self.last_failed_candidate = None;
                             self.auto_save_pending_after_apply = false;
-                            self.auto_save_due_at = None;
+                            if self.build_candidate_config() == self.config {
+                                self.auto_save_due_at = None;
+                            } else if self.auto_save_due_at.is_none() {
+                                self.auto_save_due_at = Some(self.clock_now + 0.10);
+                            }
                         } else {
                             self.config_save_state = ConfigSaveState::Failed;
                             self.settings_notice = Some(format!(
@@ -4254,13 +5254,50 @@ impl SlexAppState {
                 }
                 true
             }
-            BackendEvent::ConfigUpdateFailed { error } => {
+            BackendEvent::ConfigUpdateFailed { tx_id, error } => {
+                let Some(pending) = &self.pending_config_op else {
+                    return false;
+                };
+                if tx_id != pending.tx_id() {
+                    return false;
+                }
                 let op = self.pending_config_op.take();
                 let is_rollback = matches!(op, Some(PendingConfigOp::Rollback { .. }));
+                let webdav_orig_fp = match &op {
+                    Some(PendingConfigOp::WebDavPull { target_fp, .. }) => Some(target_fp.clone()),
+                    Some(PendingConfigOp::Rollback {
+                        webdav_pull_target_fp,
+                        ..
+                    }) => webdav_pull_target_fp.clone(),
+                    _ => None,
+                };
+                let is_webdav_pull = webdav_orig_fp.is_some();
+                let target_still_matches = webdav_orig_fp
+                    .as_ref()
+                    .is_some_and(|orig_fp| self.current_webdav_fingerprint() == *orig_fp);
+                if let Some(orig_fp) = webdav_orig_fp {
+                    self.clear_active_webdav_op();
+                    self.mark_webdav_target_conflicted(orig_fp.1);
+                    // Only show error under the same target/credentials.
+                    if target_still_matches {
+                        self.webdav_status_is_error = true;
+                        self.webdav_status_text = Some(if is_rollback {
+                            "拉取配置回滚失败，请检查本地配置状态".into()
+                        } else {
+                            "远端配置后端校验失败，未覆盖本地".into()
+                        });
+                    } else {
+                        self.webdav_status_is_error = false;
+                        self.webdav_status_text = None;
+                    }
+                }
                 if !is_rollback
+                    && !is_webdav_pull
                     && !self.config_rollback_failed
                     && self.build_candidate_config() == self.config
                 {
+                    // Persist any quick-preference made during the failed Save before returning (P1-3).
+                    self.flush_quick_pref_disk_dirty(true);
                     // User already reverted the draft back to the active config while the failed
                     // save was in flight: recover cleanly to Idle instead of leaving stale errors.
                     self.config_save_state = ConfigSaveState::Idle;
@@ -4269,15 +5306,32 @@ impl SlexAppState {
                     self.auto_save_pending_after_apply = false;
                     return true;
                 }
+                if is_webdav_pull && !is_rollback {
+                    // Pulled config was rejected by backend; local drafts & disk remain untouched,
+                    // and do NOT auto-upload over an unverified remote (P1-1, P1-4).
+                    self.pending_auto_upload_config = None;
+                    self.flush_quick_pref_disk_dirty(false);
+                    self.config_save_state = ConfigSaveState::Idle;
+                    self.settings_notice = Some("远端配置后端校验失败，未覆盖本地".into());
+                    return true;
+                }
+                // Persist any quick-preference made during a failed Save/Rollback; never auto-upload
+                // after a failed WebDAV pull rollback (P1-2, P1-3).
+                if is_webdav_pull {
+                    self.pending_auto_upload_config = None;
+                    self.flush_quick_pref_disk_dirty(false);
+                } else {
+                    self.flush_quick_pref_disk_dirty(true);
+                }
                 self.config_save_state = ConfigSaveState::Failed;
                 if is_rollback {
                     self.mark_config_rollback_failed();
                 }
-                if let Some(PendingConfigOp::Save(failed_cfg)) = &op {
-                    self.last_failed_candidate = Some((**failed_cfg).clone());
+                if let Some(PendingConfigOp::Save { candidate, .. }) = &op {
+                    self.last_failed_candidate = Some((**candidate).clone());
                 }
                 self.settings_notice = match op {
-                    Some(PendingConfigOp::Rollback { disk_error }) => Some(format!(
+                    Some(PendingConfigOp::Rollback { disk_error, .. }) => Some(format!(
                         "写入磁盘失败（{disk_error}），且后端回滚失败：{error}"
                     )),
                     _ => Some(format!("后端配置应用失败，未覆盖磁盘：{error}")),
@@ -4321,6 +5375,196 @@ impl SlexAppState {
                         self.cache_stats_error = Some(error.clone());
                         self.settings_notice = Some(format!("清空缓存失败：{error}"));
                     }
+                }
+                true
+            }
+            BackendEvent::WebDavTestSucceeded {
+                request_id,
+                message,
+            } => {
+                let matches_active = request_id != 0
+                    && self.active_webdav_request.as_ref().is_some_and(|req| {
+                        req.request_id == request_id && req.kind == WebDavBusyKind::Testing
+                    });
+                if !matches_active {
+                    return false;
+                }
+                self.clear_active_webdav_op();
+                self.webdav_status_is_error = false;
+                self.webdav_status_text = Some(message);
+                self.drain_pending_auto_upload();
+                true
+            }
+            BackendEvent::WebDavUploadSucceeded {
+                request_id,
+                is_auto,
+                synced_hash,
+                bytes,
+            } => {
+                let Some(active) = self.active_webdav_request.as_ref() else {
+                    return false;
+                };
+                if request_id == 0
+                    || active.request_id != request_id
+                    || active.kind != WebDavBusyKind::Uploading
+                {
+                    return false;
+                }
+                let target = active.target.clone();
+                self.clear_active_webdav_op();
+                self.clear_webdav_target_conflicted(&target);
+                self.webdav_status_is_error = false;
+                self.last_synced_state = Some((target, synced_hash));
+                let size_text = format_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
+                self.webdav_status_text = Some(if is_auto {
+                    format!("已自动上传配置至 WebDAV（{size_text}）")
+                } else {
+                    format!("配置已上传至 WebDAV（{size_text}）")
+                });
+                // Drain any config committed while this upload was in flight (without re-uploading
+                // stale pre-upload `self.config` over an unsaved manual draft) (P1-1).
+                self.drain_pending_auto_upload();
+                true
+            }
+            BackendEvent::WebDavDownloadSucceeded {
+                request_id,
+                is_startup,
+                remote_toml,
+                synced_hash,
+            } => {
+                let Some(active) = self.active_webdav_request.as_ref() else {
+                    return false;
+                };
+                if request_id == 0
+                    || active.request_id != request_id
+                    || active.kind != WebDavBusyKind::Downloading
+                {
+                    return false;
+                }
+                let Some(req) = self.active_webdav_request.take() else {
+                    return false;
+                };
+                let current_candidate = self.build_candidate_config();
+                let current_target = WebDavTargetIdentity::from_config(&current_candidate.webdav);
+                if !self.webdav_enabled || current_target != req.target {
+                    self.clear_active_webdav_op();
+                    return false;
+                }
+
+                // Conflict guard (P0-01): never silently clobber local edits made while pull was in flight.
+                if let Some(snap) = &req.pull_snapshot {
+                    let cur_committed_hash = syncable_config_hash(&self.config).ok();
+                    let cur_candidate_hash = syncable_config_hash(&current_candidate).ok();
+                    let local_changed = cur_committed_hash != snap.base_committed_hash
+                        || cur_candidate_hash != snap.base_candidate_hash
+                        || self.draft_revision != snap.base_draft_revision
+                        || self.auto_save_due_at.is_some()
+                        || self.pending_config_op.is_some();
+                    if local_changed {
+                        self.clear_active_webdav_op();
+                        // Pause auto-upload for this target until user explicitly resolves.
+                        self.mark_webdav_target_conflicted(req.target);
+                        self.pending_auto_upload_config = None;
+                        self.webdav_status_is_error = true;
+                        self.webdav_status_text = Some(
+                            "拉取期间检测到本地配置已修改，已取消自动覆盖；请保存后手动拉取或上传"
+                                .into(),
+                        );
+                        if !is_startup {
+                            self.settings_notice = self.webdav_status_text.clone();
+                        }
+                        return true;
+                    }
+                }
+
+                match parse_and_merge_pulled_toml(&self.config, &remote_toml) {
+                    Ok(merged) => {
+                        let local_hash = syncable_config_hash(&self.config).ok();
+                        let merged_hash = syncable_config_hash(&merged).ok();
+                        if is_startup && local_hash.is_some() && local_hash == merged_hash {
+                            self.clear_active_webdav_op();
+                            self.clear_webdav_target_conflicted(&req.target);
+                            self.webdav_status_is_error = false;
+                            self.last_synced_state = Some((req.target, synced_hash));
+                            self.webdav_status_text = Some("启动检查完成，本地配置已是最新".into());
+                            self.drain_pending_auto_upload();
+                        } else {
+                            self.apply_pulled_webdav_config(
+                                merged,
+                                synced_hash,
+                                req.target,
+                                is_startup,
+                                req.pull_snapshot,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.clear_active_webdav_op();
+                        // Never auto-upload over an unverified/failed remote pull.
+                        self.mark_webdav_target_conflicted(req.target);
+                        self.pending_auto_upload_config = None;
+                        self.webdav_status_is_error = true;
+                        self.webdav_status_text = Some(format!("应用远端配置失败：{err}"));
+                        if !is_startup {
+                            self.settings_notice = Some(format!("拉取 WebDAV 配置失败：{err}"));
+                        }
+                    }
+                }
+                true
+            }
+            BackendEvent::WebDavOpFailed {
+                op,
+                request_id,
+                is_auto,
+                error,
+            } => {
+                let Some(active) = self.active_webdav_request.as_ref() else {
+                    return false;
+                };
+                if request_id == 0 || active.request_id != request_id {
+                    return false;
+                }
+                let failed_target = active.target.clone();
+                self.clear_active_webdav_op();
+                // A failed/timed-out upload may still have been committed server-side; clear
+                // last_synced_state so a queued A in A->B(fail)->A is never falsely skipped (P1-4).
+                if op == WebDavOpKind::Upload {
+                    self.last_synced_state = None;
+                }
+                self.webdav_status_is_error = true;
+                let prefix = match op {
+                    WebDavOpKind::TestConnection => "连接测试失败",
+                    WebDavOpKind::Upload => {
+                        if is_auto {
+                            "自动上传失败"
+                        } else {
+                            "上传失败"
+                        }
+                    }
+                    WebDavOpKind::Download => {
+                        if is_auto {
+                            "启动拉取失败"
+                        } else {
+                            "拉取失败"
+                        }
+                    }
+                };
+                self.webdav_status_text = Some(format!("{prefix}：{error}"));
+                if !is_auto {
+                    self.settings_notice = Some(format!("WebDAV {prefix}：{error}"));
+                }
+                if op == WebDavOpKind::Download {
+                    if error.contains("尚未找到配置文件") {
+                        // Remote config does not exist yet (404): clear stale hash and drain queued upload (P1-3, P2-5).
+                        self.last_synced_state = None;
+                        self.drain_pending_auto_upload();
+                    } else {
+                        // Pause auto-upload over a remote that failed for network/auth/parse reasons.
+                        self.mark_webdav_target_conflicted(failed_target);
+                        self.pending_auto_upload_config = None;
+                    }
+                } else {
+                    self.drain_pending_auto_upload();
                 }
                 true
             }
@@ -4459,6 +5703,39 @@ impl SlexAppState {
         // and TextEdit fields without requiring a manual "Save" click.
         if !self.is_demo_scene && self.config_load_error.is_none() {
             let candidate = self.build_candidate_config();
+            let cur_webdav_fp = (
+                candidate.webdav.enabled,
+                WebDavTargetIdentity::from_config(&candidate.webdav),
+                candidate.webdav.password.clone(),
+            );
+            if cur_webdav_fp != self.last_observed_webdav_fingerprint {
+                self.invalidate_webdav_on_target_change(cur_webdav_fp);
+                dirty = true;
+            }
+            if !self.webdav_auto_upload && self.last_observed_webdav_auto_upload {
+                self.pending_auto_upload_config = None;
+                let active_is_auto_upload = self.active_webdav_request.as_ref().is_some_and(|r| {
+                    r.kind == WebDavBusyKind::Uploading && r.is_auto
+                });
+                if active_is_auto_upload {
+                    // Clear UI busy state so cancelling a queued backend auto-upload never strands the UI (P1-1).
+                    self.clear_active_webdav_op();
+                    self.webdav_status_text = None;
+                    self.webdav_status_is_error = false;
+                    if self.backend.is_some() {
+                        let _ = self.send_backend_cmd_to(
+                            BackendCommand::CancelWebDav,
+                            NoticeTarget::Settings,
+                        );
+                    }
+                } else if self.backend.is_some() {
+                    let _ = self.send_backend_cmd_to(
+                        BackendCommand::CancelPendingWebDavAutoUpload,
+                        NoticeTarget::Settings,
+                    );
+                }
+            }
+            self.last_observed_webdav_auto_upload = self.webdav_auto_upload;
             if candidate != self.last_observed_candidate {
                 self.last_observed_candidate = candidate.clone();
                 self.draft_revision = self.draft_revision.wrapping_add(1);

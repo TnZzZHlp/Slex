@@ -163,11 +163,13 @@ impl BackendHandle {
 
                             () = worker_shutdown.cancelled() => {
                                 scheduler.cancel_current();
+                                scheduler.cancel_webdav_for_shutdown();
                                 break;
                             }
                             maybe_cmd = cmd_rx.recv() => {
                                 let Some(cmd) = maybe_cmd else {
                                     scheduler.cancel_current();
+                                    scheduler.cancel_webdav_for_shutdown();
                                     break;
                                 };
                                 match cmd {
@@ -226,10 +228,47 @@ impl BackendHandle {
                                         scheduler.query_cache_stats();
                                     }
                                     BackendCommand::UpdateConfig(new_cfg) => {
-                                        scheduler.update_config(*new_cfg);
+                                        scheduler.update_config(0, *new_cfg);
+                                    }
+                                    BackendCommand::UpdateConfigWithTx { tx_id, config } => {
+                                        scheduler.update_config(tx_id, *config);
+                                    }
+                                    BackendCommand::WebDavTestConnection {
+                                        request_id,
+                                        webdav,
+                                        network,
+                                    } => {
+                                        scheduler.start_webdav_test(request_id, *webdav, network);
+                                    }
+                                    BackendCommand::WebDavUpload {
+                                        request_id,
+                                        config,
+                                        is_auto,
+                                    } => {
+                                        scheduler.start_webdav_upload(request_id, *config, is_auto);
+                                    }
+                                    BackendCommand::WebDavDownload {
+                                        request_id,
+                                        webdav,
+                                        network,
+                                        is_startup,
+                                    } => {
+                                        scheduler.start_webdav_download(
+                                            request_id,
+                                            *webdav,
+                                            network,
+                                            is_startup,
+                                        );
+                                    }
+                                    BackendCommand::CancelWebDav => {
+                                        scheduler.cancel_webdav();
+                                    }
+                                    BackendCommand::CancelPendingWebDavAutoUpload => {
+                                        scheduler.cancel_pending_webdav_auto_upload();
                                     }
                                     BackendCommand::Shutdown => {
                                         scheduler.cancel_current();
+                                        scheduler.cancel_webdav_for_shutdown();
                                         break;
                                     }
                                 }
