@@ -982,6 +982,11 @@ pub struct SlexAppState {
     pub saved_clear_at: Option<f64>,
     pub general_source_lang: Language,
     pub general_target_lang: Language,
+    pub launch_at_login: bool,
+    pub launch_at_login_supported: bool,
+    pub autostart_in_flight: bool,
+    pub autostart_pending_refresh: bool,
+    pub autostart_notice_text: Option<String>,
     pub auto_copy_result: bool,
     pub auto_hide_on_blur: bool,
     pub proxy_mode_idx: usize,
@@ -1162,6 +1167,11 @@ impl SlexAppState {
         let default_window_pinned = config.ui.default_pinned;
         let auto_copy_result = config.ui.auto_copy_result;
         let auto_hide_on_blur = config.ui.auto_hide_on_blur;
+        let launch_at_login_supported = platform.autostart.is_supported();
+        // Keep construction non-blocking; `init_desktop_shell_once` and Settings opening/focusing
+        // asynchronously query the live OS state off the UI thread.
+        let launch_at_login = false;
+        let initial_autostart_notice = None;
 
         let hk_input_edit = TextEdit::new(&config.hotkeys.translate_input);
         let hk_selection_edit = TextEdit::new(&config.hotkeys.translate_selection);
@@ -1255,6 +1265,11 @@ impl SlexAppState {
             saved_clear_at: None,
             general_source_lang,
             general_target_lang,
+            launch_at_login,
+            launch_at_login_supported,
+            autostart_in_flight: false,
+            autostart_pending_refresh: false,
+            autostart_notice_text: initial_autostart_notice.clone(),
             auto_copy_result,
             auto_hide_on_blur,
             proxy_mode_idx,
@@ -1330,7 +1345,7 @@ impl SlexAppState {
             global_notice,
             mini_notice: None,
             ocr_notice: None,
-            settings_notice: None,
+            settings_notice: initial_autostart_notice,
             clock_now: 0.0,
         };
         st.last_observed_candidate = st.build_candidate_config();
@@ -1340,6 +1355,9 @@ impl SlexAppState {
     /// Populates Stitch design-system fixture data strictly for headless visual `--scene` snapshots.
     pub fn load_stitch_demo_fixture(&mut self) {
         self.is_demo_scene = true;
+        self.launch_at_login = false;
+        self.launch_at_login_supported = true;
+        self.autostart_notice_text = None;
         self.global_notice = None;
         self.mini_notice = None;
         self.ocr_notice = None;
@@ -1469,6 +1487,7 @@ impl SlexAppState {
         self.shortcut_errors =
             shell::sync_runtime_hotkeys(&app, &mut self.registered_hotkeys, &self.config.hotkeys);
         self.recompute_global_recovery_entry();
+        self.refresh_launch_at_login();
     }
 
     pub fn shutdown_desktop_shell(&mut self) {
@@ -1479,6 +1498,163 @@ impl SlexAppState {
         self.tray = None;
         self.tray_host_shown = None;
         self.has_global_recovery_entry = false;
+    }
+
+    fn set_autostart_notice(&mut self, msg: String) {
+        self.autostart_notice_text = Some(msg.clone());
+        self.settings_notice = Some(msg);
+    }
+
+    fn clear_autostart_notice(&mut self) {
+        if self.autostart_notice_text.is_some()
+            && self.settings_notice == self.autostart_notice_text
+        {
+            self.settings_notice = None;
+        }
+        self.autostart_notice_text = None;
+    }
+
+    fn apply_autostart_refresh_result(&mut self, res: slex_platform::PlatformResult<bool>) {
+        match res {
+            Ok(enabled) => {
+                self.launch_at_login = enabled;
+                self.clear_autostart_notice();
+            }
+            Err(e) => {
+                tracing::warn!("failed to refresh OS auto-start state: {e}");
+                self.set_autostart_notice(format!("读取开机自启状态失败：{e}"));
+            }
+        }
+    }
+
+    fn apply_autostart_toggle_result(
+        &mut self,
+        target: bool,
+        res: Result<slex_platform::PlatformResult<bool>, (slex_platform::PlatformError, Option<bool>)>,
+    ) {
+        match res {
+            Ok(Ok(actual)) if actual == target => {
+                self.launch_at_login = actual;
+                self.clear_autostart_notice();
+            }
+            Ok(Ok(actual)) => {
+                self.launch_at_login = actual;
+                self.set_autostart_notice(
+                    "开机自启状态未生效，请检查系统启动项权限或任务管理器设置".into(),
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(target, "failed to verify OS auto-start after write: {e}");
+                self.set_autostart_notice(format!("已写入开机自启，但状态复核失败：{e}"));
+            }
+            Err((e, actual)) => {
+                tracing::warn!(target, "failed to update OS auto-start: {e}");
+                if let Some(a) = actual {
+                    self.launch_at_login = a;
+                }
+                self.set_autostart_notice(format!("设置开机自启失败：{e}"));
+            }
+        }
+    }
+
+    /// Synchronizes `launch_at_login` from live OS state (e.g. Task Manager or `LaunchAgents`).
+    ///
+    /// Offloads OS I/O onto a background worker thread when `app_handle` is active so the UI
+    /// thread never blocks on registry locks or `launchctl`, coalescing overlapping refreshes.
+    pub fn refresh_launch_at_login(&mut self) {
+        if self.is_demo_scene {
+            return;
+        }
+        self.launch_at_login_supported = self.platform.autostart.is_supported();
+        if !self.launch_at_login_supported {
+            self.launch_at_login = false;
+            return;
+        }
+        let Some(app_handle) = self.app_handle.clone() else {
+            let res = self.platform.autostart.is_enabled();
+            self.apply_autostart_refresh_result(res);
+            return;
+        };
+        if self.autostart_in_flight {
+            self.autostart_pending_refresh = true;
+            return;
+        }
+        self.autostart_in_flight = true;
+        let autostart = std::sync::Arc::clone(&self.platform.autostart);
+        let spawn_res = std::thread::Builder::new()
+            .name("slex-autostart-refresh".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    autostart.is_enabled()
+                }));
+                app_handle.update(move |st, _| {
+                    st.autostart_in_flight = false;
+                    match res {
+                        Ok(r) => st.apply_autostart_refresh_result(r),
+                        Err(_) => st.set_autostart_notice("读取开机自启状态发生内部异常".into()),
+                    }
+                    if st.autostart_pending_refresh {
+                        st.autostart_pending_refresh = false;
+                        st.refresh_launch_at_login();
+                    }
+                });
+            });
+        if let Err(e) = spawn_res {
+            self.autostart_in_flight = false;
+            self.set_autostart_notice(format!("读取开机自启状态线程启动失败：{e}"));
+        }
+    }
+
+    /// Toggles OS-native launch-at-login off the UI thread without touching `config.toml`.
+    pub fn toggle_launch_at_login(&mut self) {
+        if self.is_demo_scene {
+            self.launch_at_login = !self.launch_at_login;
+            return;
+        }
+        if !self.launch_at_login_supported {
+            self.set_autostart_notice("当前平台暂不支持开机自启".into());
+            return;
+        }
+        if self.autostart_in_flight {
+            self.set_autostart_notice("正在同步开机自启状态，请稍候再试".into());
+            return;
+        }
+        let target = !self.launch_at_login;
+        let Some(app_handle) = self.app_handle.clone() else {
+            let res = match self.platform.autostart.set_enabled(target) {
+                Ok(()) => Ok(self.platform.autostart.is_enabled()),
+                Err(e) => Err((e, self.platform.autostart.is_enabled().ok())),
+            };
+            self.apply_autostart_toggle_result(target, res);
+            return;
+        };
+        self.autostart_in_flight = true;
+        let autostart = std::sync::Arc::clone(&self.platform.autostart);
+        let spawn_res = std::thread::Builder::new()
+            .name("slex-autostart-toggle".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match autostart.set_enabled(target) {
+                        Ok(()) => Ok(autostart.is_enabled()),
+                        Err(e) => Err((e, autostart.is_enabled().ok())),
+                    }
+                }));
+                app_handle.update(move |st, _| {
+                    st.autostart_in_flight = false;
+                    match res {
+                        Ok(r) => st.apply_autostart_toggle_result(target, r),
+                        Err(_) => st.set_autostart_notice("设置开机自启发生内部异常".into()),
+                    }
+                    if st.autostart_pending_refresh {
+                        st.autostart_pending_refresh = false;
+                        st.refresh_launch_at_login();
+                    }
+                });
+            });
+        if let Err(e) = spawn_res {
+            self.autostart_in_flight = false;
+            self.set_autostart_notice(format!("设置开机自启线程启动失败：{e}"));
+        }
     }
 
     pub fn init_updater(&mut self, waker: Waker) {

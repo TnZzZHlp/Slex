@@ -2,8 +2,8 @@ use slex_core::{ImageData, OcrResult};
 
 use crate::error::{PlatformError, PlatformResult};
 use crate::traits::{
-    ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices, ScreenCapture,
-    ScreenFrame,
+    AutoStart, ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices,
+    ScreenCapture, ScreenFrame,
 };
 use std::sync::Arc;
 
@@ -58,12 +58,72 @@ impl FullscreenDetector for StubPlatform {
     }
 }
 
+impl AutoStart for StubPlatform {
+    fn is_supported(&self) -> bool {
+        false
+    }
+
+    fn is_enabled(&self) -> PlatformResult<bool> {
+        Ok(false)
+    }
+
+    fn set_enabled(&self, _enabled: bool) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported("auto-start"))
+    }
+}
+
 pub fn stub_services() -> PlatformServices {
     let stub = Arc::new(StubPlatform);
     PlatformServices {
         capture: Arc::clone(&stub) as Arc<dyn ScreenCapture>,
         ocr: Arc::clone(&stub) as Arc<dyn NativeOcr>,
         clipboard: Arc::clone(&stub) as Arc<dyn ClipboardAndSelection>,
-        fullscreen: stub as Arc<dyn FullscreenDetector>,
+        fullscreen: Arc::clone(&stub) as Arc<dyn FullscreenDetector>,
+        autostart: stub as Arc<dyn AutoStart>,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MockPlatform;
+
+    #[test]
+    fn stub_autostart_reports_unsupported() {
+        let services = stub_services();
+        assert!(!services.autostart.is_supported());
+        assert!(!services.autostart.is_enabled().unwrap());
+        assert!(matches!(
+            services.autostart.set_enabled(true),
+            Err(PlatformError::Unsupported("auto-start"))
+        ));
+    }
+
+    #[test]
+    fn mock_autostart_tracks_state_and_errors() {
+        let mock = MockPlatform::new();
+        let services = mock.clone().into_services();
+        assert!(services.autostart.is_supported());
+        assert!(!services.autostart.is_enabled().unwrap());
+
+        services.autostart.set_enabled(true).unwrap();
+        assert!(services.autostart.is_enabled().unwrap());
+        assert!(mock.autostart_enabled());
+
+        mock.set_autostart_error(Some("boom".into()));
+        assert!(matches!(
+            services.autostart.set_enabled(false),
+            Err(PlatformError::AutoStartFailed(_))
+        ));
+        assert!(services.autostart.is_enabled().unwrap());
+
+        mock.set_autostart_error(None);
+        mock.set_autostart_supported(false);
+        assert!(!services.autostart.is_supported());
+        assert!(!services.autostart.is_enabled().unwrap());
+        assert!(matches!(
+            services.autostart.set_enabled(true),
+            Err(PlatformError::Unsupported("auto-start"))
+        ));
     }
 }

@@ -1,3 +1,4 @@
+mod autostart_helpers;
 pub mod error;
 pub mod mock;
 pub mod stub;
@@ -10,11 +11,14 @@ mod macos;
 #[allow(unsafe_code)]
 mod windows;
 
+#[cfg(target_os = "windows")]
+pub use windows::disable_autostart_for_exe;
+
 pub use error::{PlatformError, PlatformResult};
 pub use mock::MockPlatform;
 pub use traits::{
-    ClipboardAndSelection, FullscreenDetector, NativeOcr, NativeOcrAdapter, PlatformServices,
-    ScreenCapture, ScreenFrame,
+    AutoStart, ClipboardAndSelection, FullscreenDetector, NativeOcr, NativeOcrAdapter,
+    PlatformServices, ScreenCapture, ScreenFrame,
 };
 
 /// Returns the native `PlatformServices` for the current operating system,

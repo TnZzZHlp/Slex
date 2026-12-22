@@ -78,6 +78,7 @@ pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &
                 st.settings_tab = item;
                 if item == SettingsTab::General {
                     st.request_cache_stats();
+                    st.refresh_launch_at_login();
                 }
                 if st.is_demo_scene {
                     st.screen = ActiveScreen::Settings(item);
@@ -369,36 +370,51 @@ fn view_general_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         t,
     );
 
-    let interaction_group = settings_group(
-        "小窗与交互",
-        vec![
-            setting_row(
-                "翻译完成后自动复制译文",
-                Some("将默认首选来源的翻译结果写入系统剪贴板"),
-                toggle_switch(
-                    "set-auto-copy",
-                    "翻译完成后自动复制译文",
-                    s.auto_copy_result,
-                    t,
-                    |st| st.auto_copy_result = !st.auto_copy_result,
-                ),
+    let mut interaction_rows = Vec::with_capacity(3);
+    if s.launch_at_login_supported || s.is_demo_scene {
+        let autostart_subtitle = if s.autostart_in_flight {
+            "正在同步系统开机自启状态..."
+        } else {
+            "登录系统时自动在系统托盘后台静默启动 Slex"
+        };
+        interaction_rows.push(setting_row(
+            "开机自启",
+            Some(autostart_subtitle),
+            toggle_switch(
+                "set-launch-at-login",
+                "开机自启",
+                s.launch_at_login,
                 t,
+                SlexAppState::toggle_launch_at_login,
             ),
-            setting_row(
-                "失焦自动收起窗口",
-                Some("未开启置顶且存在托盘/热键恢复入口时，点击外部自动隐藏小窗"),
-                toggle_switch(
-                    "set-auto-hide",
-                    "失焦自动收起窗口",
-                    s.auto_hide_on_blur,
-                    t,
-                    |st| st.auto_hide_on_blur = !st.auto_hide_on_blur,
-                ),
-                t,
-            ),
-        ],
+            t,
+        ));
+    }
+    interaction_rows.push(setting_row(
+        "翻译完成后自动复制译文",
+        Some("将默认首选来源的翻译结果写入系统剪贴板"),
+        toggle_switch(
+            "set-auto-copy",
+            "翻译完成后自动复制译文",
+            s.auto_copy_result,
+            t,
+            |st| st.auto_copy_result = !st.auto_copy_result,
+        ),
         t,
-    );
+    ));
+    interaction_rows.push(setting_row(
+        "失焦自动收起窗口",
+        Some("未开启置顶且存在托盘/热键恢复入口时，点击外部自动隐藏小窗"),
+        toggle_switch(
+            "set-auto-hide",
+            "失焦自动收起窗口",
+            s.auto_hide_on_blur,
+            t,
+            |st| st.auto_hide_on_blur = !st.auto_hide_on_blur,
+        ),
+        t,
+    ));
+    let interaction_group = settings_group("小窗与交互", interaction_rows, t);
 
     let mut network_rows = vec![setting_row(
         "代理模式",

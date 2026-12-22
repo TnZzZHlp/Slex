@@ -22,6 +22,9 @@ pub enum PlatformError {
     #[error("selection capture failed: {0}")]
     SelectionFailed(String),
 
+    #[error("auto-start operation failed: {0}")]
+    AutoStartFailed(String),
+
     #[error(transparent)]
     Core(#[from] CoreError),
 }

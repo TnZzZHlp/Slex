@@ -287,6 +287,7 @@ pub fn open_settings_window(s: &mut SlexAppState, tab: SettingsTab, tx: &mut Tx)
     s.settings_dropdown = None;
     if tab == SettingsTab::General {
         s.request_cache_stats();
+        s.refresh_launch_at_login();
     }
 
     if let Some(handle) = &s.settings_window
@@ -703,6 +704,11 @@ pub fn build_settings_window_spec(
     .window_backdrop(platform_window_backdrop())
     .poll(crate::poll)
     .on_key(on_key_settings)
+    .on_focus(|s, focused, _| {
+        if focused && s.settings_tab == SettingsTab::General {
+            s.refresh_launch_at_login();
+        }
+    })
     .on_placement(on_placement_settings)
     .on_close(|s, _| {
         s.flush_pending_auto_save();

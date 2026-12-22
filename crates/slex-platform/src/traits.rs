@@ -61,6 +61,18 @@ pub trait FullscreenDetector: Send + Sync {
     fn is_foreground_fullscreen(&self) -> bool;
 }
 
+/// Capability 5: OS-native per-user auto-start on login.
+pub trait AutoStart: Send + Sync {
+    /// Returns `true` when the current platform supports managing auto-start.
+    fn is_supported(&self) -> bool;
+
+    /// Queries the live OS state to determine whether auto-start is currently enabled.
+    fn is_enabled(&self) -> PlatformResult<bool>;
+
+    /// Enables or disables per-user auto-start pointing to the current executable.
+    fn set_enabled(&self, enabled: bool) -> PlatformResult<()>;
+}
+
 /// Bridges a synchronous `NativeOcr` implementation into `slex_core::OcrEngine`
 /// by offloading recognition onto Tokio's blocking thread pool with bounded concurrency (1).
 pub struct NativeOcrAdapter {
@@ -135,6 +147,7 @@ pub struct PlatformServices {
     pub ocr: Arc<dyn NativeOcr>,
     pub clipboard: Arc<dyn ClipboardAndSelection>,
     pub fullscreen: Arc<dyn FullscreenDetector>,
+    pub autostart: Arc<dyn AutoStart>,
 }
 
 impl PlatformServices {

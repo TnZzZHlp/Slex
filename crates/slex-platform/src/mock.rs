@@ -2,12 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use slex_core::{ImageData, OcrBlock, OcrResult};
 
-use crate::error::PlatformResult;
+use crate::error::{PlatformError, PlatformResult};
 use crate::traits::{
-    ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices, ScreenCapture,
-    ScreenFrame,
+    AutoStart, ClipboardAndSelection, FullscreenDetector, NativeOcr, PlatformServices,
+    ScreenCapture, ScreenFrame,
 };
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default)]
 struct MockPlatformState {
     clipboard_text: Option<String>,
@@ -16,6 +17,12 @@ struct MockPlatformState {
     ocr_text: String,
     screen_frame: Option<ScreenFrame>,
     foreground_fullscreen: bool,
+    autostart_supported: bool,
+    autostart_enabled: bool,
+    autostart_error: Option<String>,
+    autostart_query_error: Option<String>,
+    autostart_query_error_once: Option<String>,
+    autostart_stale_after_write: bool,
 }
 
 /// Cross-platform in-memory mock implementation of all three OS capabilities.
@@ -46,6 +53,12 @@ impl MockPlatform {
                     scale_factor: 1.0,
                 }),
                 foreground_fullscreen: false,
+                autostart_supported: true,
+                autostart_enabled: false,
+                autostart_error: None,
+                autostart_query_error: None,
+                autostart_query_error_once: None,
+                autostart_stale_after_write: false,
             })),
         }
     }
@@ -95,13 +108,78 @@ impl MockPlatform {
         self.state.lock().unwrap().foreground_fullscreen = fullscreen;
     }
 
+    /// Sets whether mock auto-start is reported as supported.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_supported(&self, supported: bool) {
+        self.state.lock().unwrap().autostart_supported = supported;
+    }
+
+    /// Sets the mock auto-start enabled state (simulating external OS changes).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_enabled(&self, enabled: bool) {
+        self.state.lock().unwrap().autostart_enabled = enabled;
+    }
+
+    /// Reads the current mock auto-start enabled state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn autostart_enabled(&self) -> bool {
+        self.state.lock().unwrap().autostart_enabled
+    }
+
+    /// Configures an optional error returned by `AutoStart::set_enabled`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_error(&self, err: Option<String>) {
+        self.state.lock().unwrap().autostart_error = err;
+    }
+
+    /// Configures an optional error returned by `AutoStart::is_enabled`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_query_error(&self, err: Option<String>) {
+        self.state.lock().unwrap().autostart_query_error = err;
+    }
+
+    /// Configures a one-shot error returned by the next `AutoStart::is_enabled` call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_query_error_once(&self, err: Option<String>) {
+        self.state.lock().unwrap().autostart_query_error_once = err;
+    }
+
+    /// When `true`, `AutoStart::set_enabled` returns `Ok(())` without mutating stored state,
+    /// simulating an OS-level override (e.g. `StartupApproved`) that keeps the effective state unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mock state mutex is poisoned.
+    pub fn set_autostart_stale_after_write(&self, stale: bool) {
+        self.state.lock().unwrap().autostart_stale_after_write = stale;
+    }
+
     pub fn into_services(self) -> PlatformServices {
         let shared = Arc::new(self);
         PlatformServices {
             capture: Arc::clone(&shared) as Arc<dyn ScreenCapture>,
             ocr: Arc::clone(&shared) as Arc<dyn NativeOcr>,
             clipboard: Arc::clone(&shared) as Arc<dyn ClipboardAndSelection>,
-            fullscreen: shared as Arc<dyn FullscreenDetector>,
+            fullscreen: Arc::clone(&shared) as Arc<dyn FullscreenDetector>,
+            autostart: shared as Arc<dyn AutoStart>,
         }
     }
 }
@@ -168,5 +246,42 @@ impl ClipboardAndSelection for MockPlatform {
 impl FullscreenDetector for MockPlatform {
     fn is_foreground_fullscreen(&self) -> bool {
         self.state.lock().unwrap().foreground_fullscreen
+    }
+}
+
+impl AutoStart for MockPlatform {
+    fn is_supported(&self) -> bool {
+        self.state.lock().unwrap().autostart_supported
+    }
+
+    fn is_enabled(&self) -> PlatformResult<bool> {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.autostart_supported {
+            return Ok(false);
+        }
+        if let Some(err) = guard.autostart_query_error_once.take() {
+            return Err(PlatformError::AutoStartFailed(err));
+        }
+        if let Some(err) = &guard.autostart_query_error {
+            return Err(PlatformError::AutoStartFailed(err.clone()));
+        }
+        let enabled = guard.autostart_enabled;
+        drop(guard);
+        Ok(enabled)
+    }
+
+    fn set_enabled(&self, enabled: bool) -> PlatformResult<()> {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.autostart_supported {
+            return Err(PlatformError::Unsupported("auto-start"));
+        }
+        if let Some(err) = &guard.autostart_error {
+            return Err(PlatformError::AutoStartFailed(err.clone()));
+        }
+        if !guard.autostart_stale_after_write {
+            guard.autostart_enabled = enabled;
+        }
+        drop(guard);
+        Ok(())
     }
 }

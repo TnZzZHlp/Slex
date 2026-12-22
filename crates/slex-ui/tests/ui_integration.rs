@@ -3483,3 +3483,147 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
     st.delete_draft_ocr_engine(&tmp_ocr);
     assert!(st.settings_notice.is_none());
 }
+
+#[test]
+fn launch_at_login_toggles_immediately_handles_errors_and_refreshes_os_state() {
+    let (mut st, mock) = mock_platform_state("launch-at-login");
+    assert!(st.launch_at_login_supported);
+    assert!(!st.launch_at_login);
+    assert!(!mock.autostart_enabled());
+
+    // 1. Toggling on writes immediately to OS platform without scheduling config.toml auto-save.
+    st.toggle_launch_at_login();
+    assert!(st.launch_at_login);
+    assert!(mock.autostart_enabled());
+    assert!(st.settings_notice.is_none());
+    assert!(st.auto_save_due_at.is_none());
+
+    // 2. External OS change (e.g. Task Manager disable) is picked up by refresh_launch_at_login.
+    mock.set_autostart_enabled(false);
+    st.refresh_launch_at_login();
+    assert!(!st.launch_at_login);
+
+    // 3. Failing set_enabled keeps OS state, rolls back UI state, and shows notice.
+    mock.set_autostart_error(Some("access denied".into()));
+    st.toggle_launch_at_login();
+    assert!(!st.launch_at_login);
+    assert!(!mock.autostart_enabled());
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("设置开机自启失败") && n.contains("access denied")),
+        "unexpected notice: {:?}",
+        st.settings_notice
+    );
+
+    // 4. Subsequent success clears the previous auto-start error notice.
+    mock.set_autostart_error(None);
+    st.toggle_launch_at_login();
+    assert!(st.launch_at_login);
+    assert!(mock.autostart_enabled());
+    assert!(st.settings_notice.is_none());
+
+    // 5. Toggling off disables auto-start cleanly.
+    st.toggle_launch_at_login();
+    assert!(!st.launch_at_login);
+    assert!(!mock.autostart_enabled());
+
+    // 6. Write returning Ok(()) without changing effective OS state (e.g. StartupApproved lock)
+    // is caught by post-write verification and reported to the user.
+    mock.set_autostart_stale_after_write(true);
+    st.toggle_launch_at_login();
+    assert!(!st.launch_at_login);
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("未生效")),
+        "expected mismatch notice, got {:?}",
+        st.settings_notice
+    );
+    mock.set_autostart_stale_after_write(false);
+
+    // 7. Write succeeds, post-write verification query fails, then later refresh recovers and
+    // clears the stale verification notice without touching unrelated settings notices.
+    mock.set_autostart_query_error_once(Some("verify glitch".into()));
+    st.toggle_launch_at_login();
+    assert!(mock.autostart_enabled());
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("状态复核失败") && n.contains("verify glitch")),
+        "expected post-write verification failure notice, got {:?}",
+        st.settings_notice
+    );
+    st.refresh_launch_at_login();
+    assert!(st.launch_at_login);
+    assert!(st.settings_notice.is_none());
+
+    // Refresh must never clear an unrelated settings notice.
+    st.settings_notice = Some("unrelated config error".into());
+    st.refresh_launch_at_login();
+    assert_eq!(
+        st.settings_notice.as_deref(),
+        Some("unrelated config error")
+    );
+    st.settings_notice = None;
+
+    // 8. Refresh query failure surfaces a visible error and clears when query recovers.
+    mock.set_autostart_query_error(Some("registry locked".into()));
+    st.refresh_launch_at_login();
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("读取开机自启状态失败") && n.contains("registry locked"))
+    );
+    mock.set_autostart_query_error(None);
+    mock.set_autostart_enabled(false);
+    st.refresh_launch_at_login();
+    assert!(!st.launch_at_login);
+    assert!(st.settings_notice.is_none());
+
+    // 9. Initialization stays non-blocking; refresh surfaces query failure, and demo fixture resets deterministically.
+    let failing_mock = MockPlatform::new();
+    failing_mock.set_autostart_query_error(Some("init read error".into()));
+    let mut init_st = SlexAppState::from_config_and_platform(
+        temp_config_path("launch-at-login-init-err"),
+        failing_mock.into_services(),
+    );
+    assert!(!init_st.launch_at_login);
+    assert!(init_st.settings_notice.is_none());
+    init_st.refresh_launch_at_login();
+    assert!(!init_st.launch_at_login);
+    assert!(
+        init_st
+            .settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("读取开机自启状态失败") && n.contains("init read error"))
+    );
+    init_st.launch_at_login = true;
+    init_st.load_stitch_demo_fixture();
+    assert!(!init_st.launch_at_login);
+    assert!(init_st.launch_at_login_supported);
+    assert!(init_st.settings_notice.is_none());
+}
+
+#[test]
+fn launch_at_login_unsupported_platform_degrades_gracefully() {
+    let path = temp_config_path("launch-at-login-stub");
+    let stub_platform: PlatformServices = slex_platform::stub::stub_services();
+    let mut st = SlexAppState::from_config_and_platform(path, stub_platform);
+
+    assert!(!st.launch_at_login_supported);
+    assert!(!st.launch_at_login);
+
+    st.toggle_launch_at_login();
+    assert!(!st.launch_at_login);
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("暂不支持开机自启"))
+    );
+
+    // Demo scene still allows toggling the preview switch cleanly without touching OS.
+    st.is_demo_scene = true;
+    st.toggle_launch_at_login();
+    assert!(st.launch_at_login);
+}
