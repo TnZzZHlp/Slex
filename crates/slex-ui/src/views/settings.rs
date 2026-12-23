@@ -11,11 +11,12 @@ use crate::icons;
 use crate::shell;
 use crate::state::{
     ActiveScreen, ConfigSaveState, DraftField, OcrDraftField, OcrDraftKind, OcrPreset,
-    SETTINGS_CACHE_TTL_OPTS, SETTINGS_DEFAULT_SOURCE_CHOICES, SETTINGS_DEFAULT_TARGET_CHOICES,
-    SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS, SETTINGS_MINI_WIDTH_OPTS,
-    SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS, SETTINGS_PROXY_OPTS,
-    SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind, TranslatorPreset,
-    WebDavBusyKind, choice_index_for_language, language_label, target_language_label,
+    OcrPromptField, SETTINGS_CACHE_TTL_OPTS, SETTINGS_DEFAULT_SOURCE_CHOICES,
+    SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS,
+    SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS,
+    SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind,
+    TranslatorPreset, TranslationPromptField, WebDavBusyKind, choice_index_for_language,
+    language_label, target_language_label,
 };
 use crate::theme::{SlexTheme, typo};
 use crate::updater::UpdateUiStatus;
@@ -1099,6 +1100,7 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                     base_url,
                     api_key,
                     model,
+                    active_prompt_id,
                     stream,
                     ..
                 } => {
@@ -1107,6 +1109,38 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                     let pid_key = draft.id.clone();
                     let pid_model = draft.id.clone();
                     let pid_flag = draft.id.clone();
+                    let pid_prompt = draft.id.clone();
+
+                    let mut prompt_ids: Vec<Option<String>> =
+                        Vec::with_capacity(s.draft_translation_prompts.len() + 1);
+                    let mut prompt_labels: Vec<String> =
+                        Vec::with_capacity(s.draft_translation_prompts.len() + 1);
+                    prompt_ids.push(None);
+                    prompt_labels.push("默认提示词".to_string());
+                    for preset in &s.draft_translation_prompts {
+                        let label = if preset.name.text.trim().is_empty() {
+                            preset.id.clone()
+                        } else {
+                            preset.name.text.trim().to_string()
+                        };
+                        prompt_ids.push(Some(preset.id.clone()));
+                        prompt_labels.push(label);
+                    }
+                    let selected_prompt_idx = active_prompt_id
+                        .as_deref()
+                        .and_then(|aid| {
+                            prompt_ids
+                                .iter()
+                                .position(|opt| opt.as_deref() == Some(aid))
+                        })
+                        .unwrap_or(0);
+                    let prompt_label_refs: Vec<&str> =
+                        prompt_labels.iter().map(String::as_str).collect();
+                    let prompt_trigger = prompt_label_refs
+                        .get(selected_prompt_idx)
+                        .copied()
+                        .unwrap_or("默认提示词");
+
                     form = form
                         .child(form_field_row(
                             "Base URL",
@@ -1150,6 +1184,27 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
                             t,
                         ))
                         .child(form_field_row(
+                            "Prompt 预设",
+                            select_dropdown_labeled(
+                                "set-src-prompt-select",
+                                prompt_trigger,
+                                &prompt_label_refs,
+                                selected_prompt_idx,
+                                true,
+                                s.settings_dropdown == Some("set-src-prompt-select"),
+                                t,
+                                layer,
+                                |st| toggle_dropdown(st, "set-src-prompt-select"),
+                                |st| st.settings_dropdown = None,
+                                move |st, idx| {
+                                    let chosen = prompt_ids.get(idx).cloned().flatten();
+                                    st.set_translator_draft_prompt(&pid_prompt, chosen);
+                                    st.settings_dropdown = None;
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
                             "流式输出",
                             toggle_switch(
                                 "src-oai-stream-toggle",
@@ -1177,7 +1232,13 @@ fn view_sources_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El 
         }
     }
 
-    col().w_full().gap(16.0).child(top_bar).child(card)
+    let prompts_section = build_translation_prompts_section(s, t);
+
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(col().w_full().gap(12.0).child(top_bar).child(card))
+        .child(prompts_section)
 }
 
 fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
@@ -1407,11 +1468,44 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                     api_key,
                     model,
                     prompt,
+                    active_prompt_id,
                 } => {
                     let eid_url = draft.id.clone();
                     let eid_key = draft.id.clone();
                     let eid_model = draft.id.clone();
                     let eid_prompt = draft.id.clone();
+                    let eid_preset = draft.id.clone();
+
+                    let mut prompt_ids: Vec<Option<String>> =
+                        Vec::with_capacity(s.draft_ocr_prompts.len() + 1);
+                    let mut prompt_labels: Vec<String> =
+                        Vec::with_capacity(s.draft_ocr_prompts.len() + 1);
+                    prompt_ids.push(None);
+                    prompt_labels.push("默认提示词".to_string());
+                    for preset in &s.draft_ocr_prompts {
+                        let label = if preset.name.text.trim().is_empty() {
+                            preset.id.clone()
+                        } else {
+                            preset.name.text.trim().to_string()
+                        };
+                        prompt_ids.push(Some(preset.id.clone()));
+                        prompt_labels.push(label);
+                    }
+                    let selected_prompt_idx = active_prompt_id
+                        .as_deref()
+                        .and_then(|aid| {
+                            prompt_ids
+                                .iter()
+                                .position(|opt| opt.as_deref() == Some(aid))
+                        })
+                        .unwrap_or(0);
+                    let prompt_label_refs: Vec<&str> =
+                        prompt_labels.iter().map(String::as_str).collect();
+                    let prompt_trigger = prompt_label_refs
+                        .get(selected_prompt_idx)
+                        .copied()
+                        .unwrap_or("默认提示词");
+
                     form = form
                         .child(form_field_row(
                             "Base URL",
@@ -1459,10 +1553,31 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                             t,
                         ))
                         .child(form_field_row(
-                            "提取提示词",
+                            "Prompt 预设",
+                            select_dropdown_labeled(
+                                "set-ocr-prompt-select",
+                                prompt_trigger,
+                                &prompt_label_refs,
+                                selected_prompt_idx,
+                                true,
+                                s.settings_dropdown == Some("set-ocr-prompt-select"),
+                                t,
+                                layer,
+                                |st| toggle_dropdown(st, "set-ocr-prompt-select"),
+                                |st| st.settings_dropdown = None,
+                                move |st, idx| {
+                                    let chosen = prompt_ids.get(idx).cloned().flatten();
+                                    st.set_ocr_draft_prompt(&eid_preset, chosen);
+                                    st.settings_dropdown = None;
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "默认提取提示词",
                             styled_text_input(
                                 format!("ocr-vlm-prompt-{}", draft.id),
-                                "提取提示词",
+                                "默认提取提示词",
                                 "Extract all visible text...",
                                 prompt,
                                 360.0,
@@ -1490,11 +1605,14 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
         }
     }
 
+    let ocr_prompts_section = build_ocr_prompts_section(s, t);
+
     col()
         .w_full()
         .gap(18.0)
         .child(behavior_group)
         .child(col().w_full().gap(12.0).child(sources_header).child(card))
+        .child(ocr_prompts_section)
 }
 
 fn view_shortcuts_tab(s: &SlexAppState, t: &SlexTheme) -> El {
@@ -1791,6 +1909,408 @@ where
                 .w_full()
                 .on_edit(on_edit),
         )
+}
+
+fn styled_multiline_input<F>(
+    key: impl rune::IntoMemoKey,
+    label: &str,
+    placeholder: &str,
+    edit: &rune::TextEdit,
+    width: f32,
+    t: &SlexTheme,
+    on_edit: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) -> &mut rune::TextEdit + 'static,
+{
+    col()
+        .w(width)
+        .min_h(60.0)
+        .max_h(120.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .scroll(ScrollSpec::default())
+        .child(
+            text_input(edit, typo::LABEL_LG)
+                .key(key)
+                .label(label)
+                .placeholder(placeholder, t.text_secondary)
+                .color(t.text_primary)
+                .w_full()
+                .min_h(48.0)
+                .on_edit(on_edit),
+        )
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let single_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn build_translation_prompts_section(s: &SlexAppState, t: &SlexTheme) -> El {
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("翻译 Prompt 预设")
+                        .font(typo::TITLE_SM)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("所有 OpenAI 兼容翻译来源共用此预设列表，可在翻译小窗选中态再次点击来源快速切换。")
+                        .font(typo::BODY_MD)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(small_action_btn(
+            "settings-add-trans-prompt",
+            "+ 新建 Prompt",
+            t,
+            SlexAppState::add_translation_prompt_preset,
+        ));
+
+    let mut card = col()
+        .w_full()
+        .radius(8.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .clip_rounded(8.0);
+
+    if s.draft_translation_prompts.is_empty() {
+        card = card.child(
+            row().w_full().px(16.0).py(14.0).child(
+                text("暂无自定义翻译 Prompt，当前所有 LLM 来源使用默认提示词。点击右上角「+ 新建 Prompt」添加。")
+                    .font(typo::BODY_MD)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    } else {
+        for (idx, preset) in s.draft_translation_prompts.iter().enumerate() {
+            if idx > 0 {
+                card = card.child(h_divider(t));
+            }
+            let display_name = if preset.name.text.trim().is_empty() {
+                preset.id.as_str()
+            } else {
+                preset.name.text.as_str()
+            };
+            let preview = truncate_preview(&preset.system_prompt.text, 64);
+            let is_editing =
+                s.editing_translation_prompt_id.as_deref() == Some(preset.id.as_str());
+            let pid_edit = preset.id.clone();
+            let pid_del = preset.id.clone();
+
+            card = card.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .px(16.0)
+                    .py(12.0)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(display_name)
+                                    .font(typo::TITLE_SM)
+                                    .color(t.text_primary),
+                            )
+                            .child(
+                                text(preview)
+                                    .font(typo::LABEL_SM)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(small_action_btn(
+                                format!("trans-prompt-edit-{}", preset.id),
+                                if is_editing { "收起" } else { "编辑" },
+                                t,
+                                move |st| {
+                                    st.editing_translation_prompt_id =
+                                        if st.editing_translation_prompt_id.as_deref()
+                                            == Some(pid_edit.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(pid_edit.clone())
+                                        };
+                                },
+                            ))
+                            .child(small_action_btn(
+                                format!("trans-prompt-del-{}", preset.id),
+                                "删除",
+                                t,
+                                move |st| st.delete_translation_prompt_preset(&pid_del),
+                            )),
+                    ),
+            );
+
+            if is_editing {
+                let pid_name = preset.id.clone();
+                let pid_sys = preset.id.clone();
+                let pid_user = preset.id.clone();
+                card = card.child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(10.0)
+                        .fill(t.toolbar_bg)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                        .child(form_field_row(
+                            "预设名称",
+                            styled_text_input(
+                                format!("trans-prompt-name-{}", preset.id),
+                                "预设名称",
+                                "例如：学术论文翻译",
+                                &preset.name,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.translation_prompt_field_mut(
+                                        &pid_name,
+                                        TranslationPromptField::Name,
+                                    )
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "System Prompt",
+                            styled_multiline_input(
+                                format!("trans-prompt-sys-{}", preset.id),
+                                "System Prompt",
+                                "You are a professional translator...",
+                                &preset.system_prompt,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.translation_prompt_field_mut(
+                                        &pid_sys,
+                                        TranslationPromptField::SystemPrompt,
+                                    )
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "User Prompt 模板",
+                            col()
+                                .gap(4.0)
+                                .child(styled_multiline_input(
+                                    format!("trans-prompt-user-{}", preset.id),
+                                    "User Prompt 模板",
+                                    "Translate from {source} to {target}:\n\n{text}",
+                                    &preset.user_prompt_template,
+                                    360.0,
+                                    t,
+                                    move |st| {
+                                        st.translation_prompt_field_mut(
+                                            &pid_user,
+                                            TranslationPromptField::UserPromptTemplate,
+                                        )
+                                    },
+                                ))
+                                .child(
+                                    text("支持占位符：{source}（源语言）、{target}（目标语言）、{text}（必填，待译文本）")
+                                        .font(typo::LABEL_SM)
+                                        .color(t.text_secondary),
+                                ),
+                            t,
+                        )),
+                );
+            }
+        }
+    }
+
+    col().w_full().gap(10.0).child(header).child(card)
+}
+
+fn build_ocr_prompts_section(s: &SlexAppState, t: &SlexTheme) -> El {
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text("OCR Prompt 预设")
+                        .font(typo::TITLE_SM)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("所有视觉大模型（VLM）OCR 来源共用此预设列表，可在 OCR 面板选中态再次点击来源快速切换。")
+                        .font(typo::BODY_MD)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        )
+        .child(small_action_btn(
+            "settings-add-ocr-prompt",
+            "+ 新建 Prompt",
+            t,
+            SlexAppState::add_ocr_prompt_preset,
+        ));
+
+    let mut card = col()
+        .w_full()
+        .radius(8.0)
+        .fill(t.window_bg)
+        .border(1.0, t.border)
+        .clip_rounded(8.0);
+
+    if s.draft_ocr_prompts.is_empty() {
+        card = card.child(
+            row().w_full().px(16.0).py(14.0).child(
+                text("暂无自定义 OCR Prompt，当前 VLM 来源使用默认提取提示词。点击右上角「+ 新建 Prompt」添加。")
+                    .font(typo::BODY_MD)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ),
+        );
+    } else {
+        for (idx, preset) in s.draft_ocr_prompts.iter().enumerate() {
+            if idx > 0 {
+                card = card.child(h_divider(t));
+            }
+            let display_name = if preset.name.text.trim().is_empty() {
+                preset.id.as_str()
+            } else {
+                preset.name.text.as_str()
+            };
+            let preview = truncate_preview(&preset.prompt.text, 64);
+            let is_editing = s.editing_ocr_prompt_id.as_deref() == Some(preset.id.as_str());
+            let pid_edit = preset.id.clone();
+            let pid_del = preset.id.clone();
+
+            card = card.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .px(16.0)
+                    .py(12.0)
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(display_name)
+                                    .font(typo::TITLE_SM)
+                                    .color(t.text_primary),
+                            )
+                            .child(
+                                text(preview)
+                                    .font(typo::LABEL_SM)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(small_action_btn(
+                                format!("ocr-prompt-edit-{}", preset.id),
+                                if is_editing { "收起" } else { "编辑" },
+                                t,
+                                move |st| {
+                                    st.editing_ocr_prompt_id =
+                                        if st.editing_ocr_prompt_id.as_deref()
+                                            == Some(pid_edit.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(pid_edit.clone())
+                                        };
+                                },
+                            ))
+                            .child(small_action_btn(
+                                format!("ocr-prompt-del-{}", preset.id),
+                                "删除",
+                                t,
+                                move |st| st.delete_ocr_prompt_preset(&pid_del),
+                            )),
+                    ),
+            );
+
+            if is_editing {
+                let pid_name = preset.id.clone();
+                let pid_prompt = preset.id.clone();
+                card = card.child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(12.0)
+                        .gap(10.0)
+                        .fill(t.toolbar_bg)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                        .child(form_field_row(
+                            "预设名称",
+                            styled_text_input(
+                                format!("ocr-prompt-name-{}", preset.id),
+                                "预设名称",
+                                "例如：纯文本 / 仅公式与代码",
+                                &preset.name,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_prompt_field_mut(&pid_name, OcrPromptField::Name)
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "提取 Prompt",
+                            styled_multiline_input(
+                                format!("ocr-prompt-body-{}", preset.id),
+                                "提取 Prompt",
+                                "Extract all visible content from this image...",
+                                &preset.prompt,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_prompt_field_mut(&pid_prompt, OcrPromptField::Prompt)
+                                },
+                            ),
+                            t,
+                        )),
+                );
+            }
+        }
+    }
+
+    col().w_full().gap(10.0).child(header).child(card)
 }
 
 fn styled_secret_input<F>(

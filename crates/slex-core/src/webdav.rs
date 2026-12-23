@@ -30,6 +30,7 @@ const KNOWN_TOP_KEYS: &[&str] = &[
     "cache",
     "hotkeys",
     "ui",
+    "prompts",
     "webdav",
 ];
 
@@ -336,6 +337,10 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
         ));
     }
 
+    if let Some(prompts_val) = table.get("prompts") {
+        validate_prompts_table(prompts_val)?;
+    }
+
     let remote_cfg = toml::from_str::<AppConfig>(raw_text)
         .map_err(|_| CoreError::WebDav("远端配置文件字段类型或结构无效".into()))?;
     // Check enabled VLM OCR / OpenAI required fields before generic validate() so users receive
@@ -409,6 +414,7 @@ fn validate_translator_item_table(val: &toml::Value) -> CoreResult<()> {
                 "model",
                 "system_prompt",
                 "user_prompt_template",
+                "active_prompt_id",
                 "temperature",
                 "stream",
             ],
@@ -495,7 +501,15 @@ fn validate_ocr_engine_item_table(val: &toml::Value) -> CoreResult<()> {
         ),
         "vlm_open_ai" | "vlm_openai" => (
             &[
-                "id", "name", "enabled", "type", "base_url", "api_key", "model", "prompt",
+                "id",
+                "name",
+                "enabled",
+                "type",
+                "base_url",
+                "api_key",
+                "model",
+                "prompt",
+                "active_prompt_id",
             ],
             &[
                 "id", "name", "enabled", "type", "base_url", "api_key", "model", "prompt",
@@ -513,6 +527,69 @@ fn validate_ocr_engine_item_table(val: &toml::Value) -> CoreResult<()> {
         return Err(CoreError::WebDav(
             "远端 OCR 引擎配置包含未识别或缺失字段，已中止拉取".into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_prompts_table(val: &toml::Value) -> CoreResult<()> {
+    const ALLOWED_PROMPT_SECTIONS: &[&str] = &["translation", "ocr"];
+    const TRANS_FIELDS: &[&str] = &["id", "name", "system_prompt", "user_prompt_template"];
+    const OCR_FIELDS: &[&str] = &["id", "name", "prompt"];
+
+    let Some(tbl) = val.as_table() else {
+        return Err(CoreError::WebDav("远端 Prompt 预设配置格式无效".into()));
+    };
+    if tbl
+        .keys()
+        .any(|k| !ALLOWED_PROMPT_SECTIONS.contains(&k.as_str()))
+    {
+        return Err(CoreError::WebDav(
+            "远端 Prompt 预设包含未识别字段，已中止拉取".into(),
+        ));
+    }
+    if let Some(trans_val) = tbl.get("translation") {
+        let Some(arr) = trans_val.as_array() else {
+            return Err(CoreError::WebDav(
+                "远端翻译 Prompt 预设格式无效，已中止拉取".into(),
+            ));
+        };
+        for item in arr {
+            let Some(item_tbl) = item.as_table() else {
+                return Err(CoreError::WebDav(
+                    "远端翻译 Prompt 预设条目格式无效，已中止拉取".into(),
+                ));
+            };
+            if item_tbl
+                .keys()
+                .any(|k| !TRANS_FIELDS.contains(&k.as_str()))
+                || !TRANS_FIELDS.iter().all(|req| item_tbl.contains_key(*req))
+            {
+                return Err(CoreError::WebDav(
+                    "远端翻译 Prompt 预设包含未识别或缺失字段，已中止拉取".into(),
+                ));
+            }
+        }
+    }
+    if let Some(ocr_val) = tbl.get("ocr") {
+        let Some(arr) = ocr_val.as_array() else {
+            return Err(CoreError::WebDav(
+                "远端 OCR Prompt 预设格式无效，已中止拉取".into(),
+            ));
+        };
+        for item in arr {
+            let Some(item_tbl) = item.as_table() else {
+                return Err(CoreError::WebDav(
+                    "远端 OCR Prompt 预设条目格式无效，已中止拉取".into(),
+                ));
+            };
+            if item_tbl.keys().any(|k| !OCR_FIELDS.contains(&k.as_str()))
+                || !OCR_FIELDS.iter().all(|req| item_tbl.contains_key(*req))
+            {
+                return Err(CoreError::WebDav(
+                    "远端 OCR Prompt 预设包含未识别或缺失字段，已中止拉取".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2078,5 +2155,115 @@ mod tests {
             &root_url,
             true
         ));
+    }
+
+    #[test]
+    fn webdav_sync_roundtrip_with_custom_translation_and_ocr_prompts() {
+        use crate::config::{
+            OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset,
+            TranslatorKind,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.prompts.translation.push(TranslationPromptPreset {
+            id: "academic".into(),
+            name: "学术论文".into(),
+            system_prompt: "Translate formally.".into(),
+            user_prompt_template: "Translate ({source}->{target}):\n{text}".into(),
+        });
+        cfg.prompts.ocr.push(OcrPromptPreset {
+            id: "math_only".into(),
+            name: "仅公式".into(),
+            prompt: "Extract LaTeX equations only.".into(),
+        });
+        if let TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } = &mut cfg.translators[1].kind
+        {
+            *active_prompt_id = Some("academic".into());
+        }
+        cfg.ocr.engines.push(OcrEngineConfig {
+            id: "vlm_1".into(),
+            name: "VLM".into(),
+            enabled: false,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: String::new(),
+                model: "gpt-4o-mini".into(),
+                prompt: "default".into(),
+                active_prompt_id: Some("math_only".into()),
+            },
+        });
+
+        let (toml_str, _hash) = serialize_sync_payload(&cfg).unwrap();
+        let local = AppConfig::default();
+        let merged = parse_and_merge_pulled_toml(&local, &toml_str).unwrap();
+        assert_eq!(merged.prompts, cfg.prompts);
+        match &merged.translators[1].kind {
+            TranslatorKind::OpenAi {
+                active_prompt_id, ..
+            } => assert_eq!(active_prompt_id.as_deref(), Some("academic")),
+            other => panic!("expected OpenAi, got {other:?}"),
+        }
+        match &merged.ocr.engines[1].kind {
+            OcrBackendConfig::VlmOpenAi {
+                active_prompt_id, ..
+            } => assert_eq!(active_prompt_id.as_deref(), Some("math_only")),
+            other => panic!("expected VlmOpenAi, got {other:?}"),
+        }
+
+        // Unknown nested field under `[prompts]` (syntactically valid TOML) must be rejected by whitelist.
+        let mut parsed_val: toml::Value = toml::from_str(&toml_str).unwrap();
+        parsed_val
+            .get_mut("prompts")
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .insert("unknown_key".into(), toml::Value::Boolean(true));
+        let bad_section_toml = toml::to_string_pretty(&parsed_val).unwrap();
+        let err = parse_and_merge_pulled_toml(&local, &bad_section_toml).unwrap_err();
+        assert!(
+            err.to_string().contains("远端 Prompt 预设包含未识别字段"),
+            "expected prompts whitelist error, got: {err}"
+        );
+
+        // Unknown field inside `prompts.translation[0]` must be rejected by item whitelist.
+        let mut bad_trans_val: toml::Value = toml::from_str(&toml_str).unwrap();
+        bad_trans_val
+            .get_mut("prompts")
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .get_mut("translation")
+            .and_then(toml::Value::as_array_mut)
+            .unwrap()[0]
+            .as_table_mut()
+            .unwrap()
+            .insert("extra".into(), toml::Value::String("x".into()));
+        let bad_trans_toml = toml::to_string_pretty(&bad_trans_val).unwrap();
+        let err = parse_and_merge_pulled_toml(&local, &bad_trans_toml).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("远端翻译 Prompt 预设包含未识别或缺失字段"),
+            "expected translation item whitelist error, got: {err}"
+        );
+
+        // Missing required field inside `prompts.ocr[0]` must be rejected by item whitelist.
+        let mut bad_ocr_val: toml::Value = toml::from_str(&toml_str).unwrap();
+        bad_ocr_val
+            .get_mut("prompts")
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .get_mut("ocr")
+            .and_then(toml::Value::as_array_mut)
+            .unwrap()[0]
+            .as_table_mut()
+            .unwrap()
+            .remove("prompt");
+        let bad_ocr_toml = toml::to_string_pretty(&bad_ocr_val).unwrap();
+        let err = parse_and_merge_pulled_toml(&local, &bad_ocr_toml).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("远端 OCR Prompt 预设包含未识别或缺失字段"),
+            "expected ocr item whitelist error, got: {err}"
+        );
     }
 }

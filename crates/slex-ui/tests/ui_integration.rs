@@ -430,6 +430,7 @@ fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_part
             api_key: "sk-test".into(),
             model: "gpt-4o-mini".into(),
             prompt: "extract".into(),
+            active_prompt_id: None,
         },
     }];
     ConfigStore::save_atomic(&path, &vlm_cfg).unwrap();
@@ -1123,6 +1124,11 @@ fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
             id: "err-prov".into(),
             name: "ErrProv".into(),
             meta: "AI".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             group: state::SourceGroup::Ai,
             enabled: true,
             translation: String::new(),
@@ -2501,6 +2507,7 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
         provider_id: "google".into(),
         attempt_id: AttemptId(1),
         error: "http status 500: server error".into(),
+        retry_seq: None,
     }));
     assert!(st.apply_backend_event(BackendEvent::ProviderCompleted {
         request_id: RequestId(100),
@@ -3626,4 +3633,571 @@ fn launch_at_login_unsupported_platform_degrades_gracefully() {
     st.is_demo_scene = true;
     st.toggle_launch_at_login();
     assert!(st.launch_at_login);
+}
+
+#[test]
+fn custom_llm_prompts_settings_crud_and_click_again_dropdown_switching() {
+    use slex_core::config::{OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset};
+
+    let path = temp_config_path("custom-llm-prompts");
+    let mut cfg = AppConfig {
+        translators: vec![
+            TranslatorConfig {
+                id: "google".into(),
+                name: "Google".into(),
+                enabled: true,
+                kind: TranslatorKind::Google {
+                    endpoint: "https://translate.googleapis.com/translate_a/single".into(),
+                },
+            },
+            TranslatorConfig {
+                id: "openai_llm".into(),
+                name: "OpenAI".into(),
+                enabled: true,
+                kind: TranslatorKind::OpenAi {
+                    base_url: "https://api.openai.com/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "gpt-4o-mini".into(),
+                    system_prompt: "default sys".into(),
+                    user_prompt_template: "{text}".into(),
+                    active_prompt_id: None,
+                    temperature: 0.2,
+                    stream: true,
+                },
+            },
+        ],
+        ..AppConfig::default()
+    };
+    cfg.ocr.engines = vec![
+        OcrEngineConfig {
+            id: "system_native".into(),
+            name: "Native OCR".into(),
+            enabled: true,
+            kind: OcrBackendConfig::SystemNative {
+                language_hint: None,
+            },
+        },
+        OcrEngineConfig {
+            id: "vlm_llm".into(),
+            name: "VLM".into(),
+            enabled: true,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                model: "gpt-4o-mini".into(),
+                prompt: "default ocr".into(),
+                active_prompt_id: None,
+            },
+        },
+    ];
+    cfg.prompts.translation.push(TranslationPromptPreset {
+        id: "academic".into(),
+        name: "学术风格".into(),
+        system_prompt: "Academic translator".into(),
+        user_prompt_template: "Translate: {text}".into(),
+    });
+    cfg.prompts.ocr.push(OcrPromptPreset {
+        id: "latex_only".into(),
+        name: "仅公式".into(),
+        prompt: "Extract LaTeX only".into(),
+    });
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path.clone(), mock.into_services());
+    st.source_input = TextEdit::new("Hello world");
+    st.mini_result_expanded = true;
+
+    // 1. Render Translator Mini: clicking non-active LLM selects it without opening prompt dropdown;
+    //    clicking it AGAIN while active opens the prompt dropdown and selecting a preset persists it.
+    let env = Env::new(false, 1.0);
+    let mut rt = Runtime::new(st, windows::view_mini_window, (640.0, 420.0), env);
+    rt.frame(1.0 / 60.0);
+
+    // Initially Google is active; clicking Google again must NOT open a prompt dropdown.
+    assert_eq!(rt.state.active_provider_id.as_deref(), Some("google"));
+    tap_key(&mut rt, "mini-source-tab-google");
+    assert!(rt.state.mini_prompt_dropdown_provider_id.is_none());
+    assert!(rt.find("mini-prompt-picker-menu").is_none());
+
+    // First click on OpenAI switches active provider, does NOT open dropdown yet.
+    tap_key(&mut rt, "mini-source-tab-openai_llm");
+    assert_eq!(rt.state.active_provider_id.as_deref(), Some("openai_llm"));
+    assert!(rt.state.mini_prompt_dropdown_provider_id.is_none());
+    assert!(rt.find("mini-prompt-picker-menu").is_none());
+
+    // Second click on active OpenAI opens the prompt picker popover!
+    tap_key(&mut rt, "mini-source-tab-openai_llm");
+    assert_eq!(
+        rt.state.mini_prompt_dropdown_provider_id.as_deref(),
+        Some("openai_llm")
+    );
+    assert!(rt.find("mini-prompt-picker-menu").is_some());
+
+    // Selecting "学术风格" closes dropdown, updates active_prompt_id, and saves to disk.
+    tap_key(&mut rt, "mini-prompt-picker-opt-preset-academic");
+    assert!(rt.state.mini_prompt_dropdown_provider_id.is_none());
+    assert_eq!(
+        rt.state
+            .providers
+            .iter()
+            .find(|p| p.id == "openai_llm")
+            .unwrap()
+            .active_prompt_id
+            .as_deref(),
+        Some("academic")
+    );
+    let reloaded = ConfigStore::load_or_default(&path).unwrap();
+    match &reloaded.translators[1].kind {
+        TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(active_prompt_id.as_deref(), Some("academic")),
+        other => panic!("expected OpenAi, got {other:?}"),
+    }
+
+    // 2. Render OCR Panel: clicking active VLM engine again opens OCR prompt dropdown and persists choice.
+    let ocr_st =
+        SlexAppState::from_config_and_platform(path.clone(), MockPlatform::new().into_services());
+    let mut ocr_rt = Runtime::new(
+        ocr_st,
+        windows::view_ocr_window,
+        (840.0, 520.0),
+        Env::new(false, 1.0),
+    );
+    ocr_rt.frame(1.0 / 60.0);
+
+    // First click on VLM switches active OCR engine without opening dropdown.
+    tap_key(&mut ocr_rt, "ocr-engine-tab-vlm_llm");
+    assert_eq!(ocr_rt.state.active_ocr_engine_idx, 1);
+    assert!(ocr_rt.state.ocr_prompt_dropdown_engine_id.is_none());
+
+    // Second click on active VLM opens OCR prompt dropdown!
+    tap_key(&mut ocr_rt, "ocr-engine-tab-vlm_llm");
+    assert_eq!(
+        ocr_rt.state.ocr_prompt_dropdown_engine_id.as_deref(),
+        Some("vlm_llm")
+    );
+    assert!(ocr_rt.find("ocr-prompt-picker-menu").is_some());
+
+    // Selecting "仅公式" updates engine active_prompt_id and persists to disk.
+    tap_key(&mut ocr_rt, "ocr-prompt-picker-opt-preset-latex_only");
+    assert!(ocr_rt.state.ocr_prompt_dropdown_engine_id.is_none());
+    assert_eq!(
+        ocr_rt.state.ocr_engines[1].active_prompt_id.as_deref(),
+        Some("latex_only")
+    );
+    let reloaded_ocr = ConfigStore::load_or_default(&path).unwrap();
+    match &reloaded_ocr.ocr.engines[1].kind {
+        OcrBackendConfig::VlmOpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(active_prompt_id.as_deref(), Some("latex_only")),
+        other => panic!("expected VlmOpenAi, got {other:?}"),
+    }
+
+    // 3. Settings CRUD: adding, deleting an in-use preset resets provider's active_prompt_id to None.
+    let mut set_st =
+        SlexAppState::from_config_and_platform(path.clone(), MockPlatform::new().into_services());
+    set_st.add_translation_prompt_preset();
+    assert_eq!(set_st.draft_translation_prompts.len(), 2);
+    set_st.delete_translation_prompt_preset("academic");
+    assert_eq!(set_st.draft_translation_prompts.len(), 1);
+    set_st.save_config();
+    let after_del = ConfigStore::load_or_default(&path).unwrap();
+    match &after_del.translators[1].kind {
+        TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(*active_prompt_id, None),
+        other => panic!("expected OpenAi, got {other:?}"),
+    }
+
+    set_st.add_ocr_prompt_preset();
+    assert_eq!(set_st.draft_ocr_prompts.len(), 2);
+    set_st.delete_ocr_prompt_preset("latex_only");
+    assert_eq!(set_st.draft_ocr_prompts.len(), 1);
+    set_st.save_config();
+    let after_ocr_del = ConfigStore::load_or_default(&path).unwrap();
+    match &after_ocr_del.ocr.engines[1].kind {
+        OcrBackendConfig::VlmOpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(*active_prompt_id, None),
+        other => panic!("expected VlmOpenAi, got {other:?}"),
+    }
+}
+
+#[test]
+fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
+    use slex_core::config::{OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset};
+
+    let path = temp_config_path("prompt-real-backend");
+    let mut cfg = AppConfig {
+        translators: vec![
+            TranslatorConfig {
+                id: "mock_keep".into(),
+                name: "Mock Keep".into(),
+                enabled: true,
+                kind: TranslatorKind::Mock {
+                    latency_ms: 5,
+                    chunk_delay_ms: 0,
+                    simulate_error: None,
+                },
+            },
+            TranslatorConfig {
+                id: "openai_llm".into(),
+                name: "OpenAI".into(),
+                enabled: true,
+                kind: TranslatorKind::OpenAi {
+                    base_url: "https://api.openai.com/v1".into(),
+                    api_key: "sk-test".into(),
+                    model: "gpt-4o-mini".into(),
+                    system_prompt: "default sys".into(),
+                    user_prompt_template: "Translate: {text}".into(),
+                    active_prompt_id: None,
+                    temperature: 0.2,
+                    stream: true,
+                },
+            },
+        ],
+        ..AppConfig::default()
+    };
+    cfg.ocr.engines = vec![
+        OcrEngineConfig {
+            id: "vlm_llm".into(),
+            name: "VLM".into(),
+            enabled: true,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                model: "gpt-4o-mini".into(),
+                prompt: "default ocr".into(),
+                active_prompt_id: None,
+            },
+        },
+    ];
+    cfg.prompts.translation.push(TranslationPromptPreset {
+        id: "default".into(),
+        name: "自定义同名ID".into(),
+        system_prompt: "Custom default ID".into(),
+        user_prompt_template: "T1: {text}".into(),
+    });
+    cfg.prompts.translation.push(TranslationPromptPreset {
+        id: "p_b".into(),
+        name: "风格 B".into(),
+        system_prompt: "Style B".into(),
+        user_prompt_template: "B: {text}".into(),
+    });
+    cfg.prompts.translation.push(TranslationPromptPreset {
+        id: "p_c".into(),
+        name: "风格 C".into(),
+        system_prompt: "Style C".into(),
+        user_prompt_template: "C: {text}".into(),
+    });
+    cfg.prompts.ocr.push(OcrPromptPreset {
+        id: "ocr_b".into(),
+        name: "OCR B".into(),
+        prompt: "Extract B".into(),
+    });
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path.clone(), mock.into_services());
+    let ocr = st.platform.core_ocr_engine(None);
+    st.backend = Some(BackendHandle::spawn(st.config.clone(), Some(ocr), None).unwrap());
+
+    // 1. Rapid A -> B -> C quick switching coalesces cleanly to C after real backend ConfigUpdated!
+    //    Also leave an unrelated invalid Settings draft (enabled OpenAI with empty base_url) to
+    //    prove quick switching is scoped and NOT blocked by unrelated unsaved Settings drafts (M4).
+    st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
+    st.draft_translators.last_mut().unwrap().enabled = true; // invalid unsaved draft!
+    assert_eq!(st.active_request_id, None);
+    st.source_input = TextEdit::new("Hello");
+    st.select_translator_prompt_quick("openai_llm", Some("p_b"));
+    assert_eq!(st.config_save_state, ConfigSaveState::Applying);
+    // While B is applying, immediately switch to C!
+    st.select_translator_prompt_quick("openai_llm", Some("p_c"));
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved
+            && s.queued_prompt_changes.is_empty()
+            && s.in_flight_prompt_tx.is_none()
+            && s.providers
+                .iter()
+                .find(|p| p.id == "openai_llm")
+                .is_some_and(|p| p.active_prompt_id.as_deref() == Some("p_c"))
+    });
+    // No active_request_id -> must NOT have triggered full all-provider translation (M1)!
+    assert_eq!(st.active_request_id, None);
+    // Disk config has C and did NOT implicitly save the unrelated invalid draft (M4)!
+    let disk_cfg = ConfigStore::load_or_default(&path).unwrap();
+    assert_eq!(disk_cfg.translators.len(), 2);
+    match &disk_cfg.translators[1].kind {
+        TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(active_prompt_id.as_deref(), Some("p_c")),
+        other => panic!("expected OpenAi, got {other:?}"),
+    }
+
+    // 1b. Settings panel rapid A -> B -> C AND cross-source OCR switch (H1, H2, H3):
+    //     Even with the unrelated invalid Settings draft still present, Settings prompt switch
+    //     succeeds independently, coalesces same-source to p_b, AND preserves the cross-source OCR switch!
+    st.set_translator_draft_prompt("openai_llm", Some("default".into()));
+    st.set_translator_draft_prompt("openai_llm", Some("p_b".into()));
+    st.set_ocr_draft_prompt("vlm_llm", Some("ocr_b".into()));
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved
+            && s.queued_prompt_changes.is_empty()
+            && s.in_flight_prompt_tx.is_none()
+            && s.providers
+                .iter()
+                .find(|p| p.id == "openai_llm")
+                .is_some_and(|p| p.active_prompt_id.as_deref() == Some("p_b"))
+            && s.ocr_engines
+                .iter()
+                .find(|e| e.id == "vlm_llm")
+                .is_some_and(|e| e.active_prompt_id.as_deref() == Some("ocr_b"))
+    });
+    let disk_after_cross = ConfigStore::load_or_default(&path).unwrap();
+    assert_eq!(disk_after_cross.translators.len(), 2);
+    match &disk_after_cross.translators[1].kind {
+        TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(active_prompt_id.as_deref(), Some("p_b")),
+        other => panic!("expected OpenAi, got {other:?}"),
+    }
+    match &disk_after_cross.ocr.engines[0].kind {
+        OcrBackendConfig::VlmOpenAi {
+            active_prompt_id, ..
+        } => assert_eq!(active_prompt_id.as_deref(), Some("ocr_b")),
+        other => panic!("expected VlmOpenAi, got {other:?}"),
+    }
+
+    // 1c. Backend rejection of a prompt tx when drafts == committed config (M1) must clear
+    //     in_flight_prompt_tx and surface error on the target notice!
+    st.draft_translators.pop(); // drafts now match committed config
+    st.in_flight_prompt_tx = Some(state::InFlightPromptTx {
+        tx_id: 999,
+        target: state::PromptChangeTarget::Translator("openai_llm".into()),
+        prompt_id: Some("p_c".into()),
+        notice_target: state::NoticeTarget::Mini,
+        captured_request_id: None,
+        captured_image_seq: 0,
+    });
+    st.pending_config_op = Some(state::PendingConfigOp::Save {
+        tx_id: 999,
+        candidate: Box::new(st.config.clone()),
+    });
+    st.config_save_state = ConfigSaveState::Applying;
+    st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+        tx_id: 999,
+        error: "simulated reject".into(),
+    });
+    assert!(st.in_flight_prompt_tx.is_none());
+    assert!(
+        st.mini_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("simulated reject")),
+        "expected mini_notice on backend reject, got {:?}",
+        st.mini_notice
+    );
+
+    // 2. Stale attempt & scheduler-reject isolation (M2/M3): when min_expected_attempt_id is AttemptId(2)
+    //    and pending_retry_seq is Some(2), late AttemptId(1) events AND stale AttemptId(0)/retry_seq=Some(1)
+    //    rejections are ALL ignored!
+    st.active_request_id = Some(RequestId(42));
+    {
+        let p = st
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "openai_llm")
+            .unwrap();
+        p.active_attempt_id = Some(AttemptId(1));
+        p.min_expected_attempt_id = Some(AttemptId(2));
+        p.pending_retry_seq = Some(2);
+        p.streaming = true;
+        p.translation.clear();
+    }
+    st.apply_backend_event(BackendEvent::ProviderFailed {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(0),
+        error: "stale scheduler reject".into(),
+        retry_seq: Some(1),
+    });
+    st.apply_backend_event(BackendEvent::ProviderFailed {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(0),
+        error: "unsequenced scheduler reject".into(),
+        retry_seq: None,
+    });
+    st.apply_backend_event(BackendEvent::ProviderStarted {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(1),
+    });
+    st.apply_backend_event(BackendEvent::ProviderDelta {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(1),
+        delta: "STALE_DELTA".into(),
+    });
+    st.apply_backend_event(BackendEvent::ProviderCompleted {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(1),
+        full_text: "STALE_FULL".into(),
+        latency_ms: 10,
+        from_cache: false,
+    });
+    let p_after_stale = st
+        .providers
+        .iter()
+        .find(|p| p.id == "openai_llm")
+        .unwrap();
+    assert_eq!(p_after_stale.translation, "");
+    assert_eq!(p_after_stale.error, None);
+    assert_eq!(p_after_stale.min_expected_attempt_id, Some(AttemptId(2)));
+    assert_eq!(p_after_stale.pending_retry_seq, Some(2));
+
+    // New AttemptId(2) starts and completes cleanly.
+    st.apply_backend_event(BackendEvent::ProviderStarted {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(2),
+    });
+    st.apply_backend_event(BackendEvent::ProviderCompleted {
+        request_id: RequestId(42),
+        provider_id: "openai_llm".into(),
+        attempt_id: AttemptId(2),
+        full_text: "FRESH_RESULT".into(),
+        latency_ms: 12,
+        from_cache: false,
+    });
+    let p_after_fresh = st
+        .providers
+        .iter()
+        .find(|p| p.id == "openai_llm")
+        .unwrap();
+    assert_eq!(p_after_fresh.translation, "FRESH_RESULT");
+    assert_eq!(p_after_fresh.min_expected_attempt_id, None);
+    assert_eq!(p_after_fresh.pending_retry_seq, None);
+
+    // 2b. Quick switch must NOT implicitly commit unsaved Settings preset edits (H2)!
+    // Edit preset p_c in Settings draft to an invalid template (missing `{text}`),
+    // then quick-switch Mini to p_c -> MUST succeed using committed valid p_c!
+    st.draft_translation_prompts
+        .iter_mut()
+        .find(|p| p.id == "p_c")
+        .unwrap()
+        .user_prompt_template = TextEdit::new("INVALID_NO_PLACEHOLDER");
+    st.select_translator_prompt_quick("openai_llm", Some("p_c"));
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved
+            && s.queued_prompt_changes.is_empty()
+            && s.in_flight_prompt_tx.is_none()
+            && s.providers
+                .iter()
+                .find(|p| p.id == "openai_llm")
+                .is_some_and(|p| p.active_prompt_id.as_deref() == Some("p_c"))
+    });
+    let disk_after_quick = ConfigStore::load_or_default(&path).unwrap();
+    assert_eq!(
+        disk_after_quick
+            .prompts
+            .translation
+            .iter()
+            .find(|p| p.id == "p_c")
+            .unwrap()
+            .user_prompt_template,
+        "C: {text}"
+    );
+    // Restore valid draft preset p_c.
+    st.draft_translation_prompts
+        .iter_mut()
+        .find(|p| p.id == "p_c")
+        .unwrap()
+        .user_prompt_template = TextEdit::new("C: {text}");
+
+    // 2c. Non-prompt ConfigUpdateFailed must still flush queued prompt changes (H3)!
+    st.pending_config_op = Some(state::PendingConfigOp::Save {
+        tx_id: 1001,
+        candidate: Box::new(st.config.clone()),
+    });
+    st.config_save_state = ConfigSaveState::Applying;
+    st.select_translator_prompt_quick("openai_llm", Some("p_b"));
+    assert_eq!(st.queued_prompt_changes.len(), 1);
+    st.apply_backend_event(BackendEvent::ConfigUpdateFailed {
+        tx_id: 1001,
+        error: "unrelated save failed".into(),
+    });
+    pump_until(&mut st, |s| {
+        s.config_save_state == ConfigSaveState::Saved
+            && s.queued_prompt_changes.is_empty()
+            && s.in_flight_prompt_tx.is_none()
+            && s.providers
+                .iter()
+                .find(|p| p.id == "openai_llm")
+                .is_some_and(|p| p.active_prompt_id.as_deref() == Some("p_b"))
+    });
+
+    // 2d. Rollback completion updates original quick-window notice AND preserves it even when
+    //     a deferred refresh for the same target is dispatched (M4)!
+    st.deferred_prompt_refreshes.push(state::DeferredPromptRefresh {
+        target: state::PromptChangeTarget::Translator("openai_llm".into()),
+        captured_request_id: Some(RequestId(42)),
+        captured_image_seq: 0,
+    });
+    st.pending_config_op = Some(state::PendingConfigOp::Rollback {
+        tx_id: 1002,
+        disk_error: "disk full".into(),
+        webdav_pull_target_fp: None,
+        prompt_rollback_notice: Some((
+            state::NoticeTarget::Mini,
+            state::PromptChangeTarget::Translator("openai_llm".into()),
+        )),
+        is_conflict: false,
+    });
+    st.config_save_state = ConfigSaveState::Applying;
+    st.apply_backend_event(BackendEvent::ConfigUpdated { tx_id: 1002 });
+    assert!(
+        st.mini_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("已回滚至原 Prompt") && n.contains("disk full")),
+        "expected final rollback notice preserved after deferred refresh, got {:?}",
+        st.mini_notice
+    );
+
+    // 2e. When config_rollback_failed is true, new prompt switches are rejected immediately instead
+    //     of silently queueing forever (H3).
+    st.config_rollback_failed = true;
+    st.select_translator_prompt_quick("openai_llm", Some("p_c"));
+    assert_eq!(st.queued_prompt_changes.len(), 0);
+    assert!(
+        st.mini_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("此前配置回滚失败")),
+        "expected rollback-failed notice, got {:?}",
+        st.mini_notice
+    );
+    st.config_rollback_failed = false;
+
+    // 3. Stale active_prompt_id collision guard (M6): adding new preset never reuses stale reference ID.
+    if let state::TranslatorDraftKind::OpenAi {
+        active_prompt_id, ..
+    } = &mut st.draft_translators[1].kind
+    {
+        *active_prompt_id = Some("trans_prompt_1".into());
+    }
+    st.add_translation_prompt_preset();
+    assert_ne!(
+        st.draft_translation_prompts.last().unwrap().id,
+        "trans_prompt_1"
+    );
+
+    // 4. Custom preset with id="default" renders distinct key from built-in default (L2).
+    st.active_provider_id = Some("openai_llm".into());
+    st.mini_result_expanded = true;
+    st.mini_prompt_dropdown_provider_id = Some("openai_llm".into());
+    let mut rt = Runtime::new(st, windows::view_mini_window, (640.0, 420.0), Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("mini-prompt-picker-opt-builtin-default").is_some());
+    assert!(rt.find("mini-prompt-picker-opt-preset-default").is_some());
 }

@@ -190,8 +190,18 @@ impl BackendHandle {
                                             client_seq,
                                         );
                                     }
-                                    BackendCommand::RetryProvider { request_id, provider_id } => {
-                                        scheduler.retry_provider(request_id, &provider_id);
+                                    BackendCommand::RetryProvider {
+                                        request_id,
+                                        provider_id,
+                                        bypass_cache,
+                                        retry_seq,
+                                    } => {
+                                        scheduler.retry_provider(
+                                            request_id,
+                                            &provider_id,
+                                            bypass_cache,
+                                            retry_seq,
+                                        );
                                     }
                                     BackendCommand::CancelCurrent => {
                                         scheduler.cancel_current();

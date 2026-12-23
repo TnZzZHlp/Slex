@@ -1,5 +1,5 @@
 use rune::tok::motion;
-use rune::{Align, Color, El, Icon, Side, Tx, col, el, icon, row, text};
+use rune::{Align, Color, El, Icon, ScrollSpec, Side, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::SlexAppState;
@@ -225,7 +225,7 @@ where
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_toggle(s))
         .child(
-            text(trigger_label)
+            text(truncate_ellipsis(trigger_label, 24))
                 .font(typo::LABEL_LG)
                 .color(t.text_primary),
         )
@@ -246,7 +246,7 @@ where
         );
 
         let anchor_offset = if matches!(side, Side::Top) { 8.0 } else { 4.0 };
-        let mut menu = col()
+        let menu = col()
             .key(format!("{key}-menu"))
             .min_w(160.0)
             .px(4.0)
@@ -259,6 +259,7 @@ where
             .anchored(key, side, Align::Start, anchor_offset)
             .on_escape(move |s: &mut SlexAppState, _tx: &mut rune::Tx| on_close(s));
 
+        let mut items = col().w_full().gap(2.0);
         for (idx, opt) in options.iter().enumerate() {
             let is_sel = idx == selected_idx;
             let on_sel = on_select.clone();
@@ -267,7 +268,7 @@ where
             } else {
                 Color::TRANSPARENT
             };
-            menu = menu.child(
+            items = items.child(
                 row()
                     .key(format!("{key}-opt-{idx}"))
                     .role("menuitem")
@@ -283,7 +284,11 @@ where
                     .fill(row_bg)
                     .hover_fill(t.hover_bg)
                     .on_press(move |s: &mut SlexAppState| on_sel(s, idx))
-                    .child(text(*opt).font(typo::LABEL_LG).color(t.text_primary))
+                    .child(
+                        text(truncate_ellipsis(opt, 28))
+                            .font(typo::LABEL_LG)
+                            .color(t.text_primary),
+                    )
                     .child(if is_sel {
                         el().size(6.0, 6.0).radius(3.0).fill(t.primary)
                     } else {
@@ -291,6 +296,14 @@ where
                     }),
             );
         }
+        let menu = menu.child(
+            col()
+                .key(format!("{key}-list"))
+                .w_full()
+                .max_h(240.0)
+                .scroll(ScrollSpec::default())
+                .child(items),
+        );
         layer.push(menu);
     }
 
@@ -488,19 +501,48 @@ pub fn source_tab_pill_with_status<F>(
 where
     F: Fn(&mut SlexAppState) + 'static,
 {
+    source_tab_pill_with_menu(key, name, active, status, false, false, None, t, on_press)
+}
+
+/// Single pill tab with live status dot and optional click-again dropdown cue for LLM providers.
+#[allow(clippy::too_many_arguments)]
+pub fn source_tab_pill_with_menu<F>(
+    key: String,
+    name: &str,
+    active: bool,
+    status: ProviderTabStatus,
+    show_dropdown_cue: bool,
+    dropdown_open: bool,
+    prompt_badge: Option<&str>,
+    t: &SlexTheme,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut SlexAppState) + 'static,
+{
     let dot_key = format!("{key}-status");
+    let has_cue = active && show_dropdown_cue;
+    let a11y_label = if has_cue {
+        format!("{name}（点击切换 Prompt）")
+    } else {
+        name.to_string()
+    };
     let mut btn = row()
         .key(key)
         .role("tab")
-        .label(name)
+        .label(a11y_label)
         .focusable(true)
         .items_center()
         .gap(6.0)
-        .px(12.0)
+        .px(if has_cue { 10.0 } else { 12.0 })
         .py(5.0)
         .radius(8.0)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut SlexAppState| on_press(s));
+
+    if has_cue {
+        btn = btn.expanded(dropdown_open);
+    }
 
     let dot_color = match status {
         ProviderTabStatus::Error => Some(t.error),
@@ -518,6 +560,9 @@ where
             t.tab_shadow.1,
             t.tab_shadow.2,
         );
+        if has_cue {
+            btn = btn.hover_fill(t.hover_bg);
+        }
     } else {
         btn = btn.fill(Color::TRANSPARENT).hover_fill(t.hover_bg);
     }
@@ -526,9 +571,186 @@ where
         btn = btn.child(el().key(dot_key).size(6.0, 6.0).radius(3.0).fill(c));
     }
 
-    btn.child(text(name).font(typo::LABEL_LG).color(if active {
+    btn = btn.child(text(name).font(typo::LABEL_LG).color(if active {
         t.text_primary
     } else {
         t.text_secondary
-    }))
+    }));
+
+    if has_cue {
+        if let Some(badge) = prompt_badge {
+            let compact = truncate_ellipsis(badge, 12);
+            btn = btn.child(
+                text(format!("· {compact}"))
+                    .font(typo::LABEL_SM)
+                    .color(t.text_secondary),
+            );
+        }
+        let chevron_color = if dropdown_open {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        btn = btn.child(icon(&icons::CHEVRON_DOWN, 12.0).color(chevron_color));
+    }
+
+    btn
+}
+
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Anchored upward dropdown popover for switching an LLM provider's active prompt preset.
+#[allow(clippy::too_many_arguments)]
+pub fn push_prompt_picker_popover<FC, FS, FM>(
+    anchor_key: &str,
+    key_prefix: &str,
+    presets: &[(String, String)],
+    active_prompt_id: Option<&str>,
+    t: &SlexTheme,
+    layer: &mut Vec<El>,
+    on_close: FC,
+    on_select: FS,
+    on_manage: FM,
+) where
+    FC: Fn(&mut SlexAppState) + Clone + 'static,
+    FS: Fn(&mut SlexAppState, Option<String>) + Clone + 'static,
+    FM: Fn(&mut SlexAppState, &mut Tx) + 'static,
+{
+    let on_close_bg = on_close.clone();
+    layer.push(
+        el().key(format!("{key_prefix}-backdrop"))
+            .w_full()
+            .h_full()
+            .anchored_backdrop(anchor_key)
+            .on_press(move |st: &mut SlexAppState| on_close_bg(st)),
+    );
+
+    let mut list = col().w_full().gap(2.0);
+    let default_selected = active_prompt_id.is_none();
+    let on_sel_default = on_select.clone();
+    list = list.child(
+        row()
+            .key(format!("{key_prefix}-opt-builtin-default"))
+            .role("menuitem")
+            .label("默认提示词")
+            .focusable(true)
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .fill(if default_selected {
+                t.surface_container
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(t.hover_bg)
+            .motion(motion::SNAPPY)
+            .on_press(move |st: &mut SlexAppState| on_sel_default(st, None))
+            .child(
+                text("默认提示词")
+                    .font(typo::LABEL_LG)
+                    .color(t.text_primary),
+            )
+            .child(if default_selected {
+                el().size(6.0, 6.0).radius(3.0).fill(t.primary)
+            } else {
+                el().size(6.0, 6.0)
+            }),
+    );
+
+    for (pid, pname) in presets {
+        let is_sel = active_prompt_id == Some(pid.as_str());
+        let on_sel = on_select.clone();
+        let pid_owned = pid.clone();
+        let display_name = truncate_ellipsis(pname, 24);
+        list = list.child(
+            row()
+                .key(format!("{key_prefix}-opt-preset-{pid}"))
+                .role("menuitem")
+                .label(pname)
+                .focusable(true)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(if is_sel {
+                    t.surface_container
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(t.hover_bg)
+                .motion(motion::SNAPPY)
+                .on_press(move |st: &mut SlexAppState| on_sel(st, Some(pid_owned.clone())))
+                .child(text(display_name).font(typo::LABEL_LG).color(t.text_primary))
+                .child(if is_sel {
+                    el().size(6.0, 6.0).radius(3.0).fill(t.primary)
+                } else {
+                    el().size(6.0, 6.0)
+                }),
+        );
+    }
+
+    let list_scroll = col()
+        .key(format!("{key_prefix}-list"))
+        .w_full()
+        .max_h(196.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+
+    let footer = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .pt(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(
+            text(format!("{} 个自定义预设", presets.len()))
+                .font(typo::LABEL_SM)
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .key(format!("{key_prefix}-manage"))
+                .role("button")
+                .label("管理 Prompt")
+                .focusable(true)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(t.hover_bg)
+                .on_press(move |st: &mut SlexAppState, tx: &mut Tx| on_manage(st, tx))
+                .child(text("管理 Prompt").font(typo::LABEL_SM).color(t.text_primary)),
+        );
+
+    let menu = col()
+        .key(format!("{key_prefix}-menu"))
+        .min_w(196.0)
+        .max_w(260.0)
+        .px(6.0)
+        .py(6.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(t.window_bg.alpha(1.0))
+        .border(1.0, t.border)
+        .shadow(t.popover_shadow.0, t.popover_shadow.1, t.popover_shadow.2)
+        .anchored(anchor_key, Side::Top, Align::Start, 8.0)
+        .on_escape(move |st: &mut SlexAppState, _tx: &mut Tx| on_close(st))
+        .child(list_scroll)
+        .child(footer);
+
+    layer.push(menu);
 }

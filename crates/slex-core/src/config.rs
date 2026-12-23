@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default, skip_serializing_if = "PromptConfig::is_empty")]
+    pub prompts: PromptConfig,
     #[serde(default, skip_serializing_if = "WebDavConfig::is_default")]
     pub webdav: WebDavConfig,
 }
@@ -124,6 +126,61 @@ impl AppConfig {
                 )));
             }
         }
+
+        let mut seen_trans_prompt_ids = HashSet::with_capacity(self.prompts.translation.len());
+        for p in &self.prompts.translation {
+            if p.id.is_empty() || p.id.trim() != p.id {
+                return Err(CoreError::Config(
+                    "translation prompt preset id must be non-empty without surrounding whitespace"
+                        .into(),
+                ));
+            }
+            if !seen_trans_prompt_ids.insert(p.id.clone()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate translation prompt preset id '{}'",
+                    p.id
+                )));
+            }
+            if p.name.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "translation prompt preset '{}' name must not be empty",
+                    p.id
+                )));
+            }
+            if !p.user_prompt_template.contains("{text}") {
+                return Err(CoreError::Config(format!(
+                    "翻译 Prompt 预设 '{}' 的 User Prompt 模板必须包含 {{text}} 占位符",
+                    p.name.trim()
+                )));
+            }
+        }
+
+        let mut seen_ocr_prompt_ids = HashSet::with_capacity(self.prompts.ocr.len());
+        for p in &self.prompts.ocr {
+            if p.id.is_empty() || p.id.trim() != p.id {
+                return Err(CoreError::Config(
+                    "ocr prompt preset id must be non-empty without surrounding whitespace".into(),
+                ));
+            }
+            if !seen_ocr_prompt_ids.insert(p.id.clone()) {
+                return Err(CoreError::Config(format!(
+                    "duplicate ocr prompt preset id '{}'",
+                    p.id
+                )));
+            }
+            if p.name.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "ocr prompt preset '{}' name must not be empty",
+                    p.id
+                )));
+            }
+            if p.prompt.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "OCR Prompt 预设 '{}' 的提取提示词不能为空",
+                    p.name.trim()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -144,6 +201,7 @@ impl Default for AppConfig {
             cache: CacheConfig::default(),
             hotkeys: HotkeyConfig::default(),
             ui: UiConfig::default(),
+            prompts: PromptConfig::default(),
             webdav: WebDavConfig::default(),
         }
     }
@@ -270,6 +328,8 @@ pub enum TranslatorKind {
         system_prompt: String,
         #[serde(default = "default_llm_user_prompt")]
         user_prompt_template: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_prompt_id: Option<String>,
         #[serde(default = "default_temperature")]
         temperature: f32,
         #[serde(default = "default_enabled")]
@@ -300,12 +360,112 @@ pub enum TranslatorKind {
     },
 }
 
-fn default_llm_system_prompt() -> String {
+pub fn default_llm_system_prompt() -> String {
     "You are a professional, concise translator. Output only the translated text without explanations or markdown wrappers.".into()
 }
 
-fn default_llm_user_prompt() -> String {
+pub fn default_llm_user_prompt() -> String {
     "Translate the following text from {source} to {target}:\n\n{text}".into()
+}
+
+/// Globally shared custom prompt presets for LLM translators and VLM OCR engines.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PromptConfig {
+    #[serde(default)]
+    pub translation: Vec<TranslationPromptPreset>,
+    #[serde(default)]
+    pub ocr: Vec<OcrPromptPreset>,
+}
+
+impl PromptConfig {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.translation.is_empty() && self.ocr.is_empty()
+    }
+
+    /// Returns `Some(id)` only when `active_prompt_id` matches an existing translation preset.
+    #[must_use]
+    pub fn resolve_active_translation_prompt_id<'a>(
+        &'a self,
+        active_prompt_id: Option<&str>,
+    ) -> Option<&'a str> {
+        let pid = active_prompt_id?;
+        self.translation
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.id.as_str())
+    }
+
+    /// Returns `Some(id)` only when `active_prompt_id` matches an existing OCR preset.
+    #[must_use]
+    pub fn resolve_active_ocr_prompt_id<'a>(
+        &'a self,
+        active_prompt_id: Option<&str>,
+    ) -> Option<&'a str> {
+        let pid = active_prompt_id?;
+        self.ocr
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.id.as_str())
+    }
+
+    /// Resolves effective `(system_prompt, user_prompt_template)` for an LLM translator.
+    /// Falls back to the provider's built-in prompts when `active_prompt_id` is `None`
+    /// or references a preset that no longer exists.
+    #[must_use]
+    pub fn resolve_translation_prompt<'a>(
+        &'a self,
+        active_prompt_id: Option<&str>,
+        fallback_system: &'a str,
+        fallback_user: &'a str,
+    ) -> (&'a str, &'a str) {
+        if let Some(pid) = active_prompt_id
+            && let Some(preset) = self.translation.iter().find(|p| p.id == pid)
+        {
+            return (
+                preset.system_prompt.as_str(),
+                preset.user_prompt_template.as_str(),
+            );
+        }
+        (fallback_system, fallback_user)
+    }
+
+    /// Resolves effective extraction prompt for a VLM OCR engine.
+    /// Falls back to the engine's built-in prompt when `active_prompt_id` is `None`
+    /// or references a preset that no longer exists.
+    #[must_use]
+    pub fn resolve_ocr_prompt<'a>(
+        &'a self,
+        active_prompt_id: Option<&str>,
+        fallback_prompt: &'a str,
+    ) -> &'a str {
+        if let Some(pid) = active_prompt_id
+            && let Some(preset) = self.ocr.iter().find(|p| p.id == pid)
+        {
+            return preset.prompt.as_str();
+        }
+        fallback_prompt
+    }
+}
+
+/// Custom prompt preset shared across all OpenAI-compatible LLM translators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationPromptPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_llm_system_prompt")]
+    pub system_prompt: String,
+    #[serde(default = "default_llm_user_prompt")]
+    pub user_prompt_template: String,
+}
+
+/// Custom prompt preset shared across all OpenAI-compatible VLM OCR engines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrPromptPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_vlm_ocr_prompt")]
+    pub prompt: String,
 }
 
 const fn default_temperature() -> f32 {
@@ -348,6 +508,7 @@ fn default_translators() -> Vec<TranslatorConfig> {
                 model: String::new(),
                 system_prompt: default_llm_system_prompt(),
                 user_prompt_template: default_llm_user_prompt(),
+                active_prompt_id: None,
                 temperature: default_temperature(),
                 stream: true,
             },
@@ -447,6 +608,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
                     api_key,
                     model,
                     prompt,
+                    active_prompt_id,
                 } => {
                     let display_name = if model.trim().is_empty() {
                         "VLM OCR".into()
@@ -465,6 +627,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
                                     api_key,
                                     model,
                                     prompt,
+                                    active_prompt_id,
                                 },
                             },
                             OcrEngineConfig {
@@ -554,6 +717,8 @@ pub enum OcrBackendConfig {
         model: String,
         #[serde(default = "default_vlm_ocr_prompt")]
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_prompt_id: Option<String>,
     },
     /// Deterministic mock OCR engine for testing and headless UI verification.
     Mock {
@@ -1007,6 +1172,7 @@ translate_input = "Alt+Q"
                 api_key: String::new(),
                 model: String::new(),
                 prompt: default_vlm_ocr_prompt(),
+                active_prompt_id: None,
             },
         });
         assert!(disabled_vlm.validate().is_ok());
@@ -1029,6 +1195,7 @@ translate_input = "Alt+Q"
                     model: model.into(),
                     system_prompt: default_llm_system_prompt(),
                     user_prompt_template: default_llm_user_prompt(),
+                    active_prompt_id: None,
                     temperature: default_temperature(),
                     stream: true,
                 },
@@ -1056,6 +1223,7 @@ translate_input = "Alt+Q"
                     api_key: String::new(),
                     model: model.into(),
                     prompt: default_vlm_ocr_prompt(),
+                    active_prompt_id: None,
                 },
             });
             assert!(
@@ -1063,5 +1231,94 @@ translate_input = "Alt+Q"
                 "expected enabled VLM with url={url:?}, model={model:?} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn prompt_presets_roundtrip_resolve_and_validate() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.prompts.translation.push(TranslationPromptPreset {
+            id: "academic".into(),
+            name: "学术论文".into(),
+            system_prompt: "Translate in formal academic tone.".into(),
+            user_prompt_template: "Paper ({source}->{target}): {text}".into(),
+        });
+        cfg.prompts.ocr.push(OcrPromptPreset {
+            id: "math_only".into(),
+            name: "仅公式".into(),
+            prompt: "Extract only LaTeX equations.".into(),
+        });
+        if let TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } = &mut cfg.translators[1].kind
+        {
+            *active_prompt_id = Some("academic".into());
+        }
+
+        ConfigStore::save_atomic(&path, &cfg).unwrap();
+        let loaded = ConfigStore::load_or_default(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        // Resolve matching preset, None (default), and stale/deleted preset ID.
+        assert_eq!(
+            loaded
+                .prompts
+                .resolve_translation_prompt(Some("academic"), "fb_sys", "fb_usr"),
+            (
+                "Translate in formal academic tone.",
+                "Paper ({source}->{target}): {text}"
+            )
+        );
+        assert_eq!(
+            loaded
+                .prompts
+                .resolve_translation_prompt(None, "fb_sys", "fb_usr"),
+            ("fb_sys", "fb_usr")
+        );
+        assert_eq!(
+            loaded
+                .prompts
+                .resolve_translation_prompt(Some("deleted_id"), "fb_sys", "fb_usr"),
+            ("fb_sys", "fb_usr")
+        );
+        assert_eq!(
+            loaded
+                .prompts
+                .resolve_ocr_prompt(Some("math_only"), "fb_ocr"),
+            "Extract only LaTeX equations."
+        );
+        assert_eq!(
+            loaded.prompts.resolve_ocr_prompt(None, "fb_ocr"),
+            "fb_ocr"
+        );
+        assert_eq!(
+            loaded.prompts.resolve_ocr_prompt(Some("missing"), "fb_ocr"),
+            "fb_ocr"
+        );
+
+        // Reject duplicate preset IDs, whitespace-padded IDs, empty names, missing `{text}`, and blank OCR prompts.
+        let mut dup = cfg.clone();
+        dup.prompts
+            .translation
+            .push(dup.prompts.translation[0].clone());
+        assert!(dup.validate().is_err());
+
+        let mut padded_id = cfg.clone();
+        padded_id.prompts.translation[0].id = " academic ".into();
+        assert!(padded_id.validate().is_err());
+
+        let mut missing_text = cfg.clone();
+        missing_text.prompts.translation[0].user_prompt_template = "Translate to Chinese".into();
+        assert!(missing_text.validate().is_err());
+
+        let mut blank_ocr_prompt = cfg.clone();
+        blank_ocr_prompt.prompts.ocr[0].prompt = "   ".into();
+        assert!(blank_ocr_prompt.validate().is_err());
+
+        let mut empty_name = cfg;
+        empty_name.prompts.ocr[0].name = "   ".into();
+        assert!(empty_name.validate().is_err());
     }
 }

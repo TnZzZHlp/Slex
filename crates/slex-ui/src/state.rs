@@ -4,18 +4,20 @@ use std::time::{Duration, Instant};
 use rune::{AppHandle, ColorScheme, Live, Pixels, TextEdit, Tray, Tx, Waker, WindowHandle};
 use rune_update::machine::View as UpdateView;
 use rune_update::service::{Answer as UpdateAnswer, Ticket as UpdateTicket, UpdaterService};
-use slex_core::cache::ocr_config_fingerprint;
+use slex_core::cache::{ocr_config_fingerprint, translator_config_fingerprint};
 use slex_core::config::{
-    OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind, default_system_ocr_name,
-    default_vlm_ocr_prompt, default_webdav_remote_path,
+    OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, PromptConfig, TranslationPromptPreset,
+    TranslatorConfig, TranslatorKind, default_llm_system_prompt, default_llm_user_prompt,
+    default_system_ocr_name, default_vlm_ocr_prompt, default_webdav_remote_path,
 };
 use slex_core::webdav::{
     WebDavTargetIdentity, parse_and_merge_pulled_toml, syncable_config_hash,
 };
 use slex_core::{
-    AppConfig, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats, ConfigStore,
-    ImageData, Language, LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode, Rect,
-    RequestId, SavedWindowPlacement, ThemePreference, TriggerSource, WebDavConfig, WebDavOpKind,
+    AppConfig, AttemptId, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats,
+    ConfigStore, ImageData, Language, LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode,
+    Rect, RequestId, SavedWindowPlacement, ThemePreference, TriggerSource, WebDavConfig,
+    WebDavOpKind,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -194,6 +196,11 @@ pub struct ProviderItem {
     pub group: SourceGroup,
     pub enabled: bool,
     pub meta: String,
+    pub active_prompt_id: Option<String>,
+    pub config_fingerprint: Option<String>,
+    pub active_attempt_id: Option<AttemptId>,
+    pub min_expected_attempt_id: Option<AttemptId>,
+    pub pending_retry_seq: Option<u64>,
     pub translation: String,
     pub streaming: bool,
     pub completed: bool,
@@ -233,6 +240,7 @@ pub struct OcrEngineItem {
     pub id: String,
     pub name: String,
     pub group: OcrGroup,
+    pub active_prompt_id: Option<String>,
     pub config_fingerprint: String,
     pub default_language_hint: Option<String>,
     pub recognized_text: String,
@@ -300,6 +308,37 @@ pub struct ActiveWebDavRequest {
     pub pull_snapshot: Option<WebDavPullSnapshot>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PromptChangeTarget {
+    Translator(String),
+    OcrEngine(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPromptChange {
+    pub target: PromptChangeTarget,
+    pub prompt_id: Option<String>,
+    pub notice_target: NoticeTarget,
+    pub from_settings: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightPromptTx {
+    pub tx_id: u64,
+    pub target: PromptChangeTarget,
+    pub prompt_id: Option<String>,
+    pub notice_target: NoticeTarget,
+    pub captured_request_id: Option<RequestId>,
+    pub captured_image_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredPromptRefresh {
+    pub target: PromptChangeTarget,
+    pub captured_request_id: Option<RequestId>,
+    pub captured_image_seq: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum PendingConfigOp {
     Save {
@@ -319,6 +358,7 @@ pub enum PendingConfigOp {
         tx_id: u64,
         disk_error: String,
         webdav_pull_target_fp: Option<(bool, WebDavTargetIdentity, String)>,
+        prompt_rollback_notice: Option<(NoticeTarget, PromptChangeTarget)>,
         is_conflict: bool,
     },
 }
@@ -348,6 +388,82 @@ pub enum OcrDraftField {
     ApiKey,
     Model,
     Prompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslationPromptField {
+    Name,
+    SystemPrompt,
+    UserPromptTemplate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrPromptField {
+    Name,
+    Prompt,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranslationPromptDraft {
+    pub id: String,
+    pub name: TextEdit,
+    pub system_prompt: TextEdit,
+    pub user_prompt_template: TextEdit,
+}
+
+impl TranslationPromptDraft {
+    pub fn from_config(cfg: &TranslationPromptPreset) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            name: TextEdit::new(&cfg.name),
+            system_prompt: TextEdit::new(&cfg.system_prompt),
+            user_prompt_template: TextEdit::new(&cfg.user_prompt_template),
+        }
+    }
+
+    pub fn to_config(&self) -> TranslationPromptPreset {
+        let trimmed_name = self.name.text.trim();
+        TranslationPromptPreset {
+            id: self.id.clone(),
+            name: if trimmed_name.is_empty() {
+                self.id.clone()
+            } else {
+                trimmed_name.to_string()
+            },
+            system_prompt: self.system_prompt.text.clone(),
+            user_prompt_template: self.user_prompt_template.text.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OcrPromptDraft {
+    pub id: String,
+    pub name: TextEdit,
+    pub prompt: TextEdit,
+}
+
+impl OcrPromptDraft {
+    pub fn from_config(cfg: &OcrPromptPreset) -> Self {
+        Self {
+            id: cfg.id.clone(),
+            name: TextEdit::new(&cfg.name),
+            prompt: TextEdit::new(&cfg.prompt),
+        }
+    }
+
+    pub fn to_config(&self) -> OcrPromptPreset {
+        let trimmed_name = self.name.text.trim();
+        OcrPromptPreset {
+            id: self.id.clone(),
+            name: if trimmed_name.is_empty() {
+                self.id.clone()
+            } else {
+                trimmed_name.to_string()
+            },
+            prompt: self.prompt.text.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +552,7 @@ pub enum OcrDraftKind {
         api_key: TextEdit,
         model: TextEdit,
         prompt: TextEdit,
+        active_prompt_id: Option<String>,
     },
     Mock {
         fixed_text: String,
@@ -469,11 +586,13 @@ impl OcrEngineDraft {
                 api_key,
                 model,
                 prompt,
+                active_prompt_id,
             } => OcrDraftKind::VlmOpenAi {
                 base_url: TextEdit::new(base_url),
                 api_key: TextEdit::new(api_key),
                 model: TextEdit::new(model),
                 prompt: TextEdit::new(prompt),
+                active_prompt_id: active_prompt_id.clone(),
             },
             OcrBackendConfig::Mock { fixed_text } => OcrDraftKind::Mock {
                 fixed_text: fixed_text.clone(),
@@ -505,6 +624,7 @@ impl OcrEngineDraft {
                 api_key,
                 model,
                 prompt,
+                active_prompt_id,
             } => {
                 let trimmed_prompt = prompt.text.trim();
                 OcrBackendConfig::VlmOpenAi {
@@ -516,6 +636,7 @@ impl OcrEngineDraft {
                     } else {
                         trimmed_prompt.to_string()
                     },
+                    active_prompt_id: active_prompt_id.clone(),
                 }
             }
             OcrDraftKind::Mock { fixed_text } => OcrBackendConfig::Mock {
@@ -606,6 +727,7 @@ pub enum TranslatorDraftKind {
         model: TextEdit,
         system_prompt: String,
         user_prompt_template: String,
+        active_prompt_id: Option<String>,
         temperature: f32,
         stream: bool,
     },
@@ -645,6 +767,7 @@ impl TranslatorDraft {
                 model,
                 system_prompt,
                 user_prompt_template,
+                active_prompt_id,
                 temperature,
                 stream,
             } => TranslatorDraftKind::OpenAi {
@@ -653,6 +776,7 @@ impl TranslatorDraft {
                 model: TextEdit::new(model),
                 system_prompt: system_prompt.clone(),
                 user_prompt_template: user_prompt_template.clone(),
+                active_prompt_id: active_prompt_id.clone(),
                 temperature: *temperature,
                 stream: *stream,
             },
@@ -694,6 +818,7 @@ impl TranslatorDraft {
                 model,
                 system_prompt,
                 user_prompt_template,
+                active_prompt_id,
                 temperature,
                 stream,
             } => TranslatorKind::OpenAi {
@@ -702,6 +827,7 @@ impl TranslatorDraft {
                 model: model.text.trim().to_string(),
                 system_prompt: system_prompt.clone(),
                 user_prompt_template: user_prompt_template.clone(),
+                active_prompt_id: active_prompt_id.clone(),
                 temperature: *temperature,
                 stream: *stream,
             },
@@ -951,6 +1077,7 @@ pub struct SlexAppState {
     pub mini_height_animation_pending: bool,
     pub mini_submit_seq: u64,
     pub mini_dropdown: Option<&'static str>,
+    pub mini_prompt_dropdown_provider_id: Option<String>,
     pub providers: Vec<ProviderItem>,
     pub active_provider_id: Option<String>,
     pub translation_phase: TranslationPhase,
@@ -967,6 +1094,7 @@ pub struct SlexAppState {
     pub math_client: rune_kit::math::Client,
     pub ocr_translation_provider_id: Option<String>,
     pub ocr_dropdown: Option<&'static str>,
+    pub ocr_prompt_dropdown_engine_id: Option<String>,
     pub ocr_submit_seq: u64,
     pub ocr_engines: Vec<OcrEngineItem>,
     pub active_ocr_engine_idx: usize,
@@ -978,6 +1106,13 @@ pub struct SlexAppState {
 
     // Settings state (hydrated from AppConfig & persisted on save)
     pub settings_dropdown: Option<&'static str>,
+    pub queued_prompt_changes: Vec<QueuedPromptChange>,
+    pub in_flight_prompt_tx: Option<InFlightPromptTx>,
+    pub deferred_prompt_refreshes: Vec<DeferredPromptRefresh>,
+    pub mini_prompt_notice_source: Option<(PromptChangeTarget, String)>,
+    pub ocr_prompt_notice_source: Option<(PromptChangeTarget, String)>,
+    pub settings_prompt_notice_source: Option<(PromptChangeTarget, String)>,
+    pub next_retry_seq: u64,
     pub config_save_state: ConfigSaveState,
     pub saved_clear_at: Option<f64>,
     pub general_source_lang: Language,
@@ -993,10 +1128,14 @@ pub struct SlexAppState {
     pub proxy_url_edit: TextEdit,
     pub draft_translators: Vec<TranslatorDraft>,
     pub draft_ocr_engines: Vec<OcrEngineDraft>,
+    pub draft_translation_prompts: Vec<TranslationPromptDraft>,
+    pub draft_ocr_prompts: Vec<OcrPromptDraft>,
     pub draft_revision: u64,
     pub saving_draft_revision: u64,
     pub editing_translator_id: Option<String>,
     pub editing_ocr_engine_id: Option<String>,
+    pub editing_translation_prompt_id: Option<String>,
+    pub editing_ocr_prompt_id: Option<String>,
     pub scratch_edit: TextEdit,
     pub ocr_auto_translate: bool,
     pub ocr_merge_lines: bool,
@@ -1088,7 +1227,7 @@ impl SlexAppState {
             ),
         };
 
-        let providers = providers_from_config(&config.translators);
+        let providers = providers_from_config(&config.translators, &config.prompts);
         let active_provider_id = config
             .ui
             .active_translator_id
@@ -1108,7 +1247,8 @@ impl SlexAppState {
             .unwrap_or_else(|| config.language.default_target.clone());
         let general_source_lang = config.language.default_source.clone();
         let general_target_lang = config.language.default_target.clone();
-        let ocr_engines = production_ocr_engines_from_config(&config.ocr.engines);
+        let ocr_engines =
+            production_ocr_engines_from_config(&config.ocr.engines, &config.prompts);
         let active_ocr_engine_idx = config
             .ocr
             .resolve_default_engine_id()
@@ -1131,6 +1271,18 @@ impl SlexAppState {
             .engines
             .iter()
             .map(OcrEngineDraft::from_config)
+            .collect();
+        let draft_translation_prompts: Vec<TranslationPromptDraft> = config
+            .prompts
+            .translation
+            .iter()
+            .map(TranslationPromptDraft::from_config)
+            .collect();
+        let draft_ocr_prompts: Vec<OcrPromptDraft> = config
+            .prompts
+            .ocr
+            .iter()
+            .map(OcrPromptDraft::from_config)
             .collect();
         let ocr_auto_translate = matches!(config.ocr.default_mode, OcrMode::TranslateAndShow);
         let ocr_mode = match config.ocr.output_view {
@@ -1236,6 +1388,7 @@ impl SlexAppState {
             mini_height_animation_pending: false,
             mini_submit_seq: 0,
             mini_dropdown: None,
+            mini_prompt_dropdown_provider_id: None,
             providers,
             active_provider_id,
             translation_phase: TranslationPhase::Idle,
@@ -1251,6 +1404,7 @@ impl SlexAppState {
             math_client: rune_kit::math::Client::default(),
             ocr_translation_provider_id: None,
             ocr_dropdown: None,
+            ocr_prompt_dropdown_engine_id: None,
             ocr_submit_seq: 0,
             ocr_engines,
             active_ocr_engine_idx,
@@ -1261,6 +1415,13 @@ impl SlexAppState {
             ocr_copied_clear_at: None,
 
             settings_dropdown: None,
+            queued_prompt_changes: Vec::new(),
+            in_flight_prompt_tx: None,
+            deferred_prompt_refreshes: Vec::new(),
+            mini_prompt_notice_source: None,
+            ocr_prompt_notice_source: None,
+            settings_prompt_notice_source: None,
+            next_retry_seq: 0,
             config_save_state: ConfigSaveState::Idle,
             saved_clear_at: None,
             general_source_lang,
@@ -1276,10 +1437,14 @@ impl SlexAppState {
             proxy_url_edit: TextEdit::new(proxy_url_str),
             draft_translators,
             draft_ocr_engines,
+            draft_translation_prompts,
+            draft_ocr_prompts,
             draft_revision: 0,
             saving_draft_revision: 0,
             editing_translator_id: None,
             editing_ocr_engine_id: None,
+            editing_translation_prompt_id: None,
+            editing_ocr_prompt_id: None,
             scratch_edit: TextEdit::new(""),
             ocr_auto_translate,
             ocr_merge_lines,
@@ -1991,6 +2156,7 @@ impl SlexAppState {
             let changed = self.active_provider_id.as_deref() != Some(id);
             self.active_provider_id = Some(id.to_string());
             self.sources_popover_open = false;
+            self.mini_prompt_dropdown_provider_id = None;
             if changed {
                 let id_owned = id.to_string();
                 self.persist_quick_preference_update(|cfg| {
@@ -2070,6 +2236,7 @@ impl SlexAppState {
         let changed = self.active_ocr_engine_idx != idx;
         self.active_ocr_engine_idx = idx;
         self.ocr_popover_open = false;
+        self.ocr_prompt_dropdown_engine_id = None;
 
         if self.is_demo_scene || !changed {
             return;
@@ -2382,6 +2549,7 @@ impl SlexAppState {
         self.auto_translate_due_at = None;
         self.mini_result_expanded = false;
         self.sources_popover_open = false;
+        self.mini_prompt_dropdown_provider_id = None;
         self.invalidate_translations();
         self.translation_phase = TranslationPhase::Cancelled;
         self.sync_mini_window_height_if_changed(false, None);
@@ -2413,6 +2581,10 @@ impl SlexAppState {
             self.mini_notice = Some("当前翻译会话已结束，请按 Enter 重新翻译".into());
             return;
         };
+        let retry_seq = {
+            self.next_retry_seq = self.next_retry_seq.wrapping_add(1).max(1);
+            self.next_retry_seq
+        };
         let Some(p) = self
             .providers
             .iter_mut()
@@ -2420,23 +2592,38 @@ impl SlexAppState {
         else {
             return;
         };
+        let next_min = AttemptId(
+            p.min_expected_attempt_id
+                .into_iter()
+                .chain(p.active_attempt_id)
+                .map(|a| a.0)
+                .max()
+                .unwrap_or(1)
+                .saturating_add(1),
+        );
         p.error = None;
         p.translation.clear();
         p.completed = false;
         p.latency_ms = None;
         p.from_cache = false;
         p.streaming = true;
+        p.min_expected_attempt_id = Some(next_min);
+        p.pending_retry_seq = Some(retry_seq);
         self.translation_phase = TranslationPhase::Streaming;
         self.mini_notice = None;
         if !self.send_backend_cmd_to(
             BackendCommand::RetryProvider {
                 request_id,
                 provider_id: provider_id.clone(),
+                bypass_cache: true,
+                retry_seq,
             },
             NoticeTarget::Mini,
         ) {
             if let Some(p) = self.providers.iter_mut().find(|p| p.id == provider_id) {
                 p.streaming = false;
+                p.min_expected_attempt_id = None;
+                p.pending_retry_seq = None;
                 p.error.clone_from(&self.mini_notice);
             }
             self.recompute_translation_phase();
@@ -3246,6 +3433,22 @@ impl SlexAppState {
             .map(OcrEngineDraft::from_config)
             .collect();
         self.editing_ocr_engine_id = None;
+        self.draft_translation_prompts = cfg
+            .prompts
+            .translation
+            .iter()
+            .map(TranslationPromptDraft::from_config)
+            .collect();
+        self.draft_ocr_prompts = cfg
+            .prompts
+            .ocr
+            .iter()
+            .map(OcrPromptDraft::from_config)
+            .collect();
+        self.editing_translation_prompt_id = None;
+        self.editing_ocr_prompt_id = None;
+        self.mini_prompt_dropdown_provider_id = None;
+        self.ocr_prompt_dropdown_engine_id = None;
 
         self.proxy_mode_idx = match cfg.network.effective_proxy_mode() {
             ProxyMode::System => 0,
@@ -3478,6 +3681,16 @@ impl SlexAppState {
         mode: OcrMode,
         bypass_cache: bool,
     ) {
+        self.rerun_ocr_for_active_engine_inner(image, mode, bypass_cache, true);
+    }
+
+    fn rerun_ocr_for_active_engine_inner(
+        &mut self,
+        image: ImageData,
+        mode: OcrMode,
+        bypass_cache: bool,
+        clear_notice: bool,
+    ) {
         let Some((target_engine_id, target_engine_fp, default_lang_hint)) = self
             .active_ocr_engine()
             .map(|e| (e.id.clone(), e.config_fingerprint.clone(), e.default_language_hint.clone()))
@@ -3514,7 +3727,10 @@ impl SlexAppState {
             eng.ocr_latency_ms = None;
             eng.error = None;
         }
-        self.ocr_notice = None;
+        if clear_notice {
+            self.ocr_notice = None;
+            self.ocr_prompt_notice_source = None;
+        }
         if !self.send_backend_cmd_to(
             BackendCommand::RunOcr {
                 image,
@@ -3582,6 +3798,7 @@ impl SlexAppState {
             eng.error = None;
         }
         self.ocr_notice = None;
+        self.ocr_prompt_notice_source = None;
         if !self.send_backend_cmd_to(
             BackendCommand::RunOcr {
                 image,
@@ -3740,6 +3957,7 @@ impl SlexAppState {
                     if !self.has_enable_prereq_notice() {
                         self.settings_notice = Some("配置已写入磁盘（后端未运行）".into());
                     }
+                    self.flush_queued_prompt_changes();
                 }
                 Err(e) => {
                     self.config_save_state = ConfigSaveState::Failed;
@@ -3753,17 +3971,25 @@ impl SlexAppState {
     /// results for providers / OCR engines that remain compatible.
     fn apply_committed_config(&mut self, candidate: AppConfig, from_webdav_pull: bool) {
         let prev_providers = std::mem::take(&mut self.providers);
-        let mut merged = providers_from_config(&candidate.translators);
+        let mut merged = providers_from_config(&candidate.translators, &candidate.prompts);
         for item in &mut merged {
-            if let Some(old) = prev_providers.iter().find(|p| p.id == item.id) {
+            if let Some(old) = prev_providers
+                .iter()
+                .find(|p| p.id == item.id && p.config_fingerprint == item.config_fingerprint)
+            {
                 item.translation.clone_from(&old.translation);
                 item.streaming = old.streaming;
                 item.completed = old.completed;
                 item.error.clone_from(&old.error);
                 item.latency_ms = old.latency_ms;
                 item.from_cache = old.from_cache;
+                item.active_attempt_id = old.active_attempt_id;
+                item.min_expected_attempt_id = old.min_expected_attempt_id;
+                item.pending_retry_seq = old.pending_retry_seq;
             }
         }
+        self.mini_prompt_dropdown_provider_id = None;
+        self.ocr_prompt_dropdown_engine_id = None;
         self.providers = merged;
         if from_webdav_pull {
             self.active_provider_id = candidate
@@ -3790,7 +4016,8 @@ impl SlexAppState {
 
         let prev_active_ocr_id = self.active_ocr_engine().map(|e| e.id.clone());
         let prev_ocr_engines = std::mem::take(&mut self.ocr_engines);
-        let mut merged_ocr = production_ocr_engines_from_config(&candidate.ocr.engines);
+        let mut merged_ocr =
+            production_ocr_engines_from_config(&candidate.ocr.engines, &candidate.prompts);
         for item in &mut merged_ocr {
             if let Some(old) = prev_ocr_engines.iter().find(|e| {
                 e.id == item.id
@@ -4113,9 +4340,8 @@ impl SlexAppState {
             base_name.to_string()
         };
 
-        let default_sys = "You are a professional, concise translator. Output only the translated text without explanations or markdown wrappers.".to_string();
-        let default_usr =
-            "Translate the following text from {source} to {target}:\n\n{text}".to_string();
+        let default_sys = default_llm_system_prompt();
+        let default_usr = default_llm_user_prompt();
 
         let (enabled, kind) = match preset {
             TranslatorPreset::OpenAiCustom => (
@@ -4126,6 +4352,7 @@ impl SlexAppState {
                     model: TextEdit::new(""),
                     system_prompt: default_sys,
                     user_prompt_template: default_usr,
+                    active_prompt_id: None,
                     temperature: 0.2,
                     stream: true,
                 },
@@ -4300,6 +4527,7 @@ impl SlexAppState {
                     api_key: TextEdit::new(""),
                     model: TextEdit::new(""),
                     prompt: TextEdit::new(&prompt),
+                    active_prompt_id: None,
                 },
             ),
         };
@@ -4394,6 +4622,872 @@ impl SlexAppState {
         }
     }
 
+    pub fn translation_prompt_name(&self, prompt_id: Option<&str>) -> Option<&str> {
+        let pid = prompt_id?;
+        self.config
+            .prompts
+            .translation
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.as_str())
+    }
+
+    pub fn ocr_prompt_name(&self, prompt_id: Option<&str>) -> Option<&str> {
+        let pid = prompt_id?;
+        self.config
+            .prompts
+            .ocr
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.as_str())
+    }
+
+    pub fn add_translation_prompt_preset(&mut self) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再新建 Prompt 预设".into());
+            return;
+        }
+        let mut idx = 1usize;
+        let id = loop {
+            let candidate = format!("trans_prompt_{idx}");
+            let used_in_presets = self
+                .draft_translation_prompts
+                .iter()
+                .any(|p| p.id == candidate);
+            let used_in_refs = self.draft_translators.iter().any(|d| {
+                matches!(
+                    &d.kind,
+                    TranslatorDraftKind::OpenAi {
+                        active_prompt_id: Some(aid),
+                        ..
+                    } if aid == &candidate
+                )
+            }) || self.config.translators.iter().any(|t| {
+                matches!(
+                    &t.kind,
+                    TranslatorKind::OpenAi {
+                        active_prompt_id: Some(aid),
+                        ..
+                    } if aid == &candidate
+                )
+            });
+            if !used_in_presets && !used_in_refs {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let mut name_idx = 1usize;
+        let display_name = loop {
+            let candidate = format!("自定义翻译 Prompt #{name_idx}");
+            if !self
+                .draft_translation_prompts
+                .iter()
+                .any(|p| p.name.text.trim() == candidate)
+            {
+                break candidate;
+            }
+            name_idx += 1;
+        };
+        self.draft_translation_prompts.push(TranslationPromptDraft {
+            id: id.clone(),
+            name: TextEdit::new(&display_name),
+            system_prompt: TextEdit::new(default_llm_system_prompt()),
+            user_prompt_template: TextEdit::new(default_llm_user_prompt()),
+        });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.editing_translation_prompt_id = Some(id);
+        self.settings_dropdown = None;
+        self.settings_notice = None;
+    }
+
+    pub fn delete_translation_prompt_preset(&mut self, preset_id: &str) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再删除 Prompt 预设".into());
+            return;
+        }
+        self.draft_translation_prompts
+            .retain(|p| p.id != preset_id);
+        for d in &mut self.draft_translators {
+            if let TranslatorDraftKind::OpenAi {
+                active_prompt_id, ..
+            } = &mut d.kind
+                && active_prompt_id.as_deref() == Some(preset_id)
+            {
+                *active_prompt_id = None;
+            }
+        }
+        if self.editing_translation_prompt_id.as_deref() == Some(preset_id) {
+            self.editing_translation_prompt_id = None;
+        }
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    pub fn translation_prompt_field_mut(
+        &mut self,
+        preset_id: &str,
+        field: TranslationPromptField,
+    ) -> &mut TextEdit {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if let Some(p) = self
+            .draft_translation_prompts
+            .iter_mut()
+            .find(|item| item.id == preset_id)
+        {
+            return match field {
+                TranslationPromptField::Name => &mut p.name,
+                TranslationPromptField::SystemPrompt => &mut p.system_prompt,
+                TranslationPromptField::UserPromptTemplate => &mut p.user_prompt_template,
+            };
+        }
+        &mut self.scratch_edit
+    }
+
+    pub fn add_ocr_prompt_preset(&mut self) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再新建 OCR Prompt 预设".into());
+            return;
+        }
+        let mut idx = 1usize;
+        let id = loop {
+            let candidate = format!("ocr_prompt_{idx}");
+            let used_in_presets = self.draft_ocr_prompts.iter().any(|p| p.id == candidate);
+            let used_in_refs = self.draft_ocr_engines.iter().any(|d| {
+                matches!(
+                    &d.kind,
+                    OcrDraftKind::VlmOpenAi {
+                        active_prompt_id: Some(aid),
+                        ..
+                    } if aid == &candidate
+                )
+            }) || self.config.ocr.engines.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    OcrBackendConfig::VlmOpenAi {
+                        active_prompt_id: Some(aid),
+                        ..
+                    } if aid == &candidate
+                )
+            });
+            if !used_in_presets && !used_in_refs {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let mut name_idx = 1usize;
+        let display_name = loop {
+            let candidate = format!("自定义 OCR Prompt #{name_idx}");
+            if !self
+                .draft_ocr_prompts
+                .iter()
+                .any(|p| p.name.text.trim() == candidate)
+            {
+                break candidate;
+            }
+            name_idx += 1;
+        };
+        self.draft_ocr_prompts.push(OcrPromptDraft {
+            id: id.clone(),
+            name: TextEdit::new(&display_name),
+            prompt: TextEdit::new(default_vlm_ocr_prompt()),
+        });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.editing_ocr_prompt_id = Some(id);
+        self.settings_dropdown = None;
+        self.settings_notice = None;
+    }
+
+    pub fn delete_ocr_prompt_preset(&mut self, preset_id: &str) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            self.settings_notice = Some("配置正在应用中，请稍后再删除 OCR Prompt 预设".into());
+            return;
+        }
+        self.draft_ocr_prompts.retain(|p| p.id != preset_id);
+        for d in &mut self.draft_ocr_engines {
+            if let OcrDraftKind::VlmOpenAi {
+                active_prompt_id, ..
+            } = &mut d.kind
+                && active_prompt_id.as_deref() == Some(preset_id)
+            {
+                *active_prompt_id = None;
+            }
+        }
+        if self.editing_ocr_prompt_id.as_deref() == Some(preset_id) {
+            self.editing_ocr_prompt_id = None;
+        }
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    pub fn ocr_prompt_field_mut(
+        &mut self,
+        preset_id: &str,
+        field: OcrPromptField,
+    ) -> &mut TextEdit {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if let Some(p) = self
+            .draft_ocr_prompts
+            .iter_mut()
+            .find(|item| item.id == preset_id)
+        {
+            return match field {
+                OcrPromptField::Name => &mut p.name,
+                OcrPromptField::Prompt => &mut p.prompt,
+            };
+        }
+        &mut self.scratch_edit
+    }
+
+    pub fn set_translator_draft_prompt(
+        &mut self,
+        provider_id: &str,
+        prompt_id: Option<String>,
+    ) {
+        self.settings_dropdown = None;
+        if self.is_demo_scene {
+            if let Some(d) = self
+                .draft_translators
+                .iter_mut()
+                .find(|item| item.id == provider_id)
+                && let TranslatorDraftKind::OpenAi {
+                    active_prompt_id, ..
+                } = &mut d.kind
+            {
+                active_prompt_id.clone_from(&prompt_id);
+            }
+            if let Some(p) = self.providers.iter_mut().find(|p| p.id == provider_id) {
+                p.active_prompt_id = prompt_id;
+            }
+            return;
+        }
+        // If this source is a newly-added draft not yet committed to `self.config`,
+        // keep the prompt selection in the draft so normal Settings auto-save commits them together (M1).
+        let committed_exists = self.config.translators.iter().any(|t| {
+            t.id == provider_id && matches!(t.kind, TranslatorKind::OpenAi { .. })
+        });
+        if !committed_exists {
+            if let Some(d) = self
+                .draft_translators
+                .iter_mut()
+                .find(|item| item.id == provider_id)
+                && let TranslatorDraftKind::OpenAi {
+                    active_prompt_id, ..
+                } = &mut d.kind
+            {
+                *active_prompt_id = prompt_id;
+                self.draft_revision = self.draft_revision.wrapping_add(1);
+            }
+            return;
+        }
+        self.enqueue_prompt_change(
+            PromptChangeTarget::Translator(provider_id.to_string()),
+            prompt_id,
+            NoticeTarget::Settings,
+            true,
+        );
+    }
+
+    pub fn set_ocr_draft_prompt(&mut self, engine_id: &str, prompt_id: Option<String>) {
+        self.settings_dropdown = None;
+        if self.is_demo_scene {
+            if let Some(d) = self
+                .draft_ocr_engines
+                .iter_mut()
+                .find(|item| item.id == engine_id)
+                && let OcrDraftKind::VlmOpenAi {
+                    active_prompt_id, ..
+                } = &mut d.kind
+            {
+                active_prompt_id.clone_from(&prompt_id);
+            }
+            if let Some(e) = self.ocr_engines.iter_mut().find(|e| e.id == engine_id) {
+                e.active_prompt_id = prompt_id;
+            }
+            return;
+        }
+        let committed_exists = self.config.ocr.engines.iter().any(|e| {
+            e.id == engine_id && matches!(e.kind, OcrBackendConfig::VlmOpenAi { .. })
+        });
+        if !committed_exists {
+            if let Some(d) = self
+                .draft_ocr_engines
+                .iter_mut()
+                .find(|item| item.id == engine_id)
+                && let OcrDraftKind::VlmOpenAi {
+                    active_prompt_id, ..
+                } = &mut d.kind
+            {
+                *active_prompt_id = prompt_id;
+                self.draft_revision = self.draft_revision.wrapping_add(1);
+            }
+            return;
+        }
+        self.enqueue_prompt_change(
+            PromptChangeTarget::OcrEngine(engine_id.to_string()),
+            prompt_id,
+            NoticeTarget::Settings,
+            true,
+        );
+    }
+
+    /// Switches the active prompt of an LLM translator from the Mini window dropdown.
+    /// Commits ONLY that provider's `active_prompt_id` transactionally (without implicitly saving
+    /// unrelated Settings drafts), coalesces same-source rapid A->B->C switches while preserving
+    /// cross-source switches, and refreshes ONLY that provider after the config transaction succeeds.
+    pub fn select_translator_prompt_quick(
+        &mut self,
+        provider_id: &str,
+        prompt_id: Option<&str>,
+    ) {
+        self.mini_prompt_dropdown_provider_id = None;
+        let prompt_owned = prompt_id.map(str::to_string);
+        if self.is_demo_scene {
+            if let Some(p) = self.providers.iter_mut().find(|p| p.id == provider_id) {
+                p.active_prompt_id = prompt_owned;
+            }
+            return;
+        }
+        self.enqueue_prompt_change(
+            PromptChangeTarget::Translator(provider_id.to_string()),
+            prompt_owned,
+            NoticeTarget::Mini,
+            false,
+        );
+    }
+
+    /// Switches the active prompt of a VLM OCR engine from the OCR panel dropdown.
+    /// Commits ONLY that engine's `active_prompt_id` transactionally (without implicitly saving
+    /// unrelated Settings drafts), coalesces same-source rapid A->B->C switches while preserving
+    /// cross-source switches, and re-runs OCR ONLY for that engine after the config transaction succeeds.
+    pub fn select_ocr_engine_prompt_quick(
+        &mut self,
+        engine_id: &str,
+        prompt_id: Option<&str>,
+    ) {
+        self.ocr_prompt_dropdown_engine_id = None;
+        let prompt_owned = prompt_id.map(str::to_string);
+        if self.is_demo_scene {
+            if let Some(e) = self.ocr_engines.iter_mut().find(|e| e.id == engine_id) {
+                e.active_prompt_id = prompt_owned;
+            }
+            return;
+        }
+        self.enqueue_prompt_change(
+            PromptChangeTarget::OcrEngine(engine_id.to_string()),
+            prompt_owned,
+            NoticeTarget::Ocr,
+            false,
+        );
+    }
+
+    fn set_notice_for_target(&mut self, target: NoticeTarget, msg: Option<String>) {
+        match target {
+            NoticeTarget::Mini => self.mini_notice = msg,
+            NoticeTarget::Ocr => self.ocr_notice = msg,
+            NoticeTarget::Settings => self.settings_notice = msg,
+        }
+    }
+
+    const fn prompt_notice_source_mut(
+        &mut self,
+        target: NoticeTarget,
+    ) -> &mut Option<(PromptChangeTarget, String)> {
+        match target {
+            NoticeTarget::Mini => &mut self.mini_prompt_notice_source,
+            NoticeTarget::Ocr => &mut self.ocr_prompt_notice_source,
+            NoticeTarget::Settings => &mut self.settings_prompt_notice_source,
+        }
+    }
+
+    fn set_prompt_error_notice(
+        &mut self,
+        notice_target: NoticeTarget,
+        source: &PromptChangeTarget,
+        msg: String,
+    ) {
+        *self.prompt_notice_source_mut(notice_target) = Some((source.clone(), msg.clone()));
+        self.set_notice_for_target(notice_target, Some(msg));
+    }
+
+    fn clear_prompt_notice_if_owned(
+        &mut self,
+        notice_target: NoticeTarget,
+        source: &PromptChangeTarget,
+    ) {
+        let current_text = match notice_target {
+            NoticeTarget::Mini => self.mini_notice.as_deref(),
+            NoticeTarget::Ocr => self.ocr_notice.as_deref(),
+            NoticeTarget::Settings => self.settings_notice.as_deref(),
+        };
+        let owned_matches = match notice_target {
+            NoticeTarget::Mini => self.mini_prompt_notice_source.as_ref(),
+            NoticeTarget::Ocr => self.ocr_prompt_notice_source.as_ref(),
+            NoticeTarget::Settings => self.settings_prompt_notice_source.as_ref(),
+        }
+        .is_some_and(|(src, recorded_msg)| {
+            src == source && current_text == Some(recorded_msg.as_str())
+        });
+        if owned_matches {
+            *self.prompt_notice_source_mut(notice_target) = None;
+            if notice_target != NoticeTarget::Settings || !self.has_enable_prereq_notice() {
+                self.set_notice_for_target(notice_target, None);
+            }
+        }
+    }
+
+    fn defer_prompt_refresh(
+        &mut self,
+        target: PromptChangeTarget,
+        captured_request_id: Option<RequestId>,
+        captured_image_seq: u64,
+    ) {
+        if let Some(existing) = self
+            .deferred_prompt_refreshes
+            .iter_mut()
+            .find(|r| r.target == target)
+        {
+            existing.captured_request_id = captured_request_id;
+            existing.captured_image_seq = captured_image_seq;
+        } else {
+            self.deferred_prompt_refreshes.push(DeferredPromptRefresh {
+                target,
+                captured_request_id,
+                captured_image_seq,
+            });
+        }
+    }
+
+    fn clear_deferred_prompt_refresh(&mut self, target: &PromptChangeTarget) {
+        self.deferred_prompt_refreshes
+            .retain(|r| &r.target != target);
+    }
+
+    fn dispatch_deferred_prompt_refresh_if_no_queued(&mut self, target: &PromptChangeTarget) {
+        if self.queued_prompt_changes.iter().any(|q| &q.target == target) {
+            return;
+        }
+        if let Some(pos) = self
+            .deferred_prompt_refreshes
+            .iter()
+            .position(|r| &r.target == target)
+        {
+            let deferred = self.deferred_prompt_refreshes.remove(pos);
+            self.dispatch_prompt_refresh(
+                &deferred.target,
+                deferred.captured_request_id,
+                deferred.captured_image_seq,
+                true,
+            );
+        }
+    }
+
+    fn cancel_queued_prompt_changes_after_rollback_failure(&mut self) {
+        let queued = std::mem::take(&mut self.queued_prompt_changes);
+        self.deferred_prompt_refreshes.clear();
+        for q in queued {
+            self.set_prompt_error_notice(
+                q.notice_target,
+                &q.target,
+                "此前配置回滚失败，已取消排队中的 Prompt 切换，请修复配置后重试".into(),
+            );
+        }
+    }
+
+    fn committed_prompt_id_for_target(&self, target: &PromptChangeTarget) -> Option<String> {
+        match target {
+            PromptChangeTarget::Translator(pid) => self
+                .config
+                .translators
+                .iter()
+                .find(|t| t.id == *pid)
+                .and_then(|t| match &t.kind {
+                    TranslatorKind::OpenAi {
+                        active_prompt_id, ..
+                    } => active_prompt_id.clone(),
+                    _ => None,
+                }),
+            PromptChangeTarget::OcrEngine(eid) => self
+                .config
+                .ocr
+                .engines
+                .iter()
+                .find(|e| e.id == *eid)
+                .and_then(|e| match &e.kind {
+                    OcrBackendConfig::VlmOpenAi {
+                        active_prompt_id, ..
+                    } => active_prompt_id.clone(),
+                    _ => None,
+                }),
+        }
+    }
+
+    fn enqueue_prompt_change(
+        &mut self,
+        target: PromptChangeTarget,
+        prompt_id: Option<String>,
+        notice_target: NoticeTarget,
+        from_settings: bool,
+    ) {
+        if self.config_load_error.is_some() {
+            self.set_prompt_error_notice(
+                notice_target,
+                &target,
+                "原始配置文件加载失败，无法保存 Prompt 切换".into(),
+            );
+            return;
+        }
+        if self.config_rollback_failed {
+            self.set_prompt_error_notice(
+                notice_target,
+                &target,
+                "此前配置回滚失败，请先在设置中恢复配置后再切换 Prompt".into(),
+            );
+            return;
+        }
+
+        let has_in_flight_same = self
+            .in_flight_prompt_tx
+            .as_ref()
+            .is_some_and(|tx| tx.target == target);
+        let has_queued_same = self
+            .queued_prompt_changes
+            .iter()
+            .any(|q| q.target == target);
+
+        if !has_in_flight_same
+            && !has_queued_same
+            && self.pending_config_op.is_none()
+            && self.committed_prompt_id_for_target(&target) == prompt_id
+        {
+            return;
+        }
+
+        self.clear_prompt_notice_if_owned(notice_target, &target);
+
+        // Coalesce rapid A -> B -> C switches for the SAME target while preserving
+        // independent queued switches for OTHER sources/types.
+        if let Some(existing) = self
+            .queued_prompt_changes
+            .iter_mut()
+            .find(|q| q.target == target)
+        {
+            existing.prompt_id = prompt_id;
+            existing.notice_target = notice_target;
+            existing.from_settings = from_settings;
+        } else {
+            self.queued_prompt_changes.push(QueuedPromptChange {
+                target,
+                prompt_id,
+                notice_target,
+                from_settings,
+            });
+        }
+
+        self.flush_queued_prompt_changes();
+    }
+
+    fn build_scoped_prompt_candidate(&self, change: &QueuedPromptChange) -> Option<AppConfig> {
+        let mut candidate = self.config.clone();
+        match &change.target {
+            PromptChangeTarget::Translator(pid) => {
+                // Only Settings switches may merge an unsaved draft preset; Mini/OCR quick
+                // switches strictly use committed presets (H2).
+                if change.from_settings
+                    && let Some(preset_id) = change.prompt_id.as_deref()
+                    && let Some(draft_preset) = self
+                        .draft_translation_prompts
+                        .iter()
+                        .find(|p| p.id == preset_id)
+                {
+                    let cfg_preset = draft_preset.to_config();
+                    if let Some(existing) = candidate
+                        .prompts
+                        .translation
+                        .iter_mut()
+                        .find(|p| p.id == preset_id)
+                    {
+                        *existing = cfg_preset;
+                    } else {
+                        candidate.prompts.translation.push(cfg_preset);
+                    }
+                }
+                let t = candidate.translators.iter_mut().find(|t| t.id == *pid)?;
+                let TranslatorKind::OpenAi {
+                    active_prompt_id, ..
+                } = &mut t.kind
+                else {
+                    return None;
+                };
+                active_prompt_id.clone_from(&change.prompt_id);
+            }
+            PromptChangeTarget::OcrEngine(eid) => {
+                if change.from_settings
+                    && let Some(preset_id) = change.prompt_id.as_deref()
+                    && let Some(draft_preset) =
+                        self.draft_ocr_prompts.iter().find(|p| p.id == preset_id)
+                {
+                    let cfg_preset = draft_preset.to_config();
+                    if let Some(existing) =
+                        candidate.prompts.ocr.iter_mut().find(|p| p.id == preset_id)
+                    {
+                        *existing = cfg_preset;
+                    } else {
+                        candidate.prompts.ocr.push(cfg_preset);
+                    }
+                }
+                let e = candidate.ocr.engines.iter_mut().find(|e| e.id == *eid)?;
+                let OcrBackendConfig::VlmOpenAi {
+                    active_prompt_id, ..
+                } = &mut e.kind
+                else {
+                    return None;
+                };
+                active_prompt_id.clone_from(&change.prompt_id);
+            }
+        }
+        Some(candidate)
+    }
+
+    /// Always syncs a committed prompt ID back to the matching draft so a subsequent
+    /// failure of a coalesced switch can never leave the draft stale (H1).
+    fn sync_target_prompt_id_to_draft(
+        &mut self,
+        target: &PromptChangeTarget,
+        committed_prompt_id: Option<&str>,
+    ) {
+        let owned = committed_prompt_id.map(str::to_string);
+        match target {
+            PromptChangeTarget::Translator(pid) => {
+                if let Some(d) = self.draft_translators.iter_mut().find(|d| d.id == *pid)
+                    && let TranslatorDraftKind::OpenAi {
+                        active_prompt_id, ..
+                    } = &mut d.kind
+                {
+                    *active_prompt_id = owned;
+                }
+            }
+            PromptChangeTarget::OcrEngine(eid) => {
+                if let Some(d) = self.draft_ocr_engines.iter_mut().find(|d| d.id == *eid)
+                    && let OcrDraftKind::VlmOpenAi {
+                        active_prompt_id, ..
+                    } = &mut d.kind
+                {
+                    *active_prompt_id = owned;
+                }
+            }
+        }
+    }
+
+    fn flush_queued_prompt_changes(&mut self) {
+        while !self.is_demo_scene
+            && self.config_save_state != ConfigSaveState::Applying
+            && !self.config_rollback_failed
+            && !self.queued_prompt_changes.is_empty()
+        {
+            let change = self.queued_prompt_changes.remove(0);
+            let Some(candidate) = self.build_scoped_prompt_candidate(&change) else {
+                self.set_prompt_error_notice(
+                    change.notice_target,
+                    &change.target,
+                    "目标 LLM 来源尚未保存或已移除，无法切换 Prompt".into(),
+                );
+                self.dispatch_deferred_prompt_refresh_if_no_queued(&change.target);
+                continue;
+            };
+            if let Err(e) = candidate.validate() {
+                let msg = format!("Prompt 切换配置校验失败：{e}");
+                self.set_prompt_error_notice(change.notice_target, &change.target, msg);
+                self.dispatch_deferred_prompt_refresh_if_no_queued(&change.target);
+                continue;
+            }
+
+            let captured_request_id = self.active_request_id;
+            let captured_image_seq = self.ocr_session.image_seq;
+
+            if self.backend.is_some() {
+                let tx_id = self.alloc_config_tx_id();
+                self.in_flight_prompt_tx = Some(InFlightPromptTx {
+                    tx_id,
+                    target: change.target.clone(),
+                    prompt_id: change.prompt_id,
+                    notice_target: change.notice_target,
+                    captured_request_id,
+                    captured_image_seq,
+                });
+                self.pending_config_op = Some(PendingConfigOp::Save {
+                    tx_id,
+                    candidate: Box::new(candidate.clone()),
+                });
+                self.config_save_state = ConfigSaveState::Applying;
+                if !self.send_backend_cmd_to(
+                    BackendCommand::UpdateConfigWithTx {
+                        tx_id,
+                        config: Box::new(candidate),
+                    },
+                    change.notice_target,
+                ) {
+                    self.pending_config_op = None;
+                    self.in_flight_prompt_tx = None;
+                    self.config_save_state = ConfigSaveState::Failed;
+                    let recorded_msg = match change.notice_target {
+                        NoticeTarget::Mini => self.mini_notice.clone(),
+                        NoticeTarget::Ocr => self.ocr_notice.clone(),
+                        NoticeTarget::Settings => self.settings_notice.clone(),
+                    };
+                    if let Some(msg) = recorded_msg {
+                        *self.prompt_notice_source_mut(change.notice_target) =
+                            Some((change.target.clone(), msg));
+                    }
+                    self.dispatch_deferred_prompt_refresh_if_no_queued(&change.target);
+                    continue;
+                }
+                return;
+            }
+
+            match ConfigStore::save_atomic(&self.config_path, &candidate) {
+                Ok(()) => {
+                    self.sync_target_prompt_id_to_draft(
+                        &change.target,
+                        change.prompt_id.as_deref(),
+                    );
+                    self.apply_committed_config(candidate, false);
+                    self.config_save_state = ConfigSaveState::Saved;
+                    self.saved_clear_at = Some(self.clock_now + 1.4);
+                    self.clear_prompt_notice_if_owned(change.notice_target, &change.target);
+                    let has_newer_same_target = self
+                        .queued_prompt_changes
+                        .iter()
+                        .any(|q| q.target == change.target);
+                    if has_newer_same_target {
+                        self.defer_prompt_refresh(
+                            change.target,
+                            captured_request_id,
+                            captured_image_seq,
+                        );
+                    } else {
+                        self.clear_deferred_prompt_refresh(&change.target);
+                        self.dispatch_prompt_refresh(
+                            &change.target,
+                            captured_request_id,
+                            captured_image_seq,
+                            false,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.config_save_state = ConfigSaveState::Failed;
+                    self.set_prompt_error_notice(
+                        change.notice_target,
+                        &change.target,
+                        format!("保存配置失败：{e}"),
+                    );
+                    self.dispatch_deferred_prompt_refresh_if_no_queued(&change.target);
+                }
+            }
+        }
+    }
+
+    fn dispatch_prompt_refresh(
+        &mut self,
+        target: &PromptChangeTarget,
+        captured_request_id: Option<RequestId>,
+        captured_image_seq: u64,
+        preserve_existing_notice: bool,
+    ) {
+        match target {
+            PromptChangeTarget::Translator(provider_id) => {
+                if let Some(request_id) = captured_request_id
+                    && self.active_request_id == Some(request_id)
+                    && !self.source_input.text.trim().is_empty()
+                {
+                    let retry_seq = {
+                        self.next_retry_seq = self.next_retry_seq.wrapping_add(1).max(1);
+                        self.next_retry_seq
+                    };
+                    if let Some(p) = self
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == *provider_id && p.enabled)
+                    {
+                        let next_min = AttemptId(
+                            p.min_expected_attempt_id
+                                .into_iter()
+                                .chain(p.active_attempt_id)
+                                .map(|a| a.0)
+                                .max()
+                                .unwrap_or(1)
+                                .saturating_add(1),
+                        );
+                        p.error = None;
+                        p.translation.clear();
+                        p.completed = false;
+                        p.latency_ms = None;
+                        p.from_cache = false;
+                        p.streaming = true;
+                        p.min_expected_attempt_id = Some(next_min);
+                        p.pending_retry_seq = Some(retry_seq);
+                        self.translation_phase = TranslationPhase::Streaming;
+                        if !preserve_existing_notice {
+                            self.clear_prompt_notice_if_owned(NoticeTarget::Mini, target);
+                        }
+                        let saved_notice = preserve_existing_notice
+                            .then(|| (self.mini_notice.clone(), self.mini_prompt_notice_source.clone()));
+                        if !self.send_backend_cmd_to(
+                            BackendCommand::RetryProvider {
+                                request_id,
+                                provider_id: provider_id.clone(),
+                                bypass_cache: false,
+                                retry_seq,
+                            },
+                            NoticeTarget::Mini,
+                        ) {
+                            let send_err = self.mini_notice.clone();
+                            if let Some((prev_msg, prev_owner)) = saved_notice
+                                && prev_msg.is_some()
+                            {
+                                self.mini_notice = prev_msg;
+                                self.mini_prompt_notice_source = prev_owner;
+                            }
+                            if let Some(p) =
+                                self.providers.iter_mut().find(|p| p.id == *provider_id)
+                            {
+                                p.streaming = false;
+                                p.min_expected_attempt_id = None;
+                                p.pending_retry_seq = None;
+                                p.error = send_err;
+                            }
+                            self.recompute_translation_phase();
+                        }
+                    }
+                }
+            }
+            PromptChangeTarget::OcrEngine(engine_id) => {
+                if self.ocr_session.image_seq == captured_image_seq
+                    && self
+                        .active_ocr_engine()
+                        .is_some_and(|e| e.id == *engine_id)
+                    && let Some(img) = self.ocr_session.last_image.clone()
+                {
+                    if !preserve_existing_notice {
+                        self.clear_prompt_notice_if_owned(NoticeTarget::Ocr, target);
+                    }
+                    let saved_notice = preserve_existing_notice
+                        .then(|| (self.ocr_notice.clone(), self.ocr_prompt_notice_source.clone()));
+                    let mode = if self.ocr_auto_translate {
+                        OcrMode::TranslateAndShow
+                    } else {
+                        OcrMode::SilentCopyToClipboard
+                    };
+                    self.rerun_ocr_for_active_engine_inner(img, mode, false, false);
+                    if let Some((prev_msg, prev_owner)) = saved_notice
+                        && prev_msg.is_some()
+                    {
+                        self.ocr_notice = prev_msg;
+                        self.ocr_prompt_notice_source = prev_owner;
+                    }
+                }
+            }
+        }
+    }
+
     fn build_candidate_config(&self) -> AppConfig {
         let mut cfg = self.config.clone();
         cfg.language.default_source = self.general_source_lang.clone();
@@ -4444,6 +5538,18 @@ impl SlexAppState {
             .iter()
             .map(TranslatorDraft::to_config)
             .collect();
+        cfg.prompts = PromptConfig {
+            translation: self
+                .draft_translation_prompts
+                .iter()
+                .map(TranslationPromptDraft::to_config)
+                .collect(),
+            ocr: self
+                .draft_ocr_prompts
+                .iter()
+                .map(OcrPromptDraft::to_config)
+                .collect(),
+        };
         cfg.hotkeys.translate_input = self.hk_input_edit.text.trim().to_string();
         cfg.hotkeys.translate_selection = self.hk_selection_edit.text.trim().to_string();
         cfg.hotkeys.ocr_translate = self.hk_ocr_edit.text.trim().to_string();
@@ -4721,6 +5827,9 @@ impl SlexAppState {
                         item.completed = false;
                         item.error = None;
                         item.from_cache = false;
+                        item.active_attempt_id = None;
+                        item.min_expected_attempt_id = None;
+                        item.pending_retry_seq = None;
                         item.translation.clear();
                     } else {
                         self.providers.push(ProviderItem {
@@ -4729,6 +5838,11 @@ impl SlexAppState {
                             group: SourceGroup::Engine,
                             enabled: true,
                             meta: "动态配置来源".into(),
+                            active_prompt_id: None,
+                            config_fingerprint: None,
+                            active_attempt_id: None,
+                            min_expected_attempt_id: None,
+                            pending_retry_seq: None,
                             translation: String::new(),
                             streaming: true,
                             completed: false,
@@ -4753,14 +5867,29 @@ impl SlexAppState {
             BackendEvent::ProviderStarted {
                 request_id,
                 provider_id,
-                ..
+                attempt_id,
             } => {
                 if self.active_request_id == Some(request_id)
                     && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
                 {
+                    if item
+                        .min_expected_attempt_id
+                        .is_some_and(|min_id| attempt_id < min_id)
+                    {
+                        return false;
+                    }
+                    if item.active_attempt_id.is_some_and(|cur| attempt_id < cur) {
+                        return false;
+                    }
+                    item.active_attempt_id = Some(attempt_id);
+                    item.min_expected_attempt_id = None;
+                    item.pending_retry_seq = None;
                     item.streaming = true;
                     item.completed = false;
                     item.error = None;
+                    item.translation.clear();
+                    item.latency_ms = None;
+                    item.from_cache = false;
                     return true;
                 }
                 false
@@ -4768,8 +5897,8 @@ impl SlexAppState {
             BackendEvent::ProviderDelta {
                 request_id,
                 provider_id,
+                attempt_id,
                 delta,
-                ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
                     let active_pid = self.active_ocr_translation_provider_id();
@@ -4821,6 +5950,17 @@ impl SlexAppState {
                         .iter_mut()
                         .find(|p| p.id == provider_id)
                         .is_some_and(|item| {
+                            if item
+                                .min_expected_attempt_id
+                                .is_some_and(|min_id| attempt_id < min_id)
+                                || item
+                                    .active_attempt_id
+                                    .is_some_and(|cur| attempt_id != cur)
+                            {
+                                return false;
+                            }
+                            item.active_attempt_id = Some(attempt_id);
+                            item.min_expected_attempt_id = None;
                             item.translation.push_str(&delta);
                             true
                         });
@@ -4830,10 +5970,10 @@ impl SlexAppState {
             BackendEvent::ProviderCompleted {
                 request_id,
                 provider_id,
+                attempt_id,
                 full_text,
                 latency_ms,
                 from_cache,
-                ..
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
                     let active_pid = self.active_ocr_translation_provider_id();
@@ -4886,6 +6026,18 @@ impl SlexAppState {
                         .iter_mut()
                         .find(|p| p.id == provider_id)
                         .is_some_and(|item| {
+                            if item
+                                .min_expected_attempt_id
+                                .is_some_and(|min_id| attempt_id < min_id)
+                                || item
+                                    .active_attempt_id
+                                    .is_some_and(|cur| attempt_id != cur)
+                            {
+                                return false;
+                            }
+                            item.active_attempt_id = Some(attempt_id);
+                            item.min_expected_attempt_id = None;
+                            item.pending_retry_seq = None;
                             item.translation = full_text;
                             item.streaming = false;
                             item.completed = true;
@@ -4900,8 +6052,9 @@ impl SlexAppState {
             BackendEvent::ProviderFailed {
                 request_id,
                 provider_id,
+                attempt_id,
                 error,
-                ..
+                retry_seq,
             } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
                     let active_pid = self.active_ocr_translation_provider_id();
@@ -4950,6 +6103,29 @@ impl SlexAppState {
                 if self.active_request_id == Some(request_id)
                     && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
                 {
+                    let is_scheduler_reject = attempt_id == AttemptId(0);
+                    if is_scheduler_reject {
+                        // Strict isolation: only accept a scheduler rejection that matches an active
+                        // pending retry_seq so stale or unsequenced rejections never cancel a newer retry (M2).
+                        if item.pending_retry_seq.is_none() || item.pending_retry_seq != retry_seq {
+                            return false;
+                        }
+                        item.min_expected_attempt_id = None;
+                        item.pending_retry_seq = None;
+                    } else {
+                        if item
+                            .min_expected_attempt_id
+                            .is_some_and(|min_id| attempt_id < min_id)
+                            || item
+                                .active_attempt_id
+                                .is_some_and(|cur| attempt_id != cur)
+                        {
+                            return false;
+                        }
+                        item.min_expected_attempt_id = None;
+                        item.pending_retry_seq = None;
+                        item.active_attempt_id = Some(attempt_id);
+                    }
                     item.streaming = false;
                     item.completed = false;
                     item.error = Some(error);
@@ -5161,6 +6337,16 @@ impl SlexAppState {
                             Ok(()) => {
                                 let had_quick_pref =
                                     std::mem::take(&mut self.quick_pref_disk_dirty);
+                                let committed_prompt_tx = self
+                                    .in_flight_prompt_tx
+                                    .take()
+                                    .filter(|tx| tx.tx_id == tx_id);
+                                if let Some(tx) = &committed_prompt_tx {
+                                    self.sync_target_prompt_id_to_draft(
+                                        &tx.target,
+                                        tx.prompt_id.as_deref(),
+                                    );
+                                }
                                 self.apply_committed_config(*candidate, false);
                                 if had_quick_pref {
                                     // `self.config` already held the quick preference in memory before
@@ -5170,18 +6356,53 @@ impl SlexAppState {
                                 }
                                 self.config_save_state = ConfigSaveState::Saved;
                                 self.saved_clear_at = Some(self.clock_now + 1.4);
-                                if !self.has_enable_prereq_notice() {
+                                if let Some(tx) = committed_prompt_tx {
+                                    self.clear_prompt_notice_if_owned(tx.notice_target, &tx.target);
+                                    let has_newer_same_target = self
+                                        .queued_prompt_changes
+                                        .iter()
+                                        .any(|q| q.target == tx.target);
+                                    if has_newer_same_target {
+                                        self.defer_prompt_refresh(
+                                            tx.target,
+                                            tx.captured_request_id,
+                                            tx.captured_image_seq,
+                                        );
+                                    } else {
+                                        self.clear_deferred_prompt_refresh(&tx.target);
+                                        self.dispatch_prompt_refresh(
+                                            &tx.target,
+                                            tx.captured_request_id,
+                                            tx.captured_image_seq,
+                                            false,
+                                        );
+                                    }
+                                } else if !self.has_enable_prereq_notice() {
                                     self.settings_notice = None;
                                 }
+                                self.flush_queued_prompt_changes();
                             }
                             Err(e) => {
                                 let disk_error = e.to_string();
+                                let prompt_rollback_notice = self
+                                    .in_flight_prompt_tx
+                                    .take()
+                                    .filter(|tx| tx.tx_id == tx_id)
+                                    .map(|tx| (tx.notice_target, tx.target));
+                                if let Some((nt, src)) = &prompt_rollback_notice {
+                                    self.set_prompt_error_notice(
+                                        *nt,
+                                        src,
+                                        format!("保存配置失败，正在回滚：{disk_error}"),
+                                    );
+                                }
                                 let rollback_tx_id = self.alloc_config_tx_id();
                                 // Initiate confirmed backend rollback to still-committed `self.config`.
                                 self.pending_config_op = Some(PendingConfigOp::Rollback {
                                     tx_id: rollback_tx_id,
                                     disk_error: disk_error.clone(),
                                     webdav_pull_target_fp: None,
+                                    prompt_rollback_notice: prompt_rollback_notice.clone(),
                                     is_conflict: false,
                                 });
                                 self.config_save_state = ConfigSaveState::Applying;
@@ -5192,13 +6413,22 @@ impl SlexAppState {
                                     },
                                     NoticeTarget::Settings,
                                 ) {
-                                    self.settings_notice = Some(format!(
-                                        "写入磁盘失败，正在回滚运行时配置：{disk_error}"
-                                    ));
+                                    if prompt_rollback_notice.is_none() {
+                                        self.settings_notice = Some(format!(
+                                            "写入磁盘失败，正在回滚运行时配置：{disk_error}"
+                                        ));
+                                    }
                                 } else {
                                     self.pending_config_op = None;
                                     self.config_save_state = ConfigSaveState::Failed;
                                     self.mark_config_rollback_failed();
+                                    if let Some((nt, src)) = &prompt_rollback_notice {
+                                        self.set_prompt_error_notice(
+                                            *nt,
+                                            src,
+                                            format!("写入磁盘失败且回滚命令发送失败：{disk_error}"),
+                                        );
+                                    }
                                     self.settings_notice = Some(format!(
                                         "写入磁盘失败且回滚命令发送失败：{disk_error}"
                                     ));
@@ -5239,6 +6469,7 @@ impl SlexAppState {
                                 tx_id: rollback_tx_id,
                                 disk_error: reason.clone(),
                                 webdav_pull_target_fp: Some(target_fp),
+                                prompt_rollback_notice: None,
                                 is_conflict: true,
                             });
                             self.config_save_state = ConfigSaveState::Applying;
@@ -5292,6 +6523,7 @@ impl SlexAppState {
                                     self.webdav_status_text = None;
                                 }
                                 self.drain_pending_auto_upload();
+                                self.flush_queued_prompt_changes();
                             }
                             Err(e) => {
                                 let disk_error = e.to_string();
@@ -5300,6 +6532,7 @@ impl SlexAppState {
                                     tx_id: rollback_tx_id,
                                     disk_error: disk_error.clone(),
                                     webdav_pull_target_fp: Some(target_fp),
+                                    prompt_rollback_notice: None,
                                     is_conflict: false,
                                 });
                                 self.config_save_state = ConfigSaveState::Applying;
@@ -5340,6 +6573,7 @@ impl SlexAppState {
                     PendingConfigOp::Rollback {
                         disk_error,
                         webdav_pull_target_fp,
+                        prompt_rollback_notice,
                         is_conflict,
                         ..
                     } => {
@@ -5374,7 +6608,9 @@ impl SlexAppState {
                         }
                         if is_conflict || self.build_candidate_config() == self.config {
                             self.config_save_state = ConfigSaveState::Idle;
-                            self.settings_notice = None;
+                            if prompt_rollback_notice.is_none() {
+                                self.settings_notice = None;
+                            }
                             self.last_failed_candidate = None;
                             self.auto_save_pending_after_apply = false;
                             if self.build_candidate_config() == self.config {
@@ -5384,9 +6620,11 @@ impl SlexAppState {
                             }
                         } else {
                             self.config_save_state = ConfigSaveState::Failed;
-                            self.settings_notice = Some(format!(
-                                "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
-                            ));
+                            if prompt_rollback_notice.is_none() {
+                                self.settings_notice = Some(format!(
+                                    "写入磁盘失败，后端已确认回滚至原配置：{disk_error}"
+                                ));
+                            }
                             if self.auto_save_pending_after_apply
                                 || self.draft_revision != self.saving_draft_revision
                             {
@@ -5396,6 +6634,15 @@ impl SlexAppState {
                                 }
                             }
                         }
+                        if let Some((nt, src)) = prompt_rollback_notice {
+                            self.set_prompt_error_notice(
+                                nt,
+                                &src,
+                                format!("保存配置失败，已回滚至原 Prompt：{disk_error}"),
+                            );
+                            self.dispatch_deferred_prompt_refresh_if_no_queued(&src);
+                        }
+                        self.flush_queued_prompt_changes();
                     }
                 }
                 true
@@ -5408,7 +6655,30 @@ impl SlexAppState {
                     return false;
                 }
                 let op = self.pending_config_op.take();
+                if let Some(tx) = self
+                    .in_flight_prompt_tx
+                    .take()
+                    .filter(|tx| tx.tx_id == tx_id)
+                {
+                    self.flush_quick_pref_disk_dirty(true);
+                    self.config_save_state = ConfigSaveState::Failed;
+                    self.set_prompt_error_notice(
+                        tx.notice_target,
+                        &tx.target,
+                        format!("Prompt 切换被后端拒绝：{error}"),
+                    );
+                    self.dispatch_deferred_prompt_refresh_if_no_queued(&tx.target);
+                    self.flush_queued_prompt_changes();
+                    return true;
+                }
                 let is_rollback = matches!(op, Some(PendingConfigOp::Rollback { .. }));
+                let prompt_rollback_notice = match &op {
+                    Some(PendingConfigOp::Rollback {
+                        prompt_rollback_notice,
+                        ..
+                    }) => prompt_rollback_notice.clone(),
+                    _ => None,
+                };
                 let webdav_orig_fp = match &op {
                     Some(PendingConfigOp::WebDavPull { target_fp, .. }) => Some(target_fp.clone()),
                     Some(PendingConfigOp::Rollback {
@@ -5450,6 +6720,7 @@ impl SlexAppState {
                     self.settings_notice = None;
                     self.last_failed_candidate = None;
                     self.auto_save_pending_after_apply = false;
+                    self.flush_queued_prompt_changes();
                     return true;
                 }
                 if is_webdav_pull && !is_rollback {
@@ -5459,6 +6730,7 @@ impl SlexAppState {
                     self.flush_quick_pref_disk_dirty(false);
                     self.config_save_state = ConfigSaveState::Idle;
                     self.settings_notice = Some("远端配置后端校验失败，未覆盖本地".into());
+                    self.flush_queued_prompt_changes();
                     return true;
                 }
                 // Persist any quick-preference made during a failed Save/Rollback; never auto-upload
@@ -5472,6 +6744,13 @@ impl SlexAppState {
                 self.config_save_state = ConfigSaveState::Failed;
                 if is_rollback {
                     self.mark_config_rollback_failed();
+                    if let Some((nt, src)) = prompt_rollback_notice {
+                        self.set_prompt_error_notice(
+                            nt,
+                            &src,
+                            format!("保存配置失败且回滚失败：{error}"),
+                        );
+                    }
                 }
                 if let Some(PendingConfigOp::Save { candidate, .. }) = &op {
                     self.last_failed_candidate = Some((**candidate).clone());
@@ -5485,6 +6764,9 @@ impl SlexAppState {
                 if self.auto_save_pending_after_apply {
                     self.auto_save_pending_after_apply = false;
                     self.auto_save_due_at = Some(self.clock_now + 0.10);
+                }
+                if !is_rollback {
+                    self.flush_queued_prompt_changes();
                 }
                 true
             }
@@ -5726,6 +7008,7 @@ impl SlexAppState {
 
     fn mark_config_rollback_failed(&mut self) {
         self.config_rollback_failed = true;
+        self.cancel_queued_prompt_changes_after_rollback_failure();
         if self.auto_save_pending_after_apply
             || (self.draft_revision != self.saving_draft_revision
                 && self.build_candidate_config() == self.config)
@@ -6020,13 +7303,16 @@ fn first_enabled_provider_id(providers: &[ProviderItem]) -> Option<String> {
     providers.iter().find(|p| p.enabled).map(|p| p.id.clone())
 }
 
-fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> {
+fn providers_from_config(
+    translators: &[TranslatorConfig],
+    prompts: &PromptConfig,
+) -> Vec<ProviderItem> {
     translators
         .iter()
         .map(|t| {
-            let (group, meta) = match &t.kind {
+            let (group, meta, active_prompt_id) = match &t.kind {
                 TranslatorKind::Google { .. } => {
-                    (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into())
+                    (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into(), None)
                 }
                 TranslatorKind::DeepL {
                     api_key, is_deeplx, ..
@@ -6038,9 +7324,14 @@ fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> 
                     } else {
                         format!("传统引擎 · API Key 已配置 ({})", mask_key(api_key))
                     };
-                    (SourceGroup::Engine, detail)
+                    (SourceGroup::Engine, detail, None)
                 }
-                TranslatorKind::OpenAi { api_key, model, .. } => {
+                TranslatorKind::OpenAi {
+                    api_key,
+                    model,
+                    active_prompt_id,
+                    ..
+                } => {
                     let detail = if api_key.trim().is_empty() {
                         format!("AI 模型 · {model} · 未配置 API Key")
                     } else {
@@ -6049,11 +7340,12 @@ fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> 
                             mask_key(api_key)
                         )
                     };
-                    (SourceGroup::Ai, detail)
+                    (SourceGroup::Ai, detail, active_prompt_id.clone())
                 }
                 TranslatorKind::Mock { latency_ms, .. } => (
                     SourceGroup::Engine,
                     format!("测试引擎 · Mock ({latency_ms} ms)"),
+                    None,
                 ),
             };
             ProviderItem {
@@ -6062,6 +7354,11 @@ fn providers_from_config(translators: &[TranslatorConfig]) -> Vec<ProviderItem> 
                 group,
                 enabled: t.enabled,
                 meta,
+                active_prompt_id,
+                config_fingerprint: translator_config_fingerprint(t, prompts),
+                active_attempt_id: None,
+                min_expected_attempt_id: None,
+                pending_retry_seq: None,
                 translation: String::new(),
                 streaming: false,
                 completed: false,
@@ -6153,23 +7450,29 @@ pub fn default_config_path() -> PathBuf {
     }
 }
 
-fn production_ocr_engines_from_config(engines: &[OcrEngineConfig]) -> Vec<OcrEngineItem> {
+fn production_ocr_engines_from_config(
+    engines: &[OcrEngineConfig],
+    prompts: &PromptConfig,
+) -> Vec<OcrEngineItem> {
     engines
         .iter()
         .filter(|e| e.enabled)
         .map(|e| {
-            let (group, default_language_hint) = match &e.kind {
-                OcrBackendConfig::VlmOpenAi { .. } => (OcrGroup::Vlm, None),
+            let (group, default_language_hint, active_prompt_id) = match &e.kind {
+                OcrBackendConfig::VlmOpenAi {
+                    active_prompt_id, ..
+                } => (OcrGroup::Vlm, None, active_prompt_id.clone()),
                 OcrBackendConfig::SystemNative { language_hint } => {
-                    (OcrGroup::Local, language_hint.clone())
+                    (OcrGroup::Local, language_hint.clone(), None)
                 }
-                OcrBackendConfig::Mock { .. } => (OcrGroup::Local, None),
+                OcrBackendConfig::Mock { .. } => (OcrGroup::Local, None, None),
             };
             OcrEngineItem {
                 id: e.id.clone(),
                 name: e.name.clone(),
                 group,
-                config_fingerprint: ocr_config_fingerprint(e, None),
+                active_prompt_id,
+                config_fingerprint: ocr_config_fingerprint(e, prompts, None),
                 default_language_hint,
                 recognized_text: String::new(),
                 translated_text: String::new(),
@@ -6192,6 +7495,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Engine,
             enabled: true,
             meta: "传统引擎 · API Key 已配置 (sk-dl-••••8f2a)".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当每一处界面层级、边框与排版梯度都服务于清晰度而非装饰时，设计系统才能发挥最大效用。".into(),
             streaming: false,
             completed: true,
@@ -6205,6 +7513,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Engine,
             enabled: true,
             meta: "传统引擎 · 内置免密钥通道".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当每个表面、边框和排版步骤都致力于清晰度而不是装饰时，设计系统的效果最佳。".into(),
             streaming: false,
             completed: true,
@@ -6218,6 +7531,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Engine,
             enabled: true,
             meta: "传统引擎 · 内置快速通道".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当每一个界面表面、边框与排版层次都服务于信息清晰而非多余装饰时，设计系统运作最为出色。".into(),
             streaming: false,
             completed: true,
@@ -6231,6 +7549,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Engine,
             enabled: false,
             meta: "传统引擎 · 未配置 App ID".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当所有界面、边框和排版层级均以清晰传达为目的而非单纯装饰时，设计系统表现最佳。".into(),
             streaming: false,
             completed: true,
@@ -6244,6 +7567,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Ai,
             enabled: true,
             meta: "AI 模型 · OpenAI Compatible (sk-proj-••••91c0)".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当每一层界面、每一道边框和每一级排版都服务于清晰表达而非多余装饰时，设计系统才能发挥最佳效果。".into(),
             streaming: false,
             completed: true,
@@ -6257,6 +7585,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Ai,
             enabled: true,
             meta: "AI 模型 · Anthropic Messages API".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "设计系统之所以高效，在于每一处界面材质、分割线与字阶都服务于阅读清晰，而非流于装饰。".into(),
             streaming: false,
             completed: true,
@@ -6270,6 +7603,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Ai,
             enabled: true,
             meta: "AI 模型 · Google AI Studio".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当设计系统中的每一处表面、边框与排版层级都服务于清晰传达而非装饰时，其效果最为出众。".into(),
             streaming: false,
             completed: true,
@@ -6283,6 +7621,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Ai,
             enabled: false,
             meta: "AI 模型 · 未配置 API Key".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当设计系统的每一处表面、边框和排版梯度都以清晰为先、摒弃装饰时，它才能发挥最佳作用。".into(),
             streaming: false,
             completed: true,
@@ -6296,6 +7639,11 @@ fn demo_provider_items() -> Vec<ProviderItem> {
             group: SourceGroup::Ai,
             enabled: false,
             meta: "AI 模型 · DashScope Compatible".into(),
+            active_prompt_id: None,
+            config_fingerprint: None,
+            active_attempt_id: None,
+            min_expected_attempt_id: None,
+            pending_retry_seq: None,
             translation: "当每个界面层级、边框和排版阶梯都以清晰呈现而非装饰为目标时，设计系统的表现最佳。".into(),
             streaming: false,
             completed: true,
@@ -6315,6 +7663,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "apple-vision".into(),
             name: "Apple Vision".into(),
             group: OcrGroup::Local,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6330,6 +7679,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "paddle-ocr".into(),
             name: "PaddleOCR".into(),
             group: OcrGroup::Local,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6345,6 +7695,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "rapid-ocr".into(),
             name: "RapidOCR".into(),
             group: OcrGroup::Local,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6360,6 +7711,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "tesseract".into(),
             name: "Tesseract".into(),
             group: OcrGroup::Local,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6375,6 +7727,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "gpt4o-vision".into(),
             name: "GPT-4o Vision".into(),
             group: OcrGroup::Vlm,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6390,6 +7743,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "claude-vision".into(),
             name: "Claude 3.5".into(),
             group: OcrGroup::Vlm,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6405,6 +7759,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "gemini-vision".into(),
             name: "Gemini 2.0".into(),
             group: OcrGroup::Vlm,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),
@@ -6420,6 +7775,7 @@ fn demo_ocr_engines() -> Vec<OcrEngineItem> {
             id: "qwen-vl".into(),
             name: "Qwen-VL".into(),
             group: OcrGroup::Vlm,
+            active_prompt_id: None,
             config_fingerprint: String::new(),
             default_language_hint: None,
             recognized_text: original.into(),

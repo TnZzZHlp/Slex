@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{TranslatorConfig, TranslatorKind};
+use crate::config::{PromptConfig, TranslatorConfig, TranslatorKind};
 use crate::error::CoreResult;
 use crate::protocol::ProviderDescriptor;
 use crate::types::Language;
@@ -51,7 +51,11 @@ pub trait Translator: Send + Sync {
 }
 
 /// Instantiates a concrete `Translator` from its configuration entry.
-pub fn build_translator(cfg: &TranslatorConfig, http: Client) -> Arc<dyn Translator> {
+pub fn build_translator(
+    cfg: &TranslatorConfig,
+    prompts: &PromptConfig,
+    http: Client,
+) -> Arc<dyn Translator> {
     match &cfg.kind {
         TranslatorKind::OpenAi {
             base_url,
@@ -59,20 +63,28 @@ pub fn build_translator(cfg: &TranslatorConfig, http: Client) -> Arc<dyn Transla
             model,
             system_prompt,
             user_prompt_template,
+            active_prompt_id,
             temperature,
             stream,
-        } => Arc::new(openai::OpenAiTranslator {
-            id: cfg.id.clone(),
-            name: cfg.name.clone(),
-            base_url: base_url.clone(),
-            api_key: api_key.clone(),
-            model: model.clone(),
-            system_prompt: system_prompt.clone(),
-            user_prompt_template: user_prompt_template.clone(),
-            temperature: *temperature,
-            stream: *stream,
-            http,
-        }),
+        } => {
+            let (effective_system, effective_user) = prompts.resolve_translation_prompt(
+                active_prompt_id.as_deref(),
+                system_prompt,
+                user_prompt_template,
+            );
+            Arc::new(openai::OpenAiTranslator {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                base_url: base_url.clone(),
+                api_key: api_key.clone(),
+                model: model.clone(),
+                system_prompt: effective_system.to_string(),
+                user_prompt_template: effective_user.to_string(),
+                temperature: *temperature,
+                stream: *stream,
+                http,
+            })
+        }
         TranslatorKind::Google { endpoint } => Arc::new(google::GoogleTranslator {
             id: cfg.id.clone(),
             name: cfg.name.clone(),

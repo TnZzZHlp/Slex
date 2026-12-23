@@ -992,7 +992,13 @@ impl Scheduler {
     /// the latest configured translator for `provider_id` so credential/endpoint hot-reloads
     /// take effect immediately on retry without touching other cards.
     /// `TranslationFinished` is emitted once all providers in the operation reach a terminal state.
-    pub fn retry_provider(&mut self, request_id: RequestId, provider_id: &str) -> bool {
+    pub fn retry_provider(
+        &mut self,
+        request_id: RequestId,
+        provider_id: &str,
+        bypass_cache: bool,
+        retry_seq: u64,
+    ) -> bool {
         let internal_tx = self.internal_tx.clone();
         let reject = |scheduler: &mut Self, reason: &str| {
             scheduler.commit(BackendEvent::ProviderFailed {
@@ -1000,6 +1006,7 @@ impl Scheduler {
                 provider_id: provider_id.to_string(),
                 attempt_id: AttemptId(0),
                 error: reason.to_string(),
+                retry_seq: Some(retry_seq),
             });
             false
         };
@@ -1015,7 +1022,7 @@ impl Scheduler {
         let cache_ctx = self.translation_cache_context(
             latest_built.fingerprint,
             self.cache_generation,
-            true,
+            bypass_cache,
         );
         let latest_translator = latest_built.translator;
 
@@ -1520,6 +1527,7 @@ impl Scheduler {
                     provider_id,
                     attempt_id,
                     error,
+                    retry_seq: None,
                 });
                 if self.all_providers_finished(operation_id) {
                     self.commit(BackendEvent::TranslationFinished {
@@ -1702,8 +1710,8 @@ fn build_runtime_engines(
         .iter()
         .filter(|t| t.enabled)
         .map(|t| BuiltTranslator {
-            translator: build_translator(t, http.clone()),
-            fingerprint: translator_config_fingerprint(t),
+            translator: build_translator(t, &config.prompts, http.clone()),
+            fingerprint: translator_config_fingerprint(t, &config.prompts),
         })
         .collect();
 
@@ -1712,10 +1720,12 @@ fn build_runtime_engines(
     let native_backend = system_ocr.map(|e| (e.id(), e.name()));
     let mut ocr_engines = Vec::new();
     for entry in config.ocr.engines.iter().filter(|e| e.enabled) {
-        if let Some(built) = build_ocr_engine(entry, http.clone(), system_ocr.cloned())? {
+        if let Some(built) =
+            build_ocr_engine(entry, &config.prompts, http.clone(), system_ocr.cloned())?
+        {
             ocr_engines.push(ScheduledOcrEngine {
                 built,
-                fingerprint: ocr_config_fingerprint(entry, native_backend),
+                fingerprint: ocr_config_fingerprint(entry, &config.prompts, native_backend),
             });
         }
     }

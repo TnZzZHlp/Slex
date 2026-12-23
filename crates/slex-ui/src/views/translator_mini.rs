@@ -5,8 +5,9 @@ use rune::{
 };
 
 use crate::components::{
-    ProviderTabStatus, icon_button, icon_button_tx, select_dropdown_labeled_with_side,
-    source_tab_pill_with_status, status_banner, toolbar_copy_button, v_divider,
+    ProviderTabStatus, icon_button, icon_button_tx, push_prompt_picker_popover,
+    select_dropdown_labeled_with_side, source_tab_pill_with_menu, status_banner,
+    toolbar_copy_button, v_divider,
 };
 use crate::icons;
 use crate::state::{
@@ -386,13 +387,39 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
             ProviderTabStatus::Idle
         };
         let provider_id = p.id.clone();
-        tabs_row = tabs_row.child(source_tab_pill_with_status(
+        let is_llm = p.group == SourceGroup::Ai;
+        let dropdown_open =
+            s.mini_prompt_dropdown_provider_id.as_deref() == Some(p.id.as_str());
+        let prompt_badge = if is_llm {
+            s.translation_prompt_name(p.active_prompt_id.as_deref())
+        } else {
+            None
+        };
+        tabs_row = tabs_row.child(source_tab_pill_with_menu(
             format!("mini-source-tab-{}", p.id),
             &p.name,
             active,
             status,
+            is_llm,
+            dropdown_open,
+            prompt_badge,
             t,
-            move |st| st.select_provider_by_id(&provider_id),
+            move |st| {
+                if active && is_llm {
+                    st.mini_dropdown = None;
+                    st.sources_popover_open = false;
+                    st.mini_prompt_dropdown_provider_id =
+                        if st.mini_prompt_dropdown_provider_id.as_deref()
+                            == Some(provider_id.as_str())
+                        {
+                            None
+                        } else {
+                            Some(provider_id.clone())
+                        };
+                } else {
+                    st.select_provider_by_id(&provider_id);
+                }
+            },
         ));
     }
 
@@ -412,6 +439,44 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         .clip_soft(0.0)
         .child(tabs_row);
 
+    if show_lower
+        && let Some(open_pid) = s.mini_prompt_dropdown_provider_id.clone()
+        && active_id == Some(open_pid.as_str())
+        && let Some(open_provider) = visible_providers
+            .iter()
+            .find(|p| p.id == open_pid && p.group == SourceGroup::Ai)
+    {
+        let presets: Vec<(String, String)> = s
+            .config
+            .prompts
+            .translation
+            .iter()
+            .map(|pr| (pr.id.clone(), pr.name.clone()))
+            .collect();
+        let resolved_active_prompt = s
+            .config
+            .prompts
+            .resolve_active_translation_prompt_id(open_provider.active_prompt_id.as_deref());
+        let anchor_key = format!("mini-source-tab-{open_pid}");
+        let pid_for_select = open_pid.clone();
+        push_prompt_picker_popover(
+            &anchor_key,
+            "mini-prompt-picker",
+            &presets,
+            resolved_active_prompt,
+            t,
+            layer,
+            |st| st.mini_prompt_dropdown_provider_id = None,
+            move |st, prompt_id| {
+                st.select_translator_prompt_quick(&pid_for_select, prompt_id.as_deref());
+            },
+            |st, tx| {
+                st.mini_prompt_dropdown_provider_id = None;
+                windows::open_settings_window(st, SettingsTab::Sources, tx);
+            },
+        );
+    }
+
     let more_btn = icon_button(
         "mini-more-sources",
         &icons::MORE_HORIZ,
@@ -419,7 +484,10 @@ pub fn view_translator_mini(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>
         "更多与管理来源",
         s.sources_popover_open,
         t,
-        |st| st.sources_popover_open = !st.sources_popover_open,
+        |st| {
+            st.mini_prompt_dropdown_provider_id = None;
+            st.sources_popover_open = !st.sources_popover_open;
+        },
     );
 
     if show_lower && s.sources_popover_open {

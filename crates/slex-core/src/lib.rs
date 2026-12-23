@@ -14,8 +14,9 @@ pub mod webdav;
 
 pub use cache::{CacheStats, CacheStore, default_cache_path_for_config};
 pub use config::{
-    AppConfig, CacheConfig, ConfigStore, LogLevel, OcrOutputView, ProxyMode, SavedWindowPlacement,
-    ThemePreference, UiConfig, WebDavConfig,
+    AppConfig, CacheConfig, ConfigStore, LogLevel, OcrOutputView, OcrPromptPreset, PromptConfig,
+    ProxyMode, SavedWindowPlacement, ThemePreference, TranslationPromptPreset, UiConfig,
+    WebDavConfig,
 };
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};

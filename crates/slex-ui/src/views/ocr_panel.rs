@@ -7,8 +7,9 @@ use rune_kit::markdown::Dialect;
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 use crate::components::{
-    icon_button, icon_button_tx, select_dropdown_labeled_with_side, select_dropdown_with_side,
-    source_tab_pill, status_banner, toolbar_copy_button, v_divider,
+    ProviderTabStatus, icon_button, icon_button_tx, push_prompt_picker_popover,
+    select_dropdown_labeled_with_side, select_dropdown_with_side, source_tab_pill_with_menu,
+    status_banner, toolbar_copy_button, v_divider,
 };
 use crate::icons;
 use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState};
@@ -351,14 +352,80 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             }
             prev_group = Some(eng.group);
             let active = idx == s.active_ocr_engine_idx;
-            engine_tabs = engine_tabs.child(source_tab_pill(
+            let is_vlm = eng.group == OcrGroup::Vlm;
+            let dropdown_open =
+                s.ocr_prompt_dropdown_engine_id.as_deref() == Some(eng.id.as_str());
+            let prompt_badge = if is_vlm {
+                s.ocr_prompt_name(eng.active_prompt_id.as_deref())
+            } else {
+                None
+            };
+            let engine_id = eng.id.clone();
+            engine_tabs = engine_tabs.child(source_tab_pill_with_menu(
                 format!("ocr-engine-tab-{}", eng.id),
                 &eng.name,
                 active,
+                ProviderTabStatus::Idle,
+                is_vlm,
+                dropdown_open,
+                prompt_badge,
                 t,
-                move |st| st.select_ocr_engine(idx),
+                move |st| {
+                    if active && is_vlm {
+                        st.ocr_dropdown = None;
+                        st.ocr_popover_open = false;
+                        st.ocr_prompt_dropdown_engine_id =
+                            if st.ocr_prompt_dropdown_engine_id.as_deref()
+                                == Some(engine_id.as_str())
+                            {
+                                None
+                            } else {
+                                Some(engine_id.clone())
+                            };
+                    } else {
+                        st.select_ocr_engine(idx);
+                    }
+                },
             ));
         }
+    }
+
+    if let Some(open_eid) = s.ocr_prompt_dropdown_engine_id.clone()
+        && s.active_ocr_engine().is_some_and(|e| e.id == open_eid)
+        && let Some(open_eng) = s
+            .ocr_engines
+            .iter()
+            .find(|e| e.id == open_eid && e.group == OcrGroup::Vlm)
+    {
+        let presets: Vec<(String, String)> = s
+            .config
+            .prompts
+            .ocr
+            .iter()
+            .map(|pr| (pr.id.clone(), pr.name.clone()))
+            .collect();
+        let resolved_active_prompt = s
+            .config
+            .prompts
+            .resolve_active_ocr_prompt_id(open_eng.active_prompt_id.as_deref());
+        let anchor_key = format!("ocr-engine-tab-{open_eid}");
+        let eid_for_select = open_eid.clone();
+        push_prompt_picker_popover(
+            &anchor_key,
+            "ocr-prompt-picker",
+            &presets,
+            resolved_active_prompt,
+            t,
+            layer,
+            |st| st.ocr_prompt_dropdown_engine_id = None,
+            move |st, prompt_id| {
+                st.select_ocr_engine_prompt_quick(&eid_for_select, prompt_id.as_deref());
+            },
+            |st, tx| {
+                st.ocr_prompt_dropdown_engine_id = None;
+                windows::open_settings_window(st, SettingsTab::Ocr, tx);
+            },
+        );
     }
 
     let engine_scroll = row()
@@ -591,7 +658,10 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
         "更多与管理引擎",
         s.ocr_popover_open,
         t,
-        |st| st.ocr_popover_open = !st.ocr_popover_open,
+        |st| {
+            st.ocr_prompt_dropdown_engine_id = None;
+            st.ocr_popover_open = !st.ocr_popover_open;
+        },
     );
 
     if s.ocr_popover_open {

@@ -9,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::{OcrBackendConfig, OcrEngineConfig, TranslatorConfig, TranslatorKind};
+use crate::config::{
+    OcrBackendConfig, OcrEngineConfig, PromptConfig, TranslatorConfig, TranslatorKind,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::types::{ImageData, Language};
 
@@ -781,7 +783,10 @@ fn hash_language(hasher: &mut blake3::Hasher, lang: &Language) {
 ///
 /// Intentionally excludes `api_key` so credential rotation does not invalidate valid cache entries.
 /// Returns `None` for non-cacheable engines (such as a `Mock` configured with `simulate_error`).
-pub fn translator_config_fingerprint(cfg: &TranslatorConfig) -> Option<String> {
+pub fn translator_config_fingerprint(
+    cfg: &TranslatorConfig,
+    prompts: &PromptConfig,
+) -> Option<String> {
     let mut hasher = blake3::Hasher::new();
     hash_str(&mut hasher, "slex:provider-cfg:v2");
     match &cfg.kind {
@@ -803,16 +808,22 @@ pub fn translator_config_fingerprint(cfg: &TranslatorConfig) -> Option<String> {
             model,
             system_prompt,
             user_prompt_template,
+            active_prompt_id,
             temperature,
             stream,
             ..
         } => {
+            let (effective_system, effective_user) = prompts.resolve_translation_prompt(
+                active_prompt_id.as_deref(),
+                system_prompt,
+                user_prompt_template,
+            );
             hash_str(&mut hasher, "openai");
             hash_str(&mut hasher, base_url.trim_end_matches('/'));
             // `model` is sent verbatim in OpenAI JSON payloads.
             hash_str(&mut hasher, model);
-            hash_str(&mut hasher, system_prompt);
-            hash_str(&mut hasher, user_prompt_template);
+            hash_str(&mut hasher, effective_system);
+            hash_str(&mut hasher, effective_user);
             let canonical_temp = if *temperature == 0.0 {
                 0.0_f32.to_bits()
             } else {
@@ -837,6 +848,7 @@ pub fn translator_config_fingerprint(cfg: &TranslatorConfig) -> Option<String> {
 /// Intentionally excludes `api_key`. Effective `language_hint` is folded into `ocr_cache_key`.
 pub fn ocr_config_fingerprint(
     cfg: &OcrEngineConfig,
+    prompts: &PromptConfig,
     native_backend: Option<(&str, &str)>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -852,13 +864,15 @@ pub fn ocr_config_fingerprint(
             base_url,
             model,
             prompt,
+            active_prompt_id,
             ..
         } => {
+            let effective_prompt = prompts.resolve_ocr_prompt(active_prompt_id.as_deref(), prompt);
             hash_str(&mut hasher, "vlm_openai");
             hash_str(&mut hasher, base_url.trim_end_matches('/'));
             // `model` is sent verbatim in VLM JSON payloads.
             hash_str(&mut hasher, model);
-            hash_str(&mut hasher, prompt);
+            hash_str(&mut hasher, effective_prompt);
         }
         OcrBackendConfig::Mock { fixed_text } => {
             hash_str(&mut hasher, "mock");
@@ -956,6 +970,7 @@ mod tests {
                 model: model.into(),
                 system_prompt: prompt.into(),
                 user_prompt_template: "Translate {text}".into(),
+                active_prompt_id: None,
                 temperature: 0.2,
                 stream,
             },
@@ -966,9 +981,12 @@ mod tests {
     fn translation_cache_persists_across_reopen() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("slex-cache.db");
-        let fp =
-            translator_config_fingerprint(&sample_openai_cfg("gpt-4o-mini", "k1", "sys", true))
-                .unwrap();
+        let prompts = PromptConfig::default();
+        let fp = translator_config_fingerprint(
+            &sample_openai_cfg("gpt-4o-mini", "k1", "sys", true),
+            &prompts,
+        )
+        .unwrap();
         let key = translation_cache_key(&fp, &Language::En, &Language::ZhCn, "hello world");
 
         {
@@ -1040,6 +1058,7 @@ mod tests {
 
     #[test]
     fn fingerprint_ignores_api_key_but_distinguishes_model_prompt_stream_and_language_variant() {
+        let prompts = PromptConfig::default();
         let base = sample_openai_cfg("gpt-4o-mini", "sk-aaa", "sys1", true);
         let diff_key = sample_openai_cfg("gpt-4o-mini", "sk-bbb", "sys1", true);
         let diff_model = sample_openai_cfg("gpt-4o", "sk-aaa", "sys1", true);
@@ -1047,23 +1066,23 @@ mod tests {
         let diff_stream = sample_openai_cfg("gpt-4o-mini", "sk-aaa", "sys1", false);
 
         assert_eq!(
-            translator_config_fingerprint(&base),
-            translator_config_fingerprint(&diff_key)
+            translator_config_fingerprint(&base, &prompts),
+            translator_config_fingerprint(&diff_key, &prompts)
         );
         assert_ne!(
-            translator_config_fingerprint(&base),
-            translator_config_fingerprint(&diff_model)
+            translator_config_fingerprint(&base, &prompts),
+            translator_config_fingerprint(&diff_model, &prompts)
         );
         assert_ne!(
-            translator_config_fingerprint(&base),
-            translator_config_fingerprint(&diff_prompt)
+            translator_config_fingerprint(&base, &prompts),
+            translator_config_fingerprint(&diff_prompt, &prompts)
         );
         assert_ne!(
-            translator_config_fingerprint(&base),
-            translator_config_fingerprint(&diff_stream)
+            translator_config_fingerprint(&base, &prompts),
+            translator_config_fingerprint(&diff_stream, &prompts)
         );
 
-        let fp = translator_config_fingerprint(&base).unwrap();
+        let fp = translator_config_fingerprint(&base, &prompts).unwrap();
         let k_en = translation_cache_key(&fp, &Language::En, &Language::ZhCn, "hi");
         let k_custom =
             translation_cache_key(&fp, &Language::Custom("en".into()), &Language::ZhCn, "hi");
@@ -1072,6 +1091,7 @@ mod tests {
 
     #[test]
     fn ocr_cache_key_changes_on_single_pixel_hint_or_native_backend_change() {
+        let prompts = PromptConfig::default();
         let cfg = OcrEngineConfig {
             id: "vlm".into(),
             name: "VLM".into(),
@@ -1081,9 +1101,10 @@ mod tests {
                 api_key: "secret".into(),
                 model: "gpt-4o".into(),
                 prompt: "Extract text".into(),
+                active_prompt_id: None,
             },
         };
-        let fp = ocr_config_fingerprint(&cfg, None);
+        let fp = ocr_config_fingerprint(&cfg, &prompts, None);
         let img1 = ImageData::new_rgba(2, 2, vec![10; 16]).unwrap();
         let mut pixels2 = vec![10; 16];
         pixels2[15] = 11;
@@ -1105,9 +1126,91 @@ mod tests {
             },
         };
         assert_ne!(
-            ocr_config_fingerprint(&sys_cfg, Some(("system_native_ocr", "Windows OCR"))),
-            ocr_config_fingerprint(&sys_cfg, Some(("system_native_ocr", "Apple Vision")))
+            ocr_config_fingerprint(&sys_cfg, &prompts, Some(("system_native_ocr", "Windows OCR"))),
+            ocr_config_fingerprint(
+                &sys_cfg,
+                &prompts,
+                Some(("system_native_ocr", "Apple Vision"))
+            )
         );
+    }
+
+    #[test]
+    fn prompt_preset_fingerprint_tracks_effective_content_only() {
+        let mut prompts = PromptConfig::default();
+        prompts
+            .translation
+            .push(crate::config::TranslationPromptPreset {
+                id: "p1".into(),
+                name: "Formal".into(),
+                system_prompt: "Formal sys".into(),
+                user_prompt_template: "Translate: {text}".into(),
+            });
+        prompts.ocr.push(crate::config::OcrPromptPreset {
+            id: "o1".into(),
+            name: "Math".into(),
+            prompt: "Extract math only".into(),
+        });
+
+        let mut oai = sample_openai_cfg("gpt-4o-mini", "sk-aaa", "sys1", true);
+        let fp_oai_default = translator_config_fingerprint(&oai, &prompts);
+
+        // Stale/missing active_prompt_id resolves to default prompt -> identical fingerprint.
+        if let TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } = &mut oai.kind
+        {
+            *active_prompt_id = Some("nonexistent".into());
+        }
+        assert_eq!(
+            translator_config_fingerprint(&oai, &prompts),
+            fp_oai_default
+        );
+
+        // Switching to custom preset changes fingerprint.
+        if let TranslatorKind::OpenAi {
+            active_prompt_id, ..
+        } = &mut oai.kind
+        {
+            *active_prompt_id = Some("p1".into());
+        }
+        let fp_oai_p1 = translator_config_fingerprint(&oai, &prompts);
+        assert_ne!(fp_oai_default, fp_oai_p1);
+
+        // Renaming preset does NOT invalidate fingerprint.
+        prompts.translation[0].name = "Renamed Formal".into();
+        assert_eq!(translator_config_fingerprint(&oai, &prompts), fp_oai_p1);
+
+        // Editing user_prompt_template DOES change fingerprint.
+        prompts.translation[0].user_prompt_template = "Strict: {text}".into();
+        assert_ne!(translator_config_fingerprint(&oai, &prompts), fp_oai_p1);
+
+        // VLM OCR preset fingerprint changes when active_prompt_id switches or body edits.
+        let mut vlm = OcrEngineConfig {
+            id: "vlm".into(),
+            name: "VLM".into(),
+            enabled: true,
+            kind: OcrBackendConfig::VlmOpenAi {
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "secret".into(),
+                model: "gpt-4o".into(),
+                prompt: "Extract text".into(),
+                active_prompt_id: None,
+            },
+        };
+        let fp_vlm_default = ocr_config_fingerprint(&vlm, &prompts, None);
+        if let OcrBackendConfig::VlmOpenAi {
+            active_prompt_id, ..
+        } = &mut vlm.kind
+        {
+            *active_prompt_id = Some("o1".into());
+        }
+        let fp_vlm_o1 = ocr_config_fingerprint(&vlm, &prompts, None);
+        assert_ne!(fp_vlm_default, fp_vlm_o1);
+        prompts.ocr[0].name = "Math Renamed".into();
+        assert_eq!(ocr_config_fingerprint(&vlm, &prompts, None), fp_vlm_o1);
+        prompts.ocr[0].prompt = "Extract formulas as KaTeX".into();
+        assert_ne!(ocr_config_fingerprint(&vlm, &prompts, None), fp_vlm_o1);
     }
 
     #[test]

@@ -328,6 +328,8 @@ async fn p0_03_retry_provider_increments_attempt_id_and_cancels_previous_attempt
         .send(BackendCommand::RetryProvider {
             request_id: RequestId(1),
             provider_id: "slow_stream".into(),
+            bypass_cache: true,
+            retry_seq: 1,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -335,6 +337,8 @@ async fn p0_03_retry_provider_increments_attempt_id_and_cancels_previous_attempt
         .send(BackendCommand::RetryProvider {
             request_id: RequestId(1),
             provider_id: "slow_stream".into(),
+            bypass_cache: true,
+            retry_seq: 2,
         })
         .unwrap();
 
@@ -599,6 +603,7 @@ async fn r2_04_and_p1_08_invalid_vlm_ocr_rolls_back_and_language_hint_updates_dy
             api_key: String::new(),
             model: String::new(),
             prompt: "ocr".into(),
+            active_prompt_id: None,
         },
     }];
     handle
@@ -928,11 +933,13 @@ async fn translation_and_ocr_cache_hits_bypass_clear_and_config_toggle() {
     }
     assert_eq!(first_from_cache, Some(false));
 
-    // 2. RetryProvider MUST bypass cache (from_cache == false).
+    // 2. RetryProvider with bypass_cache=true MUST bypass cache (from_cache == false).
     handle
         .send(BackendCommand::RetryProvider {
             request_id: first_req_id.unwrap(),
             provider_id: "mock_fast".into(),
+            bypass_cache: true,
+            retry_seq: 1,
         })
         .unwrap();
     let mut retry_from_cache = None;
@@ -947,6 +954,28 @@ async fn translation_and_ocr_cache_hits_bypass_clear_and_config_toggle() {
         }
     }
     assert_eq!(retry_from_cache, Some(false));
+
+    // 2b. RetryProvider with bypass_cache=false MUST hit cache (from_cache == true).
+    handle
+        .send(BackendCommand::RetryProvider {
+            request_id: first_req_id.unwrap(),
+            provider_id: "mock_fast".into(),
+            bypass_cache: false,
+            retry_seq: 2,
+        })
+        .unwrap();
+    let mut cached_retry_from_cache = None;
+    loop {
+        match next_ev(&mut handle).await {
+            BackendEvent::ProviderCompleted { from_cache, .. } => {
+                cached_retry_from_cache = Some(from_cache);
+            }
+            BackendEvent::TranslationFinished { .. } => break,
+            BackendEvent::ProviderFailed { error, .. } => panic!("unexpected failure: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(cached_retry_from_cache, Some(true));
 
     // 3. Second identical translation immediately after retry MUST hit cache via ordered read queue.
     handle

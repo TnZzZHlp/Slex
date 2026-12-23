@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{OcrBackendConfig, OcrEngineConfig};
+use crate::config::{OcrBackendConfig, OcrEngineConfig, PromptConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::types::{ImageData, OcrBlock, OcrResult};
 
@@ -82,6 +82,7 @@ pub struct BuiltOcrEngine {
 /// native OCR backend, so other enabled VLM / Mock engines can still be loaded.
 pub fn build_ocr_engine(
     cfg: &OcrEngineConfig,
+    prompts: &PromptConfig,
     http: Client,
     system_native: Option<Arc<dyn OcrEngine>>,
 ) -> CoreResult<Option<BuiltOcrEngine>> {
@@ -102,6 +103,7 @@ pub fn build_ocr_engine(
             api_key,
             model,
             prompt,
+            active_prompt_id,
         } => {
             if base_url.trim().is_empty() || model.trim().is_empty() {
                 return Err(CoreError::Config(format!(
@@ -109,6 +111,7 @@ pub fn build_ocr_engine(
                     cfg.name
                 )));
             }
+            let effective_prompt = prompts.resolve_ocr_prompt(active_prompt_id.as_deref(), prompt);
             Ok(Some(BuiltOcrEngine {
                 id: cfg.id.clone(),
                 name: cfg.name.clone(),
@@ -118,7 +121,7 @@ pub fn build_ocr_engine(
                     base_url: base_url.clone(),
                     api_key: api_key.clone(),
                     model: model.clone(),
-                    prompt: prompt.clone(),
+                    prompt: effective_prompt.to_string(),
                     http,
                 }),
                 default_language_hint: None,

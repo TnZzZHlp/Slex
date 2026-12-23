@@ -39,10 +39,17 @@ impl OpenAiTranslator {
     }
 
     fn render_user_prompt(&self, req: &TranslateRequest) -> String {
-        self.user_prompt_template
+        let rendered = self
+            .user_prompt_template
             .replace("{source}", req.source_lang.prompt_name())
-            .replace("{target}", req.target_lang.prompt_name())
-            .replace("{text}", &req.text)
+            .replace("{target}", req.target_lang.prompt_name());
+        if rendered.contains("{text}") {
+            rendered.replace("{text}", &req.text)
+        } else if rendered.trim().is_empty() {
+            req.text.clone()
+        } else {
+            format!("{rendered}\n\n{}", req.text)
+        }
     }
 }
 

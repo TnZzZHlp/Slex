@@ -59,6 +59,8 @@ pub enum BackendCommand {
     RetryProvider {
         request_id: RequestId,
         provider_id: String,
+        bypass_cache: bool,
+        retry_seq: u64,
     },
     /// Cancel any currently active translation AND OCR operations.
     CancelCurrent,
@@ -166,6 +168,8 @@ pub enum BackendEvent {
         provider_id: String,
         attempt_id: AttemptId,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_seq: Option<u64>,
     },
     TranslationFinished {
         request_id: RequestId,
