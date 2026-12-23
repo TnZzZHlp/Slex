@@ -391,10 +391,11 @@ fn independent_windows_render_borderless_translucent_views_and_separate_pins() {
             client_seq: 5,
             engine_id: "system_native".into(),
             text: "Silent OCR".into(),
+            codes: vec![],
             latency_ms: 12,
             mode: OcrMode::SilentCopyToClipboard,
             from_cache: false,
-    });
+        });
     assert!(ocr_rt.state.ocr_copied_feedback);
 
     // 3. Independent Settings window renders tabs & close button without navigating away from Mini
@@ -485,6 +486,7 @@ fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_part
         client_seq: 19,
         engine_id: "vlm_openai".into(),
         text: "Late OCR".into(),
+        codes: vec![],
         latency_ms: 10,
         mode: OcrMode::SilentCopyToClipboard,
         from_cache: false,
@@ -566,6 +568,7 @@ fn round3_edge_cases_trigger_isolation_late_ocr_reset_privacy_and_cancelled_part
         client_seq: 30,
         engine_id: "vlm_openai".into(),
         text: "Midflight OCR".into(),
+        codes: vec![],
         latency_ms: 10,
         mode: OcrMode::TranslateAndShow,
         from_cache: false,
@@ -957,6 +960,7 @@ fn region_capture_crop_math_and_ocr_live_preview_work() {
         client_seq: seq_before,
         engine_id: "system_native".into(),
         text: "STALE_OCR_TEXT".into(),
+        codes: vec![],
         mode: OcrMode::SilentCopyToClipboard,
         latency_ms: 12,
         from_cache: false,
@@ -971,6 +975,7 @@ fn region_capture_crop_math_and_ocr_live_preview_work() {
         client_seq: latest_seq,
         engine_id: "system_native".into(),
         text: "FRESH_JA_TEXT".into(),
+        codes: vec![],
         mode: OcrMode::SilentCopyToClipboard,
         latency_ms: 15,
         from_cache: false,
@@ -1356,6 +1361,7 @@ fn translator_and_ocr_scrolling_status_indicators_and_retry_work() {
         client_seq: seq,
         engine_id: "system_native".into(),
         text: "   \n ".into(),
+        codes: vec![],
         mode: OcrMode::TranslateAndShow,
         latency_ms: 8,
         from_cache: false,
@@ -1831,10 +1837,7 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
     );
     assert_eq!(
         state::OcrPreset::ALL,
-        [
-            state::OcrPreset::SystemNative,
-            state::OcrPreset::CustomVlm,
-        ]
+        [state::OcrPreset::SystemNative, state::OcrPreset::CustomVlm,]
     );
 
     // 1. Add multiple custom OpenAI-compatible translation providers alongside default empty one.
@@ -1861,9 +1864,21 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
         .expect("default custom translator");
     assert!(!first_custom.enabled);
     assert_eq!(first_custom.summary_meta(), "未填写模型 · 未填写 Base URL");
-    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_2"));
-    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_3"));
-    assert!(st.draft_translators.iter().any(|d| d.id == "openai_custom_4"));
+    assert!(
+        st.draft_translators
+            .iter()
+            .any(|d| d.id == "openai_custom_2")
+    );
+    assert!(
+        st.draft_translators
+            .iter()
+            .any(|d| d.id == "openai_custom_3")
+    );
+    assert!(
+        st.draft_translators
+            .iter()
+            .any(|d| d.id == "openai_custom_4")
+    );
 
     // 2. Add multiple custom VLM OCR sources alongside SystemNative.
     st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
@@ -1908,6 +1923,7 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
         client_seq: first_seq,
         engine_id: first_id,
         text: "Result from engine 0".into(),
+        codes: vec![],
         latency_ms: 10,
         mode: OcrMode::SilentCopyToClipboard,
         from_cache: false,
@@ -1926,6 +1942,7 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
         client_seq: second_seq,
         engine_id: second_id,
         text: "Result from engine 1".into(),
+        codes: vec![],
         latency_ms: 20,
         mode: OcrMode::SilentCopyToClipboard,
         from_cache: false,
@@ -2001,6 +2018,7 @@ fn ocr_output_mode_remembers_last_selection_across_runs_and_restarts() {
         client_seq: seq1,
         engine_id: "system_native".into(),
         text: "First OCR".into(),
+        codes: vec![],
         latency_ms: 5,
         mode: OcrMode::TranslateAndShow,
         from_cache: false,
@@ -2021,6 +2039,7 @@ fn ocr_output_mode_remembers_last_selection_across_runs_and_restarts() {
         client_seq: seq2,
         engine_id: "system_native".into(),
         text: "Second OCR".into(),
+        codes: vec![],
         latency_ms: 5,
         mode: OcrMode::TranslateAndShow,
         from_cache: false,
@@ -2474,6 +2493,7 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
         client_seq: 1,
         engine_id: "vlm_ocr".into(),
         text: "Recognized OCR text".into(),
+        codes: vec![],
         latency_ms: 12,
         mode: OcrMode::TranslateAndShow,
         from_cache: false,
@@ -2619,6 +2639,8 @@ fn ocr_translation_failure_preserves_original_and_supports_provider_switching() 
         request_id: RequestId(102),
         client_seq: 3,
         engine_id: "vlm_ocr".into(),
+        codes: vec![],
+        mode: OcrMode::TranslateAndShow,
         error: "VLM timeout".into(),
     }));
     rt.state.set_ocr_output_mode(state::OcrOutputMode::Original);
@@ -2733,6 +2755,7 @@ fn cache_ui_badges_and_settings_controls_work() {
         client_seq: 1,
         engine_id: ocr_id,
         text: "Cached OCR text".into(),
+        codes: vec![],
         latency_ms: 1,
         mode: OcrMode::SilentCopyToClipboard,
         from_cache: true,
@@ -2761,25 +2784,31 @@ fn cache_ui_badges_and_settings_controls_work() {
     assert!(ocr_rt.find("ocr-rerun").is_some());
 
     // CacheCleared (seq=2) updates stats; stale CacheStatsUpdated (seq=1) MUST be ignored!
-    assert!(ocr_rt.state.apply_backend_event(BackendEvent::CacheCleared {
-        stats: slex_core::CacheStats::default(),
-        seq: 2,
-    }));
+    assert!(
+        ocr_rt
+            .state
+            .apply_backend_event(BackendEvent::CacheCleared {
+                stats: slex_core::CacheStats::default(),
+                seq: 2,
+            })
+    );
     assert!(!ocr_rt.state.cache_clearing);
     assert_eq!(
         ocr_rt.state.cache_stats,
         Some(slex_core::CacheStats::default())
     );
-    assert!(!ocr_rt
-        .state
-        .apply_backend_event(BackendEvent::CacheStatsUpdated {
-            stats: slex_core::CacheStats {
-                translation_entries: 99,
-                ocr_entries: 99,
-                db_size_bytes: 9999,
-            },
-            seq: 1,
-        }));
+    assert!(
+        !ocr_rt
+            .state
+            .apply_backend_event(BackendEvent::CacheStatsUpdated {
+                stats: slex_core::CacheStats {
+                    translation_entries: 99,
+                    ocr_entries: 99,
+                    db_size_bytes: 9999,
+                },
+                seq: 1,
+            })
+    );
     assert_eq!(
         ocr_rt.state.cache_stats,
         Some(slex_core::CacheStats::default())
@@ -2798,10 +2827,7 @@ fn cache_ui_badges_and_settings_controls_work() {
         ocr_rt.state.settings_notice.as_deref(),
         Some("existing save error")
     );
-    assert_eq!(
-        ocr_rt.state.cache_stats_error.as_deref(),
-        Some("db locked")
-    );
+    assert_eq!(ocr_rt.state.cache_stats_error.as_deref(), Some("db locked"));
 }
 
 #[test]
@@ -3049,7 +3075,11 @@ fn webdav_end_to_end_real_backend_conflict_guard_and_no_upload_loop() {
     let puts_before_pull = dav_store.lock().unwrap().put_count.load(Ordering::SeqCst);
     st.webdav_download_now();
     pump_until(&mut st, |s| !s.webdav_busy);
-    assert!(!st.webdav_status_is_error, "status: {:?}", st.webdav_status_text);
+    assert!(
+        !st.webdav_status_is_error,
+        "status: {:?}",
+        st.webdav_status_text
+    );
     assert_eq!(st.config.ui.theme, ThemePreference::Dark);
     assert_eq!(st.config.ui.font_size, 16);
     assert_eq!(st.hk_input_edit.text, "Alt+Q");
@@ -3119,12 +3149,14 @@ fn webdav_end_to_end_real_backend_conflict_guard_and_no_upload_loop() {
     st.poll_tick(15.0);
     let (other_toml, other_hash) =
         slex_core::webdav::serialize_sync_payload(&AppConfig::default()).unwrap();
-    assert!(st.apply_backend_event(BackendEvent::WebDavDownloadSucceeded {
-        request_id: req_id,
-        is_startup: true,
-        remote_toml: other_toml,
-        synced_hash: other_hash,
-    }));
+    assert!(
+        st.apply_backend_event(BackendEvent::WebDavDownloadSucceeded {
+            request_id: req_id,
+            is_startup: true,
+            remote_toml: other_toml,
+            synced_hash: other_hash,
+        })
+    );
     assert!(st.webdav_status_is_error);
     assert_eq!(
         st.hk_input_edit.text, "Alt+Z",
@@ -3343,7 +3375,10 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
             .iter()
             .find(|item| item.id == tr_id)
             .unwrap();
-        assert!(!d.enabled, "must not enable OpenAI with url={url:?}, model={model:?}");
+        assert!(
+            !d.enabled,
+            "must not enable OpenAI with url={url:?}, model={model:?}"
+        );
         assert_eq!(st.editing_translator_id.as_deref(), Some(tr_id.as_str()));
         assert!(
             st.settings_notice
@@ -3374,7 +3409,10 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
             .iter()
             .find(|item| item.id == ocr_id)
             .unwrap();
-        assert!(!d.enabled, "must not enable VLM with url={url:?}, model={model:?}");
+        assert!(
+            !d.enabled,
+            "must not enable VLM with url={url:?}, model={model:?}"
+        );
         assert_eq!(st.editing_ocr_engine_id.as_deref(), Some(ocr_id.as_str()));
         assert!(
             st.settings_notice
@@ -3404,8 +3442,7 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
     );
 
     let (payload_toml, _hash) = slex_core::webdav::serialize_sync_payload(&st.config).unwrap();
-    let merged =
-        slex_core::webdav::parse_and_merge_pulled_toml(&st.config, &payload_toml).unwrap();
+    let merged = slex_core::webdav::parse_and_merge_pulled_toml(&st.config, &payload_toml).unwrap();
     assert!(merged.validate().is_ok());
 
     // 4. Filling required fields allows enabling both custom translator and VLM OCR and saving.
@@ -3413,13 +3450,25 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
         TextEdit::new("https://custom.example.com/v1");
     *st.draft_edit_field_mut(&tr_id, state::DraftField::Model) = TextEdit::new("my-translator");
     st.toggle_provider_enabled(&tr_id);
-    assert!(st.draft_translators.iter().find(|d| d.id == tr_id).unwrap().enabled);
+    assert!(
+        st.draft_translators
+            .iter()
+            .find(|d| d.id == tr_id)
+            .unwrap()
+            .enabled
+    );
 
     *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::BaseUrl) =
         TextEdit::new("https://custom.example.com/v1");
     *st.ocr_draft_edit_field_mut(&ocr_id, state::OcrDraftField::Model) = TextEdit::new("my-vlm");
     st.toggle_ocr_engine_enabled(&ocr_id);
-    assert!(st.draft_ocr_engines.iter().find(|d| d.id == ocr_id).unwrap().enabled);
+    assert!(
+        st.draft_ocr_engines
+            .iter()
+            .find(|d| d.id == ocr_id)
+            .unwrap()
+            .enabled
+    );
 
     st.save_config();
     assert_eq!(st.config_save_state, ConfigSaveState::Saved);
@@ -3479,14 +3528,22 @@ fn custom_openai_and_vlm_validation_toggle_flush_and_webdav_consistency() {
     st.add_translator_from_preset(state::TranslatorPreset::OpenAiCustom);
     let tmp_tr = st.draft_translators.last().unwrap().id.clone();
     st.toggle_provider_enabled(&tmp_tr);
-    assert!(st.settings_notice.as_deref().is_some_and(|n| n.contains("Base URL")));
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Base URL"))
+    );
     st.delete_draft_provider(&tmp_tr);
     assert!(st.settings_notice.is_none());
 
     st.add_ocr_from_preset(state::OcrPreset::CustomVlm);
     let tmp_ocr = st.draft_ocr_engines.last().unwrap().id.clone();
     st.toggle_ocr_engine_enabled(&tmp_ocr);
-    assert!(st.settings_notice.as_deref().is_some_and(|n| n.contains("Base URL")));
+    assert!(
+        st.settings_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Base URL"))
+    );
     st.delete_draft_ocr_engine(&tmp_ocr);
     assert!(st.settings_notice.is_none());
 }
@@ -3637,7 +3694,9 @@ fn launch_at_login_unsupported_platform_degrades_gracefully() {
 
 #[test]
 fn custom_llm_prompts_settings_crud_and_click_again_dropdown_switching() {
-    use slex_core::config::{OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset};
+    use slex_core::config::{
+        OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset,
+    };
 
     let path = temp_config_path("custom-llm-prompts");
     let mut cfg = AppConfig {
@@ -3826,7 +3885,9 @@ fn custom_llm_prompts_settings_crud_and_click_again_dropdown_switching() {
 
 #[test]
 fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
-    use slex_core::config::{OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset};
+    use slex_core::config::{
+        OcrBackendConfig, OcrEngineConfig, OcrPromptPreset, TranslationPromptPreset,
+    };
 
     let path = temp_config_path("prompt-real-backend");
     let mut cfg = AppConfig {
@@ -3859,20 +3920,18 @@ fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
         ],
         ..AppConfig::default()
     };
-    cfg.ocr.engines = vec![
-        OcrEngineConfig {
-            id: "vlm_llm".into(),
-            name: "VLM".into(),
-            enabled: true,
-            kind: OcrBackendConfig::VlmOpenAi {
-                base_url: "https://api.openai.com/v1".into(),
-                api_key: "sk-test".into(),
-                model: "gpt-4o-mini".into(),
-                prompt: "default ocr".into(),
-                active_prompt_id: None,
-            },
+    cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "vlm_llm".into(),
+        name: "VLM".into(),
+        enabled: true,
+        kind: OcrBackendConfig::VlmOpenAi {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: "sk-test".into(),
+            model: "gpt-4o-mini".into(),
+            prompt: "default ocr".into(),
+            active_prompt_id: None,
         },
-    ];
+    }];
     cfg.prompts.translation.push(TranslationPromptPreset {
         id: "default".into(),
         name: "自定义同名ID".into(),
@@ -4047,11 +4106,7 @@ fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
         latency_ms: 10,
         from_cache: false,
     });
-    let p_after_stale = st
-        .providers
-        .iter()
-        .find(|p| p.id == "openai_llm")
-        .unwrap();
+    let p_after_stale = st.providers.iter().find(|p| p.id == "openai_llm").unwrap();
     assert_eq!(p_after_stale.translation, "");
     assert_eq!(p_after_stale.error, None);
     assert_eq!(p_after_stale.min_expected_attempt_id, Some(AttemptId(2)));
@@ -4071,11 +4126,7 @@ fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
         latency_ms: 12,
         from_cache: false,
     });
-    let p_after_fresh = st
-        .providers
-        .iter()
-        .find(|p| p.id == "openai_llm")
-        .unwrap();
+    let p_after_fresh = st.providers.iter().find(|p| p.id == "openai_llm").unwrap();
     assert_eq!(p_after_fresh.translation, "FRESH_RESULT");
     assert_eq!(p_after_fresh.min_expected_attempt_id, None);
     assert_eq!(p_after_fresh.pending_retry_seq, None);
@@ -4140,11 +4191,12 @@ fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
 
     // 2d. Rollback completion updates original quick-window notice AND preserves it even when
     //     a deferred refresh for the same target is dispatched (M4)!
-    st.deferred_prompt_refreshes.push(state::DeferredPromptRefresh {
-        target: state::PromptChangeTarget::Translator("openai_llm".into()),
-        captured_request_id: Some(RequestId(42)),
-        captured_image_seq: 0,
-    });
+    st.deferred_prompt_refreshes
+        .push(state::DeferredPromptRefresh {
+            target: state::PromptChangeTarget::Translator("openai_llm".into()),
+            captured_request_id: Some(RequestId(42)),
+            captured_image_seq: 0,
+        });
     st.pending_config_op = Some(state::PendingConfigOp::Rollback {
         tx_id: 1002,
         disk_error: "disk full".into(),
@@ -4196,8 +4248,280 @@ fn prompt_switch_real_backend_coalescing_isolation_and_edge_cases() {
     st.active_provider_id = Some("openai_llm".into());
     st.mini_result_expanded = true;
     st.mini_prompt_dropdown_provider_id = Some("openai_llm".into());
-    let mut rt = Runtime::new(st, windows::view_mini_window, (640.0, 420.0), Env::new(false, 1.0));
+    let mut rt = Runtime::new(
+        st,
+        windows::view_mini_window,
+        (640.0, 420.0),
+        Env::new(false, 1.0),
+    );
     rt.frame(1.0 / 60.0);
     assert!(rt.find("mini-prompt-picker-opt-builtin-default").is_some());
     assert!(rt.find("mini-prompt-picker-opt-preset-default").is_some());
+}
+
+#[test]
+fn ocr_panel_plan_c_renders_overlay_boxes_linked_cards_and_silent_copy() {
+    let path = temp_config_path("ocr-plan-c");
+    let mut cfg = AppConfig::default();
+    cfg.ocr.engines = vec![
+        slex_core::config::OcrEngineConfig {
+            id: "local_1".into(),
+            name: "Local OCR".into(),
+            enabled: true,
+            kind: slex_core::config::OcrBackendConfig::Mock {
+                fixed_text: String::new(),
+            },
+        },
+        slex_core::config::OcrEngineConfig {
+            id: "local_2".into(),
+            name: "Second OCR".into(),
+            enabled: true,
+            kind: slex_core::config::OcrBackendConfig::Mock {
+                fixed_text: String::new(),
+            },
+        },
+    ];
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+    let img = slex_core::ImageData::new_rgba(200, 120, vec![255u8; 200 * 120 * 4]).unwrap();
+    st.ocr_submit_seq = 1;
+    st.ocr_session.running = true;
+    st.ocr_session.image_seq = 1;
+    st.ocr_session.image_size = Some((200, 120));
+    st.ocr_session.preview_pixels = Some(rune::Pixels::from_rgba(200, 120, img.rgba().to_vec()));
+    st.ocr_session.last_image = Some(img);
+
+    let qr_url = slex_core::DetectedCode {
+        format: slex_core::BarcodeFormat::QrCode,
+        content: "https://github.com/TnZzZHlp/Slex".into(),
+        bounds: Some(slex_core::Rect {
+            x: 10,
+            y: 10,
+            width: 60,
+            height: 60,
+        }),
+    };
+    let ean13 = slex_core::DetectedCode {
+        format: slex_core::BarcodeFormat::Ean13,
+        content: "6901234567892".into(),
+        bounds: Some(slex_core::Rect {
+            x: 90,
+            y: 40,
+            width: 90,
+            height: 36,
+        }),
+    };
+
+    // 1. Pure QR/barcode in SilentCopyToClipboard mode: no "未识别到文字" notice + auto-copied!
+    assert!(st.apply_backend_event(BackendEvent::OcrCompleted {
+        request_id: RequestId(10),
+        client_seq: 1,
+        engine_id: "local_1".into(),
+        text: String::new(),
+        codes: vec![qr_url, ean13],
+        latency_ms: 8,
+        mode: OcrMode::SilentCopyToClipboard,
+        from_cache: false,
+    }));
+    assert!(!st.ocr_session.running);
+    assert!(st.ocr_notice.is_none());
+    assert!(st.ocr_copied_feedback);
+    assert_eq!(st.ocr_session.detected_codes.len(), 2);
+    assert_eq!(
+        st.platform.clipboard.read_text().unwrap().as_deref(),
+        Some("https://github.com/TnZzZHlp/Slex\n6901234567892")
+    );
+
+    // 2. Render OCR window: first frame reports viewport layout size, second frame renders overlay boxes.
+    let mut rt = Runtime::new(
+        st,
+        windows::view_ocr_window,
+        (840.0, 640.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("ocr-codes-section").is_some());
+    assert!(rt.find("ocr-code-card-0").is_some());
+    assert!(rt.find("ocr-code-card-1").is_some());
+    assert!(rt.find("ocr-code-open-0").is_some());
+    assert!(rt.find("ocr-code-open-1").is_none());
+    assert!(rt.find("ocr-code-box-0").is_some());
+    assert!(rt.find("ocr-code-box-1").is_some());
+    // Pure-code view hides empty OCR text placeholder.
+    assert!(rt.find("ocr-result-text").is_none());
+
+    // 3. Real pointer click on left preview overlay box-1 selects & copies code #2 + timer expiration.
+    tap_key(&mut rt, "ocr-code-box-1");
+    assert_eq!(rt.state.ocr_session.selected_code_idx, Some(1));
+    assert_eq!(
+        rt.state.ocr_session.code_copied_action,
+        Some((1, state::CodeCopyAction::Payload))
+    );
+    assert_eq!(
+        rt.state.platform.clipboard.read_text().unwrap().as_deref(),
+        Some("6901234567892")
+    );
+    assert!(rt.state.poll_tick(rt.state.clock_now + 2.0));
+    assert_eq!(rt.state.ocr_session.code_copied_action, None);
+
+    // 4. Footer trigger_copy_ocr copies selected code when result is genuinely pure-code.
+    rt.state.trigger_copy_ocr();
+    assert_eq!(
+        rt.state.platform.clipboard.read_text().unwrap().as_deref(),
+        Some("6901234567892")
+    );
+
+    // 5. Mixed text + 3 codes:
+    //    - In Translated mode with empty translation, MUST NOT misclassify as pure-code (M5).
+    //    - Clicking overlay box #3 auto-expands collapsed cards (L5).
+    //    - Clicking Wi-Fi "复制密码" marks only WifiPassword action copied (L4).
+    let wifi_code = slex_core::DetectedCode {
+        format: slex_core::BarcodeFormat::QrCode,
+        content: "WIFI:T:WPA;S:Studio;P:secret123;;".into(),
+        bounds: Some(slex_core::Rect {
+            x: 10,
+            y: 80,
+            width: 50,
+            height: 30,
+        }),
+    };
+    rt.state.ocr_engines[0].recognized_text = "Some poster text".into();
+    rt.state.ocr_session.detected_codes.push(wifi_code);
+    rt.state.ocr_mode = state::OcrOutputMode::Translated;
+    assert!(!rt.state.is_pure_code_ocr_result());
+    rt.state.trigger_copy_ocr();
+    assert!(
+        rt.state
+            .ocr_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("没有可复制"))
+    );
+
+    tap_key(&mut rt, "ocr-mode-original");
+    assert!(rt.find("ocr-codes-expand-toggle").is_some());
+    assert!(rt.find("ocr-code-card-2").is_none());
+    // Clicking overlay box #3 auto-expands the collapsed card list and reveals card #3!
+    tap_key(&mut rt, "ocr-code-box-2");
+    rt.frame(0.5);
+    assert!(rt.state.ocr_session.codes_expanded);
+    assert!(rt.find("ocr-code-card-2").is_some());
+    assert!(rt.find("ocr-code-copy-wifi-pwd-2").is_some());
+    tap_key(&mut rt, "ocr-code-copy-wifi-pwd-2");
+    assert_eq!(
+        rt.state.ocr_session.code_copied_action,
+        Some((2, state::CodeCopyAction::WifiPassword))
+    );
+    assert_eq!(
+        rt.state.platform.clipboard.read_text().unwrap().as_deref(),
+        Some("secret123")
+    );
+
+    // 6. OcrFailed with locally decoded codes preserves & displays those codes alongside the error (H2)
+    //    AND auto-copies them to clipboard when triggered in SilentCopyToClipboard mode (M2).
+    rt.state.ocr_submit_seq = 2;
+    rt.state.ocr_session.running = true;
+    rt.state.ocr_session.request_id = None;
+    rt.state.ocr_session.detected_codes.clear();
+    rt.state.ocr_copied_feedback = false;
+    assert!(rt.state.apply_backend_event(BackendEvent::OcrFailed {
+        request_id: RequestId(20),
+        client_seq: 2,
+        engine_id: "local_1".into(),
+        codes: vec![slex_core::DetectedCode {
+            format: slex_core::BarcodeFormat::QrCode,
+            content: "https://slex.example/on-error".into(),
+            bounds: None,
+        }],
+        mode: OcrMode::SilentCopyToClipboard,
+        error: "remote OCR timeout".into(),
+    }));
+    assert_eq!(rt.state.ocr_session.detected_codes.len(), 1);
+    assert_eq!(
+        rt.state.ocr_session.detected_codes[0].content,
+        "https://slex.example/on-error"
+    );
+    assert!(rt.state.ocr_copied_feedback);
+    assert_eq!(
+        rt.state.platform.clipboard.read_text().unwrap().as_deref(),
+        Some("https://slex.example/on-error")
+    );
+    assert!(
+        rt.state
+            .ocr_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("remote OCR timeout"))
+    );
+
+    // 7. OcrFailed in SilentCopyToClipboard mode when clipboard write fails clears stale copied
+    //    feedback and preserves BOTH the OCR error and the clipboard error (M2).
+    {
+        struct AlwaysFailClipboard;
+        impl slex_platform::ClipboardAndSelection for AlwaysFailClipboard {
+            fn read_text(&self) -> slex_platform::PlatformResult<Option<String>> {
+                Ok(None)
+            }
+            fn write_text(&self, _text: &str) -> slex_platform::PlatformResult<()> {
+                Err(slex_platform::PlatformError::ClipboardFailed(
+                    "clipboard locked".into(),
+                ))
+            }
+            fn read_image(&self) -> slex_platform::PlatformResult<Option<slex_core::ImageData>> {
+                Ok(None)
+            }
+            fn capture_selection(&self) -> slex_platform::PlatformResult<Option<String>> {
+                Ok(None)
+            }
+        }
+        rt.state.platform.clipboard = std::sync::Arc::new(AlwaysFailClipboard);
+    }
+    rt.state.ocr_submit_seq = 3;
+    rt.state.ocr_session.running = true;
+    rt.state.ocr_session.request_id = None;
+    rt.state.ocr_copied_feedback = true;
+    assert!(rt.state.apply_backend_event(BackendEvent::OcrFailed {
+        request_id: RequestId(21),
+        client_seq: 3,
+        engine_id: "local_1".into(),
+        codes: vec![slex_core::DetectedCode {
+            format: slex_core::BarcodeFormat::QrCode,
+            content: "https://slex.example/clip-fail".into(),
+            bounds: None,
+        }],
+        mode: OcrMode::SilentCopyToClipboard,
+        error: "remote OCR down".into(),
+    }));
+    assert!(!rt.state.ocr_copied_feedback);
+    assert!(rt.state.ocr_copied_clear_at.is_none());
+    assert!(
+        rt.state
+            .ocr_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("remote OCR down") && n.contains("clipboard locked")),
+        "expected combined OCR + clipboard error notice, got {:?}",
+        rt.state.ocr_notice
+    );
+
+    // 8. Embedded NUL in a decoded barcode payload is rejected cleanly instead of silently
+    //    truncating on Windows CF_UNICODETEXT clipboards.
+    let ok_mock = MockPlatform::new();
+    rt.state.platform.clipboard = ok_mock.into_services().clipboard;
+    rt.state.ocr_session.detected_codes = vec![slex_core::DetectedCode {
+        format: slex_core::BarcodeFormat::QrCode,
+        content: "ABC\0DEF".into(),
+        bounds: None,
+    }];
+    rt.state.ocr_session.code_copied_action = None;
+    rt.state.copy_detected_code(0);
+    assert_eq!(rt.state.ocr_session.code_copied_action, None);
+    assert!(
+        rt.state
+            .ocr_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("NUL")),
+        "expected NUL rejection notice, got {:?}",
+        rt.state.ocr_notice
+    );
 }

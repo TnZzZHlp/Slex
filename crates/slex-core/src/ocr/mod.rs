@@ -1,4 +1,7 @@
+pub mod barcode;
 pub mod vlm;
+
+pub use barcode::{detect_codes, detect_codes_cancellable};
 
 use std::sync::Arc;
 use std::time::Instant;

@@ -111,10 +111,20 @@ async fn run_demo_pipeline() -> Result<(), Box<dyn std::error::Error>> {
         }
         match ev {
             BackendEvent::TranslationFinished { .. } | BackendEvent::OcrFailed { .. } => break,
-            BackendEvent::OcrCompleted { text, mode, .. }
-                if mode == OcrMode::SilentCopyToClipboard || text.trim().is_empty() =>
-            {
-                break;
+            BackendEvent::OcrCompleted {
+                text, mode, codes, ..
+            } => {
+                for (idx, code) in codes.iter().enumerate() {
+                    println!(
+                        "[code #{}] [{}] {}",
+                        idx + 1,
+                        code.format.label(),
+                        code.content
+                    );
+                }
+                if mode == OcrMode::SilentCopyToClipboard || text.trim().is_empty() {
+                    break;
+                }
             }
             _ => {}
         }

@@ -436,3 +436,190 @@ pub enum OcrMode {
     /// Silently copy recognized text to clipboard without triggering translation.
     SilentCopyToClipboard,
 }
+
+/// Symbology of a locally decoded QR code or 1D/2D barcode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarcodeFormat {
+    QrCode,
+    MicroQrCode,
+    DataMatrix,
+    Aztec,
+    Pdf417,
+    Ean13,
+    Ean8,
+    UpcA,
+    UpcE,
+    Code128,
+    Code39,
+    Code93,
+    Codabar,
+    Itf,
+    Other(String),
+}
+
+impl BarcodeFormat {
+    /// Compact uppercase badge label for UI display.
+    pub const fn label(&self) -> &str {
+        match self {
+            Self::QrCode => "QR",
+            Self::MicroQrCode => "MICRO QR",
+            Self::DataMatrix => "DATA MATRIX",
+            Self::Aztec => "AZTEC",
+            Self::Pdf417 => "PDF417",
+            Self::Ean13 => "EAN-13",
+            Self::Ean8 => "EAN-8",
+            Self::UpcA => "UPC-A",
+            Self::UpcE => "UPC-E",
+            Self::Code128 => "CODE 128",
+            Self::Code39 => "CODE 39",
+            Self::Code93 => "CODE 93",
+            Self::Codabar => "CODABAR",
+            Self::Itf => "ITF",
+            Self::Other(name) => name.as_str(),
+        }
+    }
+
+    /// Returns `true` for 2D matrix symbologies (QR, Data Matrix, Aztec, PDF417).
+    pub const fn is_2d(&self) -> bool {
+        matches!(
+            self,
+            Self::QrCode | Self::MicroQrCode | Self::DataMatrix | Self::Aztec | Self::Pdf417
+        )
+    }
+}
+
+/// Parsed fields of a standard `WIFI:T:...;S:...;P:...;;` QR code payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiPayload {
+    pub ssid: String,
+    pub password: Option<String>,
+    pub auth_type: Option<String>,
+    pub hidden: bool,
+}
+
+/// A single QR code or barcode decoded from an OCR image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedCode {
+    pub format: BarcodeFormat,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+}
+
+/// Validates that `raw` is a single safe `http://` or `https://` URL and returns its canonical form.
+///
+/// Requires an explicit `://` authority delimiter and valid host while rejecting backslashes,
+/// embedded credentials, whitespace, and control characters.
+pub fn validate_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let has_explicit_scheme = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !has_explicit_scheme {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.host()?;
+    Some(parsed.into())
+}
+
+impl DetectedCode {
+    /// Returns a validated, canonical `http://` or `https://` URL if the payload is a single safe
+    /// web URL.
+    ///
+    /// Rejects non-HTTP(S) schemes (e.g. `file://`, `javascript:`), missing `://` delimiters,
+    /// backslashes, invalid authorities/ports, embedded credentials (`user:pass@host`),
+    /// whitespace, and control characters so callers can safely hand the URL to the OS browser
+    /// launcher.
+    pub fn url(&self) -> Option<String> {
+        validate_http_url(&self.content)
+    }
+
+    /// Parses standard `WIFI:` QR code payloads (e.g. `WIFI:T:WPA;S:MyNet;P:secret;;`).
+    pub fn parse_wifi(&self) -> Option<WifiPayload> {
+        let trimmed = self.content.trim();
+        let prefix = trimmed.get(..5)?;
+        if !prefix.eq_ignore_ascii_case("wifi:") {
+            return None;
+        }
+        let rest = &trimmed[5..];
+
+        let mut ssid: Option<String> = None;
+        let mut password: Option<String> = None;
+        let mut auth_type: Option<String> = None;
+        let mut hidden = false;
+
+        let mut token = String::new();
+        let mut chars = rest.chars();
+        let mut fields = Vec::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some(escaped @ ('\\' | ';' | ',' | ':' | '"')) => token.push(escaped),
+                    Some(other) => {
+                        // Preserve unrecognized escape sequences verbatim so credentials are never silently altered.
+                        token.push('\\');
+                        token.push(other);
+                    }
+                    None => {
+                        token.push('\\');
+                    }
+                }
+            } else if ch == ';' {
+                fields.push(std::mem::take(&mut token));
+            } else {
+                token.push(ch);
+            }
+        }
+        if !token.is_empty() {
+            fields.push(token);
+        }
+
+        for field in fields {
+            if field.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = field.split_once(':') else {
+                continue;
+            };
+            match key {
+                "S" | "s" if ssid.is_none() && !val.is_empty() => {
+                    ssid = Some(val.to_string());
+                }
+                "P" | "p" if password.is_none() && !val.is_empty() => {
+                    password = Some(val.to_string());
+                }
+                "T" | "t" if auth_type.is_none() && !val.is_empty() => {
+                    auth_type = Some(val.to_string());
+                }
+                "H" | "h" => {
+                    hidden = val.eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+
+        Some(WifiPayload {
+            ssid: ssid?,
+            password,
+            auth_type,
+            hidden,
+        })
+    }
+}

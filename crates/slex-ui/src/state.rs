@@ -10,14 +10,12 @@ use slex_core::config::{
     TranslatorConfig, TranslatorKind, default_llm_system_prompt, default_llm_user_prompt,
     default_system_ocr_name, default_vlm_ocr_prompt, default_webdav_remote_path,
 };
-use slex_core::webdav::{
-    WebDavTargetIdentity, parse_and_merge_pulled_toml, syncable_config_hash,
-};
+use slex_core::webdav::{WebDavTargetIdentity, parse_and_merge_pulled_toml, syncable_config_hash};
 use slex_core::{
     AppConfig, AttemptId, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats,
-    ConfigStore, ImageData, Language, LogLevel, OcrMode, OcrOutputView, OperationSlot, ProxyMode,
-    Rect, RequestId, SavedWindowPlacement, ThemePreference, TriggerSource, WebDavConfig,
-    WebDavOpKind,
+    ConfigStore, DetectedCode, ImageData, Language, LogLevel, OcrMode, OcrOutputView,
+    OperationSlot, ProxyMode, Rect, RequestId, SavedWindowPlacement, ThemePreference,
+    TriggerSource, WebDavConfig, WebDavOpKind, validate_http_url,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -103,12 +101,8 @@ pub const SETTINGS_LOG_LEVEL_OPTS: &[&str] = &[
     "Debug（调试）",
     "Trace（详细）",
 ];
-pub const SETTINGS_CACHE_TTL_OPTS: &[&str] = &[
-    "24 小时（1 天）",
-    "7 天（默认）",
-    "30 天",
-    "永不过期",
-];
+pub const SETTINGS_CACHE_TTL_OPTS: &[&str] =
+    &["24 小时（1 天）", "7 天（默认）", "30 天", "永不过期"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveScreen {
@@ -948,6 +942,12 @@ pub enum CaptureLifecycle {
     Selecting(RegionCaptureState),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeCopyAction {
+    Payload,
+    WifiPassword,
+}
+
 #[derive(Clone, Debug)]
 pub struct OcrSession {
     pub request_id: Option<RequestId>,
@@ -964,6 +964,13 @@ pub struct OcrSession {
     pub preview_pan: Live<[f32; 2]>,
     pub preview_dragging: bool,
     pub preview_drag_start_pan: [f32; 2],
+    pub preview_viewport_size: (f32, f32),
+    pub detected_codes: Vec<DetectedCode>,
+    pub hovered_code_idx: Option<usize>,
+    pub selected_code_idx: Option<usize>,
+    pub codes_expanded: bool,
+    pub code_copied_action: Option<(usize, CodeCopyAction)>,
+    pub code_copied_clear_at: Option<f64>,
     pub running: bool,
     pub error: Option<String>,
 }
@@ -985,6 +992,13 @@ impl Default for OcrSession {
             preview_pan: Live::new([0.0, 0.0]),
             preview_dragging: false,
             preview_drag_start_pan: [0.0, 0.0],
+            preview_viewport_size: (0.0, 0.0),
+            detected_codes: Vec::new(),
+            hovered_code_idx: None,
+            selected_code_idx: None,
+            codes_expanded: false,
+            code_copied_action: None,
+            code_copied_clear_at: None,
             running: false,
             error: None,
         }
@@ -1247,8 +1261,7 @@ impl SlexAppState {
             .unwrap_or_else(|| config.language.default_target.clone());
         let general_source_lang = config.language.default_source.clone();
         let general_target_lang = config.language.default_target.clone();
-        let ocr_engines =
-            production_ocr_engines_from_config(&config.ocr.engines, &config.prompts);
+        let ocr_engines = production_ocr_engines_from_config(&config.ocr.engines, &config.prompts);
         let active_ocr_engine_idx = config
             .ocr
             .resolve_default_engine_id()
@@ -1332,18 +1345,22 @@ impl SlexAppState {
         let disable_hotkeys_in_fullscreen = config.hotkeys.disable_in_fullscreen;
 
         let (mini_logical_width, mini_expanded_height_logical) =
-            config.ui.mini_window.map_or(windows::MINI_DEFAULT_SIZE, |saved| {
-                let scale = if saved.scale.is_finite() && saved.scale > 0.0 {
-                    saved.scale
-                } else {
-                    1.0
-                };
-                #[allow(clippy::cast_possible_truncation)]
-                let w = ((f64::from(saved.width) / scale) as f32).max(windows::MINI_MIN_SIZE.0);
-                #[allow(clippy::cast_possible_truncation)]
-                let h = ((f64::from(saved.height) / scale) as f32).max(windows::MINI_MIN_SIZE.1);
-                (w, h)
-            });
+            config
+                .ui
+                .mini_window
+                .map_or(windows::MINI_DEFAULT_SIZE, |saved| {
+                    let scale = if saved.scale.is_finite() && saved.scale > 0.0 {
+                        saved.scale
+                    } else {
+                        1.0
+                    };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let w = ((f64::from(saved.width) / scale) as f32).max(windows::MINI_MIN_SIZE.0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let h =
+                        ((f64::from(saved.height) / scale) as f32).max(windows::MINI_MIN_SIZE.1);
+                    (w, h)
+                });
 
         let mut st = Self {
             screen: ActiveScreen::TranslatorMini,
@@ -1695,7 +1712,10 @@ impl SlexAppState {
     fn apply_autostart_toggle_result(
         &mut self,
         target: bool,
-        res: Result<slex_platform::PlatformResult<bool>, (slex_platform::PlatformError, Option<bool>)>,
+        res: Result<
+            slex_platform::PlatformResult<bool>,
+            (slex_platform::PlatformError, Option<bool>),
+        >,
     ) {
         match res {
             Ok(Ok(actual)) if actual == target => {
@@ -1798,12 +1818,13 @@ impl SlexAppState {
         let spawn_res = std::thread::Builder::new()
             .name("slex-autostart-toggle".into())
             .spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    match autostart.set_enabled(target) {
-                        Ok(()) => Ok(autostart.is_enabled()),
-                        Err(e) => Err((e, autostart.is_enabled().ok())),
-                    }
-                }));
+                let res =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match autostart.set_enabled(target) {
+                            Ok(()) => Ok(autostart.is_enabled()),
+                            Err(e) => Err((e, autostart.is_enabled().ok())),
+                        }
+                    }));
                 app_handle.update(move |st, _| {
                     st.autostart_in_flight = false;
                     match res {
@@ -1852,7 +1873,8 @@ impl SlexAppState {
         if self.is_demo_scene {
             return;
         }
-        let opening_external = matches!(self.update_status, UpdateUiStatus::DownloadRequired { .. });
+        let opening_external =
+            matches!(self.update_status, UpdateUiStatus::DownloadRequired { .. });
         self.updater_opening_external = opening_external;
         if let Some(service) = self.updater.as_mut() {
             if let Some(old) = self.updater_ticket.take() {
@@ -2160,7 +2182,11 @@ impl SlexAppState {
             if changed {
                 let id_owned = id.to_string();
                 self.persist_quick_preference_update(|cfg| {
-                    if cfg.translators.iter().any(|t| t.enabled && t.id == id_owned) {
+                    if cfg
+                        .translators
+                        .iter()
+                        .any(|t| t.enabled && t.id == id_owned)
+                    {
                         cfg.ui.active_translator_id = Some(id_owned);
                     }
                 });
@@ -2244,7 +2270,12 @@ impl SlexAppState {
 
         if let Some(engine_id) = self.ocr_engines.get(idx).map(|e| e.id.clone()) {
             self.persist_quick_preference_update(|cfg| {
-                if cfg.ocr.engines.iter().any(|e| e.enabled && e.id == engine_id) {
+                if cfg
+                    .ocr
+                    .engines
+                    .iter()
+                    .any(|e| e.enabled && e.id == engine_id)
+                {
                     cfg.ocr.default_engine_id = Some(engine_id);
                 }
             });
@@ -2662,6 +2693,28 @@ impl SlexAppState {
         Some(p.translation.clone())
     }
 
+    pub fn has_active_ocr_recognized_text(&self) -> bool {
+        self.active_ocr_engine()
+            .is_some_and(|e| !e.recognized_text.trim().is_empty())
+    }
+
+    pub fn is_pure_code_ocr_result(&self) -> bool {
+        !self.ocr_session.detected_codes.is_empty()
+            && !self.has_active_ocr_recognized_text()
+            && !self.ocr_session.running
+            && self.current_ocr_display_error().is_none()
+    }
+
+    fn write_ocr_clipboard_text(&self, text: &str) -> Result<(), String> {
+        if text.contains('\0') {
+            return Err("内容包含空字符 (NUL)，无法完整写入剪贴板".into());
+        }
+        self.platform
+            .clipboard
+            .write_text(text)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn trigger_copy_ocr(&mut self) {
         if self.current_ocr_display_error().is_some()
             || (self.ocr_session.running && self.ocr_mode == OcrOutputMode::Translated)
@@ -2670,13 +2723,35 @@ impl SlexAppState {
             self.ocr_notice = Some("当前没有可复制的 OCR 结果".into());
             return;
         }
-        let text = self.current_ocr_display_text().to_string();
+        let text = {
+            let display = self.current_ocr_display_text();
+            if display.trim().is_empty() {
+                if self.is_pure_code_ocr_result() {
+                    if let Some(sel) = self.ocr_session.selected_code_idx
+                        && let Some(code) = self.ocr_session.detected_codes.get(sel)
+                    {
+                        code.content.clone()
+                    } else {
+                        self.ocr_session
+                            .detected_codes
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                display.to_string()
+            }
+        };
         if text.trim().is_empty() {
             self.ocr_copied_feedback = false;
             self.ocr_notice = Some("当前没有可复制的 OCR 结果".into());
             return;
         }
-        match self.platform.clipboard.write_text(&text) {
+        match self.write_ocr_clipboard_text(&text) {
             Ok(()) => {
                 self.ocr_copied_feedback = true;
                 self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
@@ -2688,6 +2763,79 @@ impl SlexAppState {
                 self.ocr_notice = Some(format!("复制到剪贴板失败：{e}"));
             }
         }
+    }
+
+    pub fn set_hovered_code(&mut self, idx: usize, hovered: bool) {
+        if hovered {
+            if idx < self.ocr_session.detected_codes.len() {
+                self.ocr_session.hovered_code_idx = Some(idx);
+            }
+        } else if self.ocr_session.hovered_code_idx == Some(idx) {
+            self.ocr_session.hovered_code_idx = None;
+        }
+    }
+
+    pub fn select_and_copy_code(&mut self, idx: usize) {
+        if idx >= self.ocr_session.detected_codes.len() {
+            return;
+        }
+        if idx >= 2 {
+            self.ocr_session.codes_expanded = true;
+        }
+        self.ocr_session.selected_code_idx = Some(idx);
+        self.copy_detected_code(idx);
+    }
+
+    pub fn copy_detected_code(&mut self, idx: usize) {
+        let Some(content) = self
+            .ocr_session
+            .detected_codes
+            .get(idx)
+            .map(|c| c.content.clone())
+        else {
+            return;
+        };
+        self.copy_detected_code_action(idx, CodeCopyAction::Payload, &content);
+    }
+
+    pub fn copy_detected_code_action(&mut self, idx: usize, action: CodeCopyAction, content: &str) {
+        if idx >= self.ocr_session.detected_codes.len() || content.is_empty() {
+            return;
+        }
+        self.ocr_session.selected_code_idx = Some(idx);
+        match self.write_ocr_clipboard_text(content) {
+            Ok(()) => {
+                self.ocr_session.code_copied_action = Some((idx, action));
+                self.ocr_session.code_copied_clear_at = Some(self.clock_now + 1.4);
+                self.ocr_notice = None;
+            }
+            Err(e) => {
+                self.ocr_session.code_copied_action = None;
+                self.ocr_session.code_copied_clear_at = None;
+                self.ocr_notice = Some(format!("复制到剪贴板失败：{e}"));
+            }
+        }
+    }
+
+    pub fn open_detected_code_url(&mut self, idx: usize) {
+        let Some(url) = self
+            .ocr_session
+            .detected_codes
+            .get(idx)
+            .and_then(DetectedCode::url)
+        else {
+            return;
+        };
+        self.ocr_session.selected_code_idx = Some(idx);
+        if let Err(e) = open_external_url(&url) {
+            self.ocr_notice = Some(format!("打开链接失败：{e}"));
+        } else {
+            self.ocr_notice = None;
+        }
+    }
+
+    pub const fn toggle_codes_expanded(&mut self) {
+        self.ocr_session.codes_expanded = !self.ocr_session.codes_expanded;
     }
 
     #[must_use]
@@ -3182,10 +3330,8 @@ impl SlexAppState {
             if self.active_webdav_request.is_some() {
                 self.clear_active_webdav_op();
                 if self.backend.is_some() {
-                    let _ = self.send_backend_cmd_to(
-                        BackendCommand::CancelWebDav,
-                        NoticeTarget::Settings,
-                    );
+                    let _ = self
+                        .send_backend_cmd_to(BackendCommand::CancelWebDav, NoticeTarget::Settings);
                 }
             }
             self.webdav_status_text = None;
@@ -3638,9 +3784,7 @@ impl SlexAppState {
             return false;
         };
         match self.ocr_mode {
-            OcrOutputMode::Original => {
-                !eng.recognized_text.is_empty() && eng.ocr_from_cache
-            }
+            OcrOutputMode::Original => !eng.recognized_text.is_empty() && eng.ocr_from_cache,
             OcrOutputMode::Translated => {
                 if let Some(pid) = self.active_ocr_translation_provider_id()
                     && let Some(tr) = eng.translations.iter().find(|t| t.provider_id == pid)
@@ -3675,12 +3819,7 @@ impl SlexAppState {
 
     /// Re-runs OCR on the current screenshot using the currently selected OCR engine,
     /// preserving the preview viewport transform and cached results of other engines.
-    fn rerun_ocr_for_active_engine(
-        &mut self,
-        image: ImageData,
-        mode: OcrMode,
-        bypass_cache: bool,
-    ) {
+    fn rerun_ocr_for_active_engine(&mut self, image: ImageData, mode: OcrMode, bypass_cache: bool) {
         self.rerun_ocr_for_active_engine_inner(image, mode, bypass_cache, true);
     }
 
@@ -3691,12 +3830,18 @@ impl SlexAppState {
         bypass_cache: bool,
         clear_notice: bool,
     ) {
-        let Some((target_engine_id, target_engine_fp, default_lang_hint)) = self
-            .active_ocr_engine()
-            .map(|e| (e.id.clone(), e.config_fingerprint.clone(), e.default_language_hint.clone()))
+        let Some((target_engine_id, target_engine_fp, default_lang_hint)) =
+            self.active_ocr_engine().map(|e| {
+                (
+                    e.id.clone(),
+                    e.config_fingerprint.clone(),
+                    e.default_language_hint.clone(),
+                )
+            })
         else {
             self.ocr_session.running = false;
-            self.ocr_session.error = Some("未启用任何 OCR 引擎，请先在「设置 → OCR 引擎」中启用".into());
+            self.ocr_session.error =
+                Some("未启用任何 OCR 引擎，请先在「设置 → OCR 引擎」中启用".into());
             self.ocr_notice = self.ocr_session.error.clone();
             return;
         };
@@ -3774,6 +3919,9 @@ impl SlexAppState {
                 .and_then(|e| e.default_language_hint.clone())
         });
 
+        let prev_viewport_size = self.ocr_session.preview_viewport_size;
+        self.ocr_copied_feedback = false;
+        self.ocr_copied_clear_at = None;
         self.ocr_session = OcrSession {
             image_seq: next_image_seq,
             target_engine_id: target_engine_id.clone(),
@@ -3783,6 +3931,7 @@ impl SlexAppState {
             last_image: Some(image.clone()),
             preview_pixels: Some(preview_pixels),
             preview_scale: preview_scale.max(1.0),
+            preview_viewport_size: prev_viewport_size,
             running: true,
             ..OcrSession::default()
         };
@@ -4030,31 +4179,36 @@ impl SlexAppState {
                 item.ocr_from_cache = old.ocr_from_cache;
                 item.ocr_latency_ms = old.ocr_latency_ms;
                 item.recognized_for_image_seq = old.recognized_for_image_seq;
-                item.recognized_lang_hint.clone_from(&old.recognized_lang_hint);
+                item.recognized_lang_hint
+                    .clone_from(&old.recognized_lang_hint);
                 item.error.clone_from(&old.error);
             }
         }
         let running_target_invalidated = self.ocr_session.running
-            && self.ocr_session.target_engine_id.as_deref().is_some_and(|tid| {
-                let Some(updated) = merged_ocr.iter().find(|e| e.id == tid) else {
-                    return true;
-                };
-                if self
-                    .ocr_session
-                    .target_engine_fingerprint
-                    .as_deref()
-                    .is_some_and(|fp| fp != updated.config_fingerprint)
-                {
-                    return true;
-                }
-                let new_effective_lang = if from_webdav_pull {
-                    candidate.ocr.preferred_language.clone()
-                } else {
-                    self.current_ocr_language_hint()
-                }
-                .or_else(|| updated.default_language_hint.clone());
-                new_effective_lang != self.ocr_session.target_lang_hint
-            });
+            && self
+                .ocr_session
+                .target_engine_id
+                .as_deref()
+                .is_some_and(|tid| {
+                    let Some(updated) = merged_ocr.iter().find(|e| e.id == tid) else {
+                        return true;
+                    };
+                    if self
+                        .ocr_session
+                        .target_engine_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp != updated.config_fingerprint)
+                    {
+                        return true;
+                    }
+                    let new_effective_lang = if from_webdav_pull {
+                        candidate.ocr.preferred_language.clone()
+                    } else {
+                        self.current_ocr_language_hint()
+                    }
+                    .or_else(|| updated.default_language_hint.clone());
+                    new_effective_lang != self.ocr_session.target_lang_hint
+                });
         if running_target_invalidated {
             self.cancel_pending_ocr();
             let _ = self.send_backend_cmd_to(BackendCommand::CancelOcr, NoticeTarget::Ocr);
@@ -4073,7 +4227,8 @@ impl SlexAppState {
                 .unwrap_or(0);
         }
 
-        let hotkeys_changed = candidate.hotkeys.translate_input != self.config.hotkeys.translate_input
+        let hotkeys_changed = candidate.hotkeys.translate_input
+            != self.config.hotkeys.translate_input
             || candidate.hotkeys.translate_selection != self.config.hotkeys.translate_selection
             || candidate.hotkeys.ocr_translate != self.config.hotkeys.ocr_translate
             || candidate.hotkeys.ocr_silent_copy != self.config.hotkeys.ocr_silent_copy;
@@ -4174,7 +4329,10 @@ impl SlexAppState {
             return;
         }
         if self.quick_pref_disk_dirty
-            && matches!(self.pending_config_op, Some(PendingConfigOp::Rollback { .. }))
+            && matches!(
+                self.pending_config_op,
+                Some(PendingConfigOp::Rollback { .. })
+            )
             && self.config.validate().is_ok()
             && ConfigStore::save_atomic(&self.config_path, &self.config).is_ok()
         {
@@ -4705,8 +4863,7 @@ impl SlexAppState {
             self.settings_notice = Some("配置正在应用中，请稍后再删除 Prompt 预设".into());
             return;
         }
-        self.draft_translation_prompts
-            .retain(|p| p.id != preset_id);
+        self.draft_translation_prompts.retain(|p| p.id != preset_id);
         for d in &mut self.draft_translators {
             if let TranslatorDraftKind::OpenAi {
                 active_prompt_id, ..
@@ -4836,11 +4993,7 @@ impl SlexAppState {
         &mut self.scratch_edit
     }
 
-    pub fn set_translator_draft_prompt(
-        &mut self,
-        provider_id: &str,
-        prompt_id: Option<String>,
-    ) {
+    pub fn set_translator_draft_prompt(&mut self, provider_id: &str, prompt_id: Option<String>) {
         self.settings_dropdown = None;
         if self.is_demo_scene {
             if let Some(d) = self
@@ -4860,9 +5013,11 @@ impl SlexAppState {
         }
         // If this source is a newly-added draft not yet committed to `self.config`,
         // keep the prompt selection in the draft so normal Settings auto-save commits them together (M1).
-        let committed_exists = self.config.translators.iter().any(|t| {
-            t.id == provider_id && matches!(t.kind, TranslatorKind::OpenAi { .. })
-        });
+        let committed_exists = self
+            .config
+            .translators
+            .iter()
+            .any(|t| t.id == provider_id && matches!(t.kind, TranslatorKind::OpenAi { .. }));
         if !committed_exists {
             if let Some(d) = self
                 .draft_translators
@@ -4903,9 +5058,12 @@ impl SlexAppState {
             }
             return;
         }
-        let committed_exists = self.config.ocr.engines.iter().any(|e| {
-            e.id == engine_id && matches!(e.kind, OcrBackendConfig::VlmOpenAi { .. })
-        });
+        let committed_exists = self
+            .config
+            .ocr
+            .engines
+            .iter()
+            .any(|e| e.id == engine_id && matches!(e.kind, OcrBackendConfig::VlmOpenAi { .. }));
         if !committed_exists {
             if let Some(d) = self
                 .draft_ocr_engines
@@ -4932,11 +5090,7 @@ impl SlexAppState {
     /// Commits ONLY that provider's `active_prompt_id` transactionally (without implicitly saving
     /// unrelated Settings drafts), coalesces same-source rapid A->B->C switches while preserving
     /// cross-source switches, and refreshes ONLY that provider after the config transaction succeeds.
-    pub fn select_translator_prompt_quick(
-        &mut self,
-        provider_id: &str,
-        prompt_id: Option<&str>,
-    ) {
+    pub fn select_translator_prompt_quick(&mut self, provider_id: &str, prompt_id: Option<&str>) {
         self.mini_prompt_dropdown_provider_id = None;
         let prompt_owned = prompt_id.map(str::to_string);
         if self.is_demo_scene {
@@ -4957,11 +5111,7 @@ impl SlexAppState {
     /// Commits ONLY that engine's `active_prompt_id` transactionally (without implicitly saving
     /// unrelated Settings drafts), coalesces same-source rapid A->B->C switches while preserving
     /// cross-source switches, and re-runs OCR ONLY for that engine after the config transaction succeeds.
-    pub fn select_ocr_engine_prompt_quick(
-        &mut self,
-        engine_id: &str,
-        prompt_id: Option<&str>,
-    ) {
+    pub fn select_ocr_engine_prompt_quick(&mut self, engine_id: &str, prompt_id: Option<&str>) {
         self.ocr_prompt_dropdown_engine_id = None;
         let prompt_owned = prompt_id.map(str::to_string);
         if self.is_demo_scene {
@@ -5061,7 +5211,11 @@ impl SlexAppState {
     }
 
     fn dispatch_deferred_prompt_refresh_if_no_queued(&mut self, target: &PromptChangeTarget) {
-        if self.queued_prompt_changes.iter().any(|q| &q.target == target) {
+        if self
+            .queued_prompt_changes
+            .iter()
+            .any(|q| &q.target == target)
+        {
             return;
         }
         if let Some(pos) = self
@@ -5428,8 +5582,12 @@ impl SlexAppState {
                         if !preserve_existing_notice {
                             self.clear_prompt_notice_if_owned(NoticeTarget::Mini, target);
                         }
-                        let saved_notice = preserve_existing_notice
-                            .then(|| (self.mini_notice.clone(), self.mini_prompt_notice_source.clone()));
+                        let saved_notice = preserve_existing_notice.then(|| {
+                            (
+                                self.mini_notice.clone(),
+                                self.mini_prompt_notice_source.clone(),
+                            )
+                        });
                         if !self.send_backend_cmd_to(
                             BackendCommand::RetryProvider {
                                 request_id,
@@ -5461,16 +5619,18 @@ impl SlexAppState {
             }
             PromptChangeTarget::OcrEngine(engine_id) => {
                 if self.ocr_session.image_seq == captured_image_seq
-                    && self
-                        .active_ocr_engine()
-                        .is_some_and(|e| e.id == *engine_id)
+                    && self.active_ocr_engine().is_some_and(|e| e.id == *engine_id)
                     && let Some(img) = self.ocr_session.last_image.clone()
                 {
                     if !preserve_existing_notice {
                         self.clear_prompt_notice_if_owned(NoticeTarget::Ocr, target);
                     }
-                    let saved_notice = preserve_existing_notice
-                        .then(|| (self.ocr_notice.clone(), self.ocr_prompt_notice_source.clone()));
+                    let saved_notice = preserve_existing_notice.then(|| {
+                        (
+                            self.ocr_notice.clone(),
+                            self.ocr_prompt_notice_source.clone(),
+                        )
+                    });
                     let mode = if self.ocr_auto_translate {
                         OcrMode::TranslateAndShow
                     } else {
@@ -5953,9 +6113,7 @@ impl SlexAppState {
                             if item
                                 .min_expected_attempt_id
                                 .is_some_and(|min_id| attempt_id < min_id)
-                                || item
-                                    .active_attempt_id
-                                    .is_some_and(|cur| attempt_id != cur)
+                                || item.active_attempt_id.is_some_and(|cur| attempt_id != cur)
                             {
                                 return false;
                             }
@@ -6029,9 +6187,7 @@ impl SlexAppState {
                             if item
                                 .min_expected_attempt_id
                                 .is_some_and(|min_id| attempt_id < min_id)
-                                || item
-                                    .active_attempt_id
-                                    .is_some_and(|cur| attempt_id != cur)
+                                || item.active_attempt_id.is_some_and(|cur| attempt_id != cur)
                             {
                                 return false;
                             }
@@ -6116,9 +6272,7 @@ impl SlexAppState {
                         if item
                             .min_expected_attempt_id
                             .is_some_and(|min_id| attempt_id < min_id)
-                            || item
-                                .active_attempt_id
-                                .is_some_and(|cur| attempt_id != cur)
+                            || item.active_attempt_id.is_some_and(|cur| attempt_id != cur)
                         {
                             return false;
                         }
@@ -6196,6 +6350,7 @@ impl SlexAppState {
                 client_seq,
                 engine_id,
                 text,
+                codes,
                 latency_ms,
                 mode,
                 from_cache,
@@ -6210,6 +6365,16 @@ impl SlexAppState {
                 }
                 self.ocr_session.request_id = Some(request_id);
                 self.ocr_session.error = None;
+                // Preserve previously detected codes for the same screenshot if a repeat scan returns empty.
+                let should_update_codes =
+                    !codes.is_empty() || self.ocr_session.detected_codes.is_empty();
+                if should_update_codes && self.ocr_session.detected_codes != codes {
+                    self.ocr_session.detected_codes = codes;
+                    self.ocr_session.hovered_code_idx = None;
+                    self.ocr_session.selected_code_idx = None;
+                    self.ocr_session.code_copied_action = None;
+                    self.ocr_session.code_copied_clear_at = None;
+                }
                 let resolved_id = if engine_id.is_empty() {
                     self.ocr_session.target_engine_id.clone()
                 } else {
@@ -6234,7 +6399,31 @@ impl SlexAppState {
                 }
                 if text.trim().is_empty() {
                     self.ocr_session.running = false;
-                    self.ocr_notice = Some("未在选区中识别到文字".into());
+                    if self.ocr_session.detected_codes.is_empty() {
+                        self.ocr_notice = Some("未在选区中识别到文字".into());
+                        return true;
+                    }
+                    self.ocr_notice = None;
+                    if mode == OcrMode::SilentCopyToClipboard {
+                        let joined = self
+                            .ocr_session
+                            .detected_codes
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        match self.write_ocr_clipboard_text(&joined) {
+                            Ok(()) => {
+                                self.ocr_copied_feedback = true;
+                                self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
+                            }
+                            Err(e) => {
+                                self.ocr_copied_feedback = false;
+                                self.ocr_copied_clear_at = None;
+                                self.ocr_notice = Some(format!("静默复制识别码失败：{e}"));
+                            }
+                        }
+                    }
                     return true;
                 }
                 match mode {
@@ -6264,6 +6453,8 @@ impl SlexAppState {
                 request_id,
                 client_seq,
                 engine_id,
+                codes,
+                mode,
                 error,
             } => {
                 if !self.ocr_session.running
@@ -6275,6 +6466,36 @@ impl SlexAppState {
                 }
                 self.ocr_session.running = false;
                 self.ocr_session.error = Some(error.clone());
+                if !codes.is_empty() && self.ocr_session.detected_codes != codes {
+                    self.ocr_session.detected_codes = codes;
+                    self.ocr_session.hovered_code_idx = None;
+                    self.ocr_session.selected_code_idx = None;
+                    self.ocr_session.code_copied_action = None;
+                    self.ocr_session.code_copied_clear_at = None;
+                }
+                let mut clip_failure: Option<String> = None;
+                if mode == OcrMode::SilentCopyToClipboard
+                    && !self.ocr_session.detected_codes.is_empty()
+                {
+                    let joined = self
+                        .ocr_session
+                        .detected_codes
+                        .iter()
+                        .map(|c| c.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match self.write_ocr_clipboard_text(&joined) {
+                        Ok(()) => {
+                            self.ocr_copied_feedback = true;
+                            self.ocr_copied_clear_at = Some(self.clock_now + 1.4);
+                        }
+                        Err(clip_err) => {
+                            self.ocr_copied_feedback = false;
+                            self.ocr_copied_clear_at = None;
+                            clip_failure = Some(clip_err);
+                        }
+                    }
+                }
                 let resolved_id = if engine_id.is_empty() {
                     self.ocr_session.target_engine_id.clone()
                 } else {
@@ -6285,7 +6506,10 @@ impl SlexAppState {
                 {
                     eng.error = Some(error.clone());
                 }
-                self.ocr_notice = Some(format!("OCR 识别失败：{error}"));
+                self.ocr_notice = Some(clip_failure.map_or_else(
+                    || format!("OCR 识别失败：{error}"),
+                    |clip_err| format!("OCR 识别失败：{error}；静默复制识别码失败：{clip_err}"),
+                ));
                 true
             }
             BackendEvent::ConfigUpdated { tx_id } => {
@@ -6491,7 +6715,8 @@ impl SlexAppState {
                                 self.clear_active_webdav_op();
                                 if target_still_matches {
                                     self.webdav_status_is_error = true;
-                                    self.webdav_status_text = Some("拉取冲突且后端回滚发送失败".into());
+                                    self.webdav_status_text =
+                                        Some("拉取冲突且后端回滚发送失败".into());
                                 }
                             }
                             return true;
@@ -7033,6 +7258,14 @@ impl SlexAppState {
             &mut self.ocr_copied_clear_at,
             now,
         );
+        if let Some(until) = self.ocr_session.code_copied_clear_at
+            && now >= until
+        {
+            self.ocr_session.code_copied_clear_at = None;
+            if self.ocr_session.code_copied_action.take().is_some() {
+                dirty = true;
+            }
+        }
         dirty |= self.math_client.changed();
         dirty |= self.poll_updater(tx.as_deref_mut());
         if let Some(until) = self.saved_clear_at
@@ -7143,9 +7376,10 @@ impl SlexAppState {
             }
             if !self.webdav_auto_upload && self.last_observed_webdav_auto_upload {
                 self.pending_auto_upload_config = None;
-                let active_is_auto_upload = self.active_webdav_request.as_ref().is_some_and(|r| {
-                    r.kind == WebDavBusyKind::Uploading && r.is_auto
-                });
+                let active_is_auto_upload = self
+                    .active_webdav_request
+                    .as_ref()
+                    .is_some_and(|r| r.kind == WebDavBusyKind::Uploading && r.is_auto);
                 if active_is_auto_upload {
                     // Clear UI busy state so cancelling a queued backend auto-upload never strands the UI (P1-1).
                     self.clear_active_webdav_op();
@@ -7172,10 +7406,7 @@ impl SlexAppState {
                     self.pending_config_op,
                     Some(PendingConfigOp::Rollback { .. })
                 );
-                if candidate == self.config
-                    && !self.config_rollback_failed
-                    && !rollback_in_flight
-                {
+                if candidate == self.config && !self.config_rollback_failed && !rollback_in_flight {
                     self.auto_save_due_at = None;
                     self.auto_save_pending_after_apply = false;
                     if self.config_save_state == ConfigSaveState::Failed
@@ -7311,9 +7542,11 @@ fn providers_from_config(
         .iter()
         .map(|t| {
             let (group, meta, active_prompt_id) = match &t.kind {
-                TranslatorKind::Google { .. } => {
-                    (SourceGroup::Engine, "传统引擎 · 内置免密钥通道".into(), None)
-                }
+                TranslatorKind::Google { .. } => (
+                    SourceGroup::Engine,
+                    "传统引擎 · 内置免密钥通道".into(),
+                    None,
+                ),
                 TranslatorKind::DeepL {
                     api_key, is_deeplx, ..
                 } => {
@@ -7846,4 +8079,60 @@ fn format_bytes(bytes: u64) -> String {
         let frac = ((bytes % MIB) * 10) / MIB;
         format!("{mb}.{frac} MB")
     }
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    let Some(valid_url) = validate_http_url(url) else {
+        return Err("仅支持打开合法的 http:// 或 https:// 链接".into());
+    };
+
+    #[cfg(target_os = "macos")]
+    let launcher = "open";
+    #[cfg(target_os = "windows")]
+    let launcher = "explorer.exe";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let launcher = "xdg-open";
+
+    let child = std::process::Command::new(launcher)
+        .arg(&valid_url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    // Reap the launcher child asynchronously so Unix platforms never accumulate zombie processes.
+    // Keep recoverable ownership via Arc<Mutex<Option<Child>>> so if spawning the reaper thread
+    // fails we can still reap the child inline instead of leaking a zombie.
+    // Never log the full URL in diagnostics because QR URLs may carry auth tokens or secrets.
+    let child_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_slot = std::sync::Arc::clone(&child_slot);
+    if let Err(err) = std::thread::Builder::new()
+        .name("slex-url-reaper".into())
+        .spawn(move || {
+            let child = thread_slot
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(mut c) = child {
+                match c.wait() {
+                    Ok(status) if !status.success() => {
+                        tracing::warn!(launcher, %status, "external URL launcher exited with error");
+                    }
+                    Err(e) => {
+                        tracing::warn!(launcher, error = %e, "failed waiting for external URL launcher");
+                    }
+                    Ok(_) => {}
+                }
+            }
+        })
+    {
+        tracing::warn!(launcher, error = %err, "failed to spawn URL launcher reaper thread; reaping inline");
+        if let Some(mut c) = child_slot.lock().ok().and_then(|mut guard| guard.take()) {
+            let _ = c.wait();
+        }
+        return Err(format!("无法回收浏览器启动进程：{err}"));
+    }
+
+    Ok(())
 }

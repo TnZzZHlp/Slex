@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::CacheStats;
 use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
 use crate::text::TextCleanOptions;
-use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
+use crate::types::{AttemptId, DetectedCode, ImageData, Language, OcrMode, Rect, RequestId};
 
 /// Which independent execution slot an operation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,10 +88,7 @@ pub enum BackendCommand {
     /// On failure, the existing configuration remains active and `ConfigUpdateFailed` is emitted.
     UpdateConfig(Box<AppConfig>),
     /// Transactionally validate and hot-reload backend configuration with a caller-assigned `tx_id`.
-    UpdateConfigWithTx {
-        tx_id: u64,
-        config: Box<AppConfig>,
-    },
+    UpdateConfigWithTx { tx_id: u64, config: Box<AppConfig> },
     /// Test connectivity and credentials against the configured `WebDAV` server.
     WebDavTestConnection {
         request_id: u64,
@@ -189,6 +186,8 @@ pub enum BackendEvent {
         #[serde(default)]
         engine_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<DetectedCode>,
         latency_ms: u64,
         mode: OcrMode,
         #[serde(default)]
@@ -200,6 +199,10 @@ pub enum BackendEvent {
         client_seq: u64,
         #[serde(default)]
         engine_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<DetectedCode>,
+        #[serde(default)]
+        mode: OcrMode,
         error: String,
     },
     ConfigUpdated {

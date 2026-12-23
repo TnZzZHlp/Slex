@@ -21,6 +21,7 @@ pub use config::{
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
 pub use ocr::OcrEngine;
+pub use ocr::barcode::{detect_codes, detect_codes_cancellable};
 pub use protocol::{
     BackendCommand, BackendEvent, CacheOpKind, OperationSlot, ProviderDescriptor, TriggerSource,
     WebDavOpKind,
@@ -28,4 +29,7 @@ pub use protocol::{
 pub use runtime::BackendHandle;
 pub use text::{TextCleanOptions, clean_text};
 pub use translator::{TranslateRequest, Translator};
-pub use types::{AttemptId, ImageData, Language, OcrBlock, OcrMode, OcrResult, Rect, RequestId};
+pub use types::{
+    AttemptId, BarcodeFormat, DetectedCode, ImageData, Language, OcrBlock, OcrMode, OcrResult,
+    Rect, RequestId, WifiPayload, validate_http_url,
+};

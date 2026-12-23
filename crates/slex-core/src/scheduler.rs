@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -13,11 +13,11 @@ use crate::cache::{
 use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
 use crate::error::CoreResult;
 use crate::http::build_http_client;
-use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine};
+use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine, detect_codes_cancellable};
 use crate::protocol::{BackendEvent, CacheOpKind, OperationSlot, TriggerSource, WebDavOpKind};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
-use crate::types::{AttemptId, ImageData, Language, OcrMode, Rect, RequestId};
+use crate::types::{AttemptId, DetectedCode, ImageData, Language, OcrMode, Rect, RequestId};
 use crate::webdav;
 
 /// Maximum queued streaming `ProviderDelta` events before shedding load.
@@ -198,6 +198,7 @@ pub(crate) enum InternalEvent {
     OcrCompleted {
         operation_id: RequestId,
         text: String,
+        codes: Vec<DetectedCode>,
         latency_ms: u64,
         from_cache: bool,
         cache_generation: u64,
@@ -206,6 +207,7 @@ pub(crate) enum InternalEvent {
     },
     OcrFailed {
         operation_id: RequestId,
+        codes: Vec<DetectedCode>,
         error: String,
     },
     ProviderStarted {
@@ -356,6 +358,8 @@ struct ActiveOperation {
     phase: OperationPhase,
 }
 
+type LastBarcodeScanCache = Arc<Mutex<Option<([u8; 32], Vec<DetectedCode>)>>>;
+
 /// Single-commit-point Scheduler Actor managing operation lifecycles, provider attempts,
 /// OCR-to-translation chaining, and transactional configuration hot-reload.
 pub struct Scheduler {
@@ -374,6 +378,8 @@ pub struct Scheduler {
     next_id: u64,
     active_translation: Option<ActiveOperation>,
     active_ocr_op: Option<ActiveOperation>,
+    barcode_semaphore: Arc<Semaphore>,
+    last_barcode_scan: LastBarcodeScanCache,
 
     internal_tx: mpsc::Sender<InternalEvent>,
     event_queue: Arc<EventQueue>,
@@ -391,9 +397,10 @@ impl Scheduler {
     ) -> CoreResult<Self> {
         let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.as_ref())?;
         let cache_writer_tx = match &cache {
-            CacheBackend::Ready(store) => {
-                Some(spawn_cache_write_worker(Arc::clone(store), internal_tx.clone()))
-            }
+            CacheBackend::Ready(store) => Some(spawn_cache_write_worker(
+                Arc::clone(store),
+                internal_tx.clone(),
+            )),
             CacheBackend::Unconfigured | CacheBackend::InitFailed(_) => None,
         };
         Ok(Self {
@@ -411,6 +418,8 @@ impl Scheduler {
             next_id: 1,
             active_translation: None,
             active_ocr_op: None,
+            barcode_semaphore: Arc::new(Semaphore::new(2)),
+            last_barcode_scan: Arc::new(Mutex::new(None)),
             internal_tx,
             event_queue,
             wake,
@@ -738,6 +747,7 @@ impl Scheduler {
                 }
                 let invalidated_ocr = self.active_ocr_op.as_ref().and_then(|op| {
                     let OperationPhase::Recognizing {
+                        mode,
                         engine_id,
                         engine_fingerprint,
                         effective_lang_hint,
@@ -755,17 +765,19 @@ impl Scheduler {
                                 || (!*had_lang_override
                                     && updated.built.default_language_hint != *effective_lang_hint)
                         });
-                    invalidated.then(|| (op.id, op.client_seq, engine_id.clone()))
+                    invalidated.then(|| (op.id, op.client_seq, engine_id.clone(), *mode))
                 });
                 self.config = new_config;
                 self.translators = translators;
                 self.ocr_engines = ocr_engines;
-                if let Some((request_id, client_seq, engine_id)) = invalidated_ocr {
+                if let Some((request_id, client_seq, engine_id, mode)) = invalidated_ocr {
                     self.cancel_ocr();
                     self.commit(BackendEvent::OcrFailed {
                         request_id,
                         client_seq,
                         engine_id,
+                        codes: Vec::new(),
+                        mode,
                         error: "OCR 引擎配置已变更，当前识别已取消".into(),
                     });
                 }
@@ -1125,6 +1137,8 @@ impl Scheduler {
                 request_id: op_id,
                 client_seq,
                 engine_id: fallback_id,
+                codes: Vec::new(),
+                mode,
                 error,
             });
             return op_id;
@@ -1173,6 +1187,8 @@ impl Scheduler {
         });
 
         let internal_tx = self.internal_tx.clone();
+        let barcode_semaphore = Arc::clone(&self.barcode_semaphore);
+        let last_barcode_scan = Arc::clone(&self.last_barcode_scan);
         tokio::spawn(async move {
             let mut guard = OcrPanicGuard::new(op_id, internal_tx.clone(), cancel.clone());
             let start = Instant::now();
@@ -1187,6 +1203,7 @@ impl Scheduler {
                             let _ = internal_tx
                                 .send(InternalEvent::OcrFailed {
                                     operation_id: op_id,
+                                    codes: Vec::new(),
                                     error: e.to_string(),
                                 })
                                 .await;
@@ -1197,6 +1214,7 @@ impl Scheduler {
                             let _ = internal_tx
                                 .send(InternalEvent::OcrFailed {
                                     operation_id: op_id,
+                                    codes: Vec::new(),
                                     error: format!("image crop task failed: {e}"),
                                 })
                                 .await;
@@ -1211,6 +1229,14 @@ impl Scheduler {
                 guard.disarm();
                 return;
             }
+
+            // Spawn bounded, cancellable local QR/barcode scanning in parallel with cache lookup and OCR.
+            let barcode_task = spawn_bounded_barcode_scan(
+                target_image.clone(),
+                cancel.clone(),
+                barcode_semaphore,
+                last_barcode_scan,
+            );
 
             let mut computed_cache_key: Option<String> = None;
             if let Some(worker_tx) = cache_worker_tx.as_ref() {
@@ -1247,11 +1273,18 @@ impl Scheduler {
                             };
                             match lookup {
                                 Ok(Ok(Ok(Some(cached)))) => {
+                                    let Some(codes) =
+                                        await_barcode_scan(barcode_task, &cancel).await
+                                    else {
+                                        guard.disarm();
+                                        return;
+                                    };
                                     guard.disarm();
                                     let _ = internal_tx
                                         .send(InternalEvent::OcrCompleted {
                                             operation_id: op_id,
                                             text: cached.text,
+                                            codes,
                                             latency_ms: u64::try_from(start.elapsed().as_millis())
                                                 .unwrap_or(u64::MAX),
                                             from_cache: true,
@@ -1267,7 +1300,9 @@ impl Scheduler {
                                     warn!(error = %err, "ocr cache lookup failed; bypassing");
                                 }
                                 Ok(Err(_)) | Err(_) => {
-                                    warn!("ocr cache lookup timed out or channel closed; bypassing");
+                                    warn!(
+                                        "ocr cache lookup timed out or channel closed; bypassing"
+                                    );
                                 }
                             }
                         }
@@ -1283,6 +1318,10 @@ impl Scheduler {
                 .await
             {
                 Ok(result) => {
+                    let Some(codes) = await_barcode_scan(barcode_task, &cancel).await else {
+                        guard.disarm();
+                        return;
+                    };
                     let pending_cache_write = if !cancel.is_cancelled()
                         && !result.text.trim().is_empty()
                         && let Some(key) = computed_cache_key
@@ -1301,7 +1340,9 @@ impl Scheduler {
                         .send(InternalEvent::OcrCompleted {
                             operation_id: op_id,
                             text: result.text,
-                            latency_ms: result.latency_ms,
+                            codes,
+                            latency_ms: u64::try_from(start.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
                             from_cache: false,
                             cache_generation,
                             cache_touch_key: None,
@@ -1314,10 +1355,15 @@ impl Scheduler {
                     debug!(%op_id, "OCR request cancelled");
                 }
                 Err(err) => {
+                    let Some(codes) = await_barcode_scan(barcode_task, &cancel).await else {
+                        guard.disarm();
+                        return;
+                    };
                     guard.disarm();
                     let _ = internal_tx
                         .send(InternalEvent::OcrFailed {
                             operation_id: op_id,
+                            codes,
                             error: err.to_string(),
                         })
                         .await;
@@ -1335,6 +1381,7 @@ impl Scheduler {
             InternalEvent::OcrCompleted {
                 operation_id,
                 text,
+                codes,
                 latency_ms,
                 from_cache,
                 cache_generation,
@@ -1385,6 +1432,7 @@ impl Scheduler {
                     client_seq,
                     engine_id,
                     text: text.clone(),
+                    codes,
                     latency_ms,
                     mode,
                     from_cache,
@@ -1412,6 +1460,7 @@ impl Scheduler {
             }
             InternalEvent::OcrFailed {
                 operation_id,
+                codes,
                 error,
             } => {
                 let Some(active) = self.active_ocr_op.as_mut() else {
@@ -1420,7 +1469,12 @@ impl Scheduler {
                 if active.id != operation_id || active.cancel.is_cancelled() {
                     return;
                 }
-                let OperationPhase::Recognizing { ref engine_id, .. } = active.phase else {
+                let OperationPhase::Recognizing {
+                    ref engine_id,
+                    mode,
+                    ..
+                } = active.phase
+                else {
                     return;
                 };
                 let engine_id = engine_id.clone();
@@ -1430,6 +1484,8 @@ impl Scheduler {
                     request_id: operation_id,
                     client_seq,
                     engine_id,
+                    codes,
+                    mode,
                     error,
                 });
             }
@@ -1820,8 +1876,8 @@ fn spawn_cache_write_worker(
                 },
                 CacheWorkerOp::Clear { seq } => match store.clear_all() {
                     Ok(stats) => {
-                        let _ = internal_tx
-                            .blocking_send(InternalEvent::CacheCleared { seq, stats });
+                        let _ =
+                            internal_tx.blocking_send(InternalEvent::CacheCleared { seq, stats });
                     }
                     Err(err) => {
                         let _ = internal_tx.blocking_send(InternalEvent::CacheError {
@@ -1872,7 +1928,12 @@ fn spawn_provider_attempt(
 
         let cache_generation = cache_ctx.as_ref().map_or(0, |ctx| ctx.generation);
         let cache_key = cache_ctx.as_ref().map(|ctx| {
-            translation_cache_key(&ctx.fingerprint, &req.source_lang, &req.target_lang, &req.text)
+            translation_cache_key(
+                &ctx.fingerprint,
+                &req.source_lang,
+                &req.target_lang,
+                &req.text,
+            )
         });
 
         if let (Some(ctx), Some(key)) = (cache_ctx.as_ref(), cache_key.as_ref())
@@ -2090,6 +2151,7 @@ impl Drop for OcrPanicGuard {
         if self.armed && !self.cancel.is_cancelled() {
             let ev = InternalEvent::OcrFailed {
                 operation_id: self.operation_id,
+                codes: Vec::new(),
                 error: "OCR task panicked unexpectedly".into(),
             };
             if self.internal_tx.try_send(ev).is_err() {
@@ -2099,11 +2161,139 @@ impl Drop for OcrPanicGuard {
                     let _ = tx
                         .send(InternalEvent::OcrFailed {
                             operation_id: op_id,
+                            codes: Vec::new(),
                             error: "OCR task panicked unexpectedly".into(),
                         })
                         .await;
                 });
             }
         }
+    }
+}
+
+fn image_content_hash(image: &ImageData) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&image.width().to_le_bytes());
+    hasher.update(&image.height().to_le_bytes());
+    hasher.update(image.rgba());
+    *hasher.finalize().as_bytes()
+}
+
+fn spawn_bounded_barcode_scan(
+    image: ImageData,
+    cancel: CancellationToken,
+    semaphore: Arc<Semaphore>,
+    last_scan: LastBarcodeScanCache,
+) -> tokio::task::JoinHandle<Option<Vec<DetectedCode>>> {
+    tokio::spawn(async move {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let permit = tokio::select! {
+            () = cancel.cancelled() => return None,
+            res = semaphore.acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => return None,
+            },
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let cancel_blocking = cancel.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancel_blocking.is_cancelled() {
+                return None;
+            }
+            let hash = image_content_hash(&image);
+            if let Ok(guard) = last_scan.lock()
+                && let Some((cached_hash, cached_codes)) = guard.as_ref()
+                && *cached_hash == hash
+            {
+                return Some(cached_codes.clone());
+            }
+            let codes = detect_codes_cancellable(&image, || cancel_blocking.is_cancelled());
+            if cancel_blocking.is_cancelled() {
+                return None;
+            }
+            if let Ok(mut guard) = last_scan.lock() {
+                *guard = Some((hash, codes.clone()));
+            }
+            Some(codes)
+        })
+        .await;
+
+        match res {
+            Ok(Some(codes)) => Some(codes),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(error = %err, "local barcode detection task panicked");
+                Some(Vec::new())
+            }
+        }
+    })
+}
+
+async fn await_barcode_scan(
+    task: tokio::task::JoinHandle<Option<Vec<DetectedCode>>>,
+    cancel: &CancellationToken,
+) -> Option<Vec<DetectedCode>> {
+    tokio::select! {
+        () = cancel.cancelled() => None,
+        res = task => match res {
+            Ok(Some(codes)) => Some(codes),
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    None
+                } else {
+                    Some(Vec::new())
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "barcode scan wrapper task failed");
+                Some(Vec::new())
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod barcode_concurrency_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn barcode_scan_respects_semaphore_limit_and_cancels_while_queued() {
+        let sem = Arc::new(Semaphore::new(2));
+        let cache: LastBarcodeScanCache = Arc::new(Mutex::new(None));
+        let img = ImageData::new_rgba(16, 16, vec![255u8; 16 * 16 * 4]).unwrap();
+
+        // Exhaust both permits to deterministically queue a third scan.
+        let p1 = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let p2 = Arc::clone(&sem).acquire_owned().await.unwrap();
+        assert_eq!(sem.available_permits(), 0);
+
+        let cancel = CancellationToken::new();
+        let mut task =
+            spawn_bounded_barcode_scan(img, cancel.clone(), Arc::clone(&sem), Arc::clone(&cache));
+
+        // Verify deterministically that the third scan remains blocked while both permits are held.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err(),
+            "third barcode scan must remain queued while semaphore permits are exhausted"
+        );
+
+        cancel.cancel();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("queued barcode scan must exit immediately on cancel")
+            .expect("join ok");
+        assert!(res.is_none());
+
+        drop(p1);
+        drop(p2);
+        assert_eq!(sem.available_permits(), 2);
     }
 }

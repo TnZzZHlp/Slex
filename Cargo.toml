@@ -20,6 +20,7 @@ futures-util = "0.3"
 png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "charset", "http2"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rxing = { version = "0.8", default-features = false, features = ["encoding_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -28,6 +29,7 @@ tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 
 [profile.release]
 lto = "fat"

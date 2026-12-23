@@ -5,6 +5,7 @@ use rune::{
 };
 use rune_kit::markdown::Dialect;
 use rune_kit::{Kit, Markdown, MarkdownStyle};
+use slex_core::{DetectedCode, Rect};
 
 use crate::components::{
     ProviderTabStatus, icon_button, icon_button_tx, push_prompt_picker_popover,
@@ -12,9 +13,335 @@ use crate::components::{
     status_banner, toolbar_copy_button, v_divider,
 };
 use crate::icons;
-use crate::state::{OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState};
+use crate::state::{
+    CodeCopyAction, OCR_LANG_OPTIONS, OcrGroup, OcrOutputMode, SettingsTab, SlexAppState,
+};
 use crate::theme::{SlexTheme, typo};
 use crate::windows;
+
+/// Maps an image-space pixel bounding box into the fitted rectangle produced by `SurfaceFit::Fit`,
+/// preserving the projected center when enforcing a minimum interactive hit target and clamping
+/// strictly inside the fitted image area.
+#[allow(clippy::cast_precision_loss)]
+fn map_bounds_to_fitted_viewport(
+    bounds: Rect,
+    image_size: (u32, u32),
+    viewport_size: (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let (iw, ih) = (image_size.0 as f32, image_size.1 as f32);
+    let (vw, vh) = viewport_size;
+    if iw <= 0.0 || ih <= 0.0 || vw <= 1.0 || vh <= 1.0 {
+        return None;
+    }
+    let scale = (vw / iw).min(vh / ih);
+    let fitted_w = iw * scale;
+    let fitted_h = ih * scale;
+    let ox = (vw - fitted_w) * 0.5;
+    let oy = (vh - fitted_h) * 0.5;
+
+    let raw_x = (bounds.x as f32).mul_add(scale, ox);
+    let raw_y = (bounds.y as f32).mul_add(scale, oy);
+    let raw_w = (bounds.width as f32) * scale;
+    let raw_h = (bounds.height as f32) * scale;
+
+    let cx = raw_w.mul_add(0.5, raw_x);
+    let cy = raw_h.mul_add(0.5, raw_y);
+    let w = raw_w.max(16.0).min(fitted_w);
+    let h = raw_h.max(16.0).min(fitted_h);
+    let max_x = ox + (fitted_w - w).max(0.0);
+    let max_y = oy + (fitted_h - h).max(0.0);
+    let x = w.mul_add(-0.5, cx).clamp(ox, max_x);
+    let y = h.mul_add(-0.5, cy).clamp(oy, max_y);
+    Some((x, y, w, h))
+}
+
+fn build_code_overlay_box(
+    idx: usize,
+    code: &DetectedCode,
+    image_size: (u32, u32),
+    viewport_size: (f32, f32),
+    active: bool,
+    t: &SlexTheme,
+) -> Option<El> {
+    let bounds = code.bounds?;
+    let (box_x, box_y, box_w, box_h) =
+        map_bounds_to_fitted_viewport(bounds, image_size, viewport_size)?;
+    let border_w = if active { 2.5 } else { 1.5 };
+    let border_color = if active {
+        t.primary
+    } else {
+        t.primary.alpha(0.75)
+    };
+    let fill_color = if active {
+        t.primary.alpha(0.14)
+    } else {
+        t.primary.alpha(0.05)
+    };
+    let badge_label = format!("#{}", idx + 1);
+    let a11y_label = format!("定位码 {}：{}", badge_label, code.format.label());
+
+    Some(
+        el().key(format!("ocr-code-box-{idx}"))
+            .role("button")
+            .label(a11y_label)
+            .absolute(box_x, box_y)
+            .size(box_w, box_h)
+            .radius(4.0)
+            .fill(fill_color)
+            .border(border_w, border_color)
+            .cursor(Cursor::Pointer)
+            .motion(motion::SNAPPY)
+            .on_hover_change(move |st: &mut SlexAppState, inside: bool, _: &mut Tx| {
+                st.set_hovered_code(idx, inside);
+            })
+            .on_press(move |st: &mut SlexAppState| {
+                st.select_and_copy_code(idx);
+            })
+            .child(
+                row()
+                    .absolute(0.0, 0.0)
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .fill(t.primary)
+                    .child(text(badge_label).font(typo::LABEL_SM).color(t.on_primary)),
+            ),
+    )
+}
+
+fn build_code_card_action(
+    key: String,
+    ic: &'static rune::Icon,
+    label: &'static str,
+    t: &SlexTheme,
+    on_press: impl Fn(&mut SlexAppState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .items_center()
+        .gap(4.0)
+        .px(7.0)
+        .py(3.0)
+        .radius(5.0)
+        .fill(t.window_bg)
+        .hover_fill(t.hover_bg)
+        .border(1.0, t.border)
+        .cursor(Cursor::Pointer)
+        .motion(motion::SNAPPY)
+        .on_press(on_press)
+        .child(icon(ic, 12.0).color(t.text_primary))
+        .child(text(label).font(typo::LABEL_SM).color(t.text_primary))
+}
+
+fn build_detected_codes_section(s: &SlexAppState, t: &SlexTheme, has_ocr_text: bool) -> El {
+    let total = s.ocr_session.detected_codes.len();
+    let max_visible = if has_ocr_text && !s.ocr_session.codes_expanded && total > 2 {
+        2
+    } else {
+        total
+    };
+
+    let mut cards = col().key("ocr-codes-section").w_full().gap(8.0);
+
+    for (idx, code) in s
+        .ocr_session
+        .detected_codes
+        .iter()
+        .take(max_visible)
+        .enumerate()
+    {
+        let is_active = s.ocr_session.hovered_code_idx == Some(idx)
+            || s.ocr_session.selected_code_idx == Some(idx);
+        let is_payload_copied =
+            s.ocr_session.code_copied_action == Some((idx, CodeCopyAction::Payload));
+        let is_wifi_pwd_copied =
+            s.ocr_session.code_copied_action == Some((idx, CodeCopyAction::WifiPassword));
+        let wifi = code.parse_wifi();
+        let is_url = code.url().is_some();
+
+        let code_icon = if wifi.is_some() {
+            &icons::WIFI
+        } else if code.format.is_2d() {
+            &icons::QR_CODE
+        } else {
+            &icons::BARCODE
+        };
+
+        let mut actions = row().items_center().gap(4.0);
+        if is_url {
+            actions = actions.child(build_code_card_action(
+                format!("ocr-code-open-{idx}"),
+                &icons::OPEN_IN_NEW,
+                "打开链接",
+                t,
+                move |st| st.open_detected_code_url(idx),
+            ));
+        }
+        if let Some(ref w) = wifi
+            && let Some(pwd) = w.password.clone()
+        {
+            let pwd_icon = if is_wifi_pwd_copied {
+                &icons::CHECK
+            } else {
+                &icons::CONTENT_COPY
+            };
+            let pwd_label = if is_wifi_pwd_copied {
+                "已复制"
+            } else {
+                "复制密码"
+            };
+            actions = actions.child(build_code_card_action(
+                format!("ocr-code-copy-wifi-pwd-{idx}"),
+                pwd_icon,
+                pwd_label,
+                t,
+                move |st| st.copy_detected_code_action(idx, CodeCopyAction::WifiPassword, &pwd),
+            ));
+        }
+        let copy_icon = if is_payload_copied {
+            &icons::CHECK
+        } else {
+            &icons::CONTENT_COPY
+        };
+        let copy_label = if is_payload_copied {
+            "已复制"
+        } else {
+            "复制"
+        };
+        actions = actions.child(build_code_card_action(
+            format!("ocr-code-copy-{idx}"),
+            copy_icon,
+            copy_label,
+            t,
+            move |st| st.copy_detected_code(idx),
+        ));
+
+        let header = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(if is_active {
+                                t.primary
+                            } else {
+                                t.surface_container
+                            })
+                            .child(text(format!("#{}", idx + 1)).font(typo::LABEL_SM).color(
+                                if is_active {
+                                    t.on_primary
+                                } else {
+                                    t.text_primary
+                                },
+                            )),
+                    )
+                    .child(icon(code_icon, 14.0).color(t.text_primary))
+                    .child(
+                        row()
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(t.window_bg)
+                            .border(1.0, t.border)
+                            .child(
+                                text(code.format.label())
+                                    .font(typo::LABEL_SM)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            )
+            .child(actions);
+
+        let body = if let Some(w) = wifi {
+            let mut details = format!("Wi-Fi: {}", w.ssid);
+            if let Some(ref pwd) = w.password {
+                details.push_str("  ·  密码: ");
+                details.push_str(pwd);
+            }
+            if let Some(ref auth) = w.auth_type {
+                details.push_str("  (");
+                details.push_str(auth);
+                details.push(')');
+            }
+            text(details)
+                .font(typo::BODY_MD)
+                .color(t.text_primary)
+                .wrap()
+                .selectable(true)
+        } else {
+            text(&code.content)
+                .font(typo::BODY_MD)
+                .color(t.text_primary)
+                .wrap()
+                .selectable(true)
+        };
+
+        cards = cards.child(
+            col()
+                .key(format!("ocr-code-card-{idx}"))
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(if is_active {
+                    t.surface_container
+                } else {
+                    t.toolbar_bg
+                })
+                .border(1.0, if is_active { t.primary } else { t.border })
+                .motion(motion::SNAPPY)
+                .on_hover_change(move |st: &mut SlexAppState, inside: bool, _: &mut Tx| {
+                    st.set_hovered_code(idx, inside);
+                })
+                .child(header)
+                .child(body),
+        );
+    }
+
+    if has_ocr_text && total > 2 {
+        let toggle_label = if s.ocr_session.codes_expanded {
+            "收起识别码".to_string()
+        } else {
+            format!("展开全部 ({total})")
+        };
+        cards = cards.child(
+            row()
+                .key("ocr-codes-expand-toggle")
+                .role("button")
+                .label(&toggle_label)
+                .focusable(true)
+                .items_center()
+                .justify_center()
+                .w_full()
+                .py(4.0)
+                .radius(6.0)
+                .fill(t.window_bg)
+                .hover_fill(t.hover_bg)
+                .border(1.0, t.border)
+                .cursor(Cursor::Pointer)
+                .on_press(SlexAppState::toggle_codes_expanded)
+                .child(
+                    text(toggle_label)
+                        .font(typo::LABEL_SM)
+                        .color(t.text_secondary),
+                ),
+        );
+    }
+
+    cards
+}
 
 fn build_ocr_markdown_style(t: &SlexTheme, dark: bool, body_font: TextStyle) -> MarkdownStyle {
     let code_font = TextStyle::new((body_font.size - 1.0).max(11.0), 400.0)
@@ -94,6 +421,26 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
                     ),
             )
     } else if let Some(pixels) = &s.ocr_session.preview_pixels {
+        let mut preview_fit = el()
+            .key("ocr-preview-fit")
+            .w_full()
+            .h_full()
+            .origin(0.0, 0.0)
+            .pixels_fit(pixels, SurfaceFit::Fit)
+            .live_offset(&s.ocr_session.preview_pan)
+            .live_scale(&s.ocr_session.preview_zoom);
+
+        if let Some(image_size) = s.ocr_session.image_size {
+            let vp = s.ocr_session.preview_viewport_size;
+            for (idx, code) in s.ocr_session.detected_codes.iter().enumerate() {
+                let active = s.ocr_session.hovered_code_idx == Some(idx)
+                    || s.ocr_session.selected_code_idx == Some(idx);
+                if let Some(box_el) = build_code_overlay_box(idx, code, image_size, vp, active, t) {
+                    preview_fit = preview_fit.child(box_el);
+                }
+            }
+        }
+
         el().key("ocr-preview-viewport")
             .w_full()
             .h_full()
@@ -102,6 +449,9 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
                 Cursor::Grabbing
             } else {
                 Cursor::Grab
+            })
+            .on_layout(|st: &mut SlexAppState, rect: [f32; 4]| {
+                st.ocr_session.preview_viewport_size = (rect[2], rect[3]);
             })
             .on_magnify(|st: &mut SlexAppState, ev: MagnifyEvent, tx: &mut Tx| {
                 if st.ocr_session.zoom_preview_at(1.0 + ev.delta, ev.x, ev.y) {
@@ -141,15 +491,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             .on_double_press(|st: &mut SlexAppState| {
                 st.ocr_session.reset_preview_transform();
             })
-            .child(
-                el().key("ocr-preview-fit")
-                    .w_full()
-                    .h_full()
-                    .origin(0.0, 0.0)
-                    .pixels_fit(pixels, SurfaceFit::Fit)
-                    .live_offset(&s.ocr_session.preview_pan)
-                    .live_scale(&s.ocr_session.preview_zoom),
-            )
+            .child(preview_fit)
     } else if let Some((w, h)) = s.ocr_session.image_size {
         col()
             .w_full()
@@ -214,92 +556,115 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
         left_pane.h_full().min_h(0.0)
     };
 
-    // Right Pane — Clean full-height OCR / Translation Result Area
+    // Right Pane — Clean full-height OCR / Translation Result Area + Detected QR/Barcode Cards
+    let has_codes = !s.ocr_session.detected_codes.is_empty();
+    let has_recognized_text = s.has_active_ocr_recognized_text();
     let result_content = s.current_ocr_display_error().map_or_else(
         || {
             let raw = s.current_ocr_display_text();
-            let (display, muted) = if raw.is_empty() {
-                let has_recognized = s
-                    .active_ocr_engine()
-                    .is_some_and(|e| !e.recognized_text.is_empty());
-                if s.ocr_session.running
-                    && (s.ocr_mode == OcrOutputMode::Original
-                        || !has_recognized
-                        || s.is_active_ocr_translation_streaming())
-                {
-                    let loading = if has_recognized && s.ocr_mode == OcrOutputMode::Translated {
-                        "正在翻译识别文本..."
-                    } else {
-                        "正在识别图像文本..."
-                    };
-                    (loading, true)
-                } else {
-                    (
-                        match s.ocr_mode {
-                            OcrOutputMode::Original => "等待 OCR 识别结果...",
-                            OcrOutputMode::Translated => "等待 OCR 译文结果...",
-                        },
-                        true,
-                    )
-                }
-            } else {
-                (raw, false)
-            };
-            let result_body = if !muted && s.ocr_render_markdown {
-                let kit = Kit::neutral(dark);
-                let md_style = build_ocr_markdown_style(t, dark, body_font);
-                let dialect = Dialect::new()
-                    .hard_breaks(true)
-                    .html_as_text(true)
-                    .math_allow_suffix(true);
-                let is_streaming = s.ocr_mode == OcrOutputMode::Translated
-                    && s.is_active_ocr_translation_streaming();
-                Markdown::new(display)
-                    .key("ocr-result-markdown")
-                    .style(md_style)
-                    .dialect(dialect)
-                    .selectable(true)
-                    .copy_source(true)
-                    .scroll_wide(true)
-                    .streaming(is_streaming)
-                    .build(&kit)
-            } else {
-                text(display)
-                    .key("ocr-result-text")
-                    .font(body_font)
-                    .color(if muted {
-                        t.text_secondary
-                    } else {
-                        t.text_primary
-                    })
-                    .wrap()
-                    .selectable(!muted)
-            };
+            let show_text_area = !s.is_pure_code_ocr_result();
 
-            col()
+            let mut scroll_col = col()
                 .key("ocr-result-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(result_body)
+                .gap(12.0)
+                .scroll(ScrollSpec::default());
+
+            if has_codes {
+                scroll_col =
+                    scroll_col.child(build_detected_codes_section(s, t, has_recognized_text));
+                if show_text_area {
+                    scroll_col = scroll_col.child(el().w_full().h(1.0).fill(t.border));
+                }
+            }
+
+            if show_text_area {
+                let (display, muted) = if raw.is_empty() {
+                    let has_recognized = s
+                        .active_ocr_engine()
+                        .is_some_and(|e| !e.recognized_text.is_empty());
+                    if s.ocr_session.running
+                        && (s.ocr_mode == OcrOutputMode::Original
+                            || !has_recognized
+                            || s.is_active_ocr_translation_streaming())
+                    {
+                        let loading = if has_recognized && s.ocr_mode == OcrOutputMode::Translated {
+                            "正在翻译识别文本..."
+                        } else {
+                            "正在识别图像文本..."
+                        };
+                        (loading, true)
+                    } else {
+                        (
+                            match s.ocr_mode {
+                                OcrOutputMode::Original => "等待 OCR 识别结果...",
+                                OcrOutputMode::Translated => "等待 OCR 译文结果...",
+                            },
+                            true,
+                        )
+                    }
+                } else {
+                    (raw, false)
+                };
+                let result_body = if !muted && s.ocr_render_markdown {
+                    let kit = Kit::neutral(dark);
+                    let md_style = build_ocr_markdown_style(t, dark, body_font);
+                    let dialect = Dialect::new()
+                        .hard_breaks(true)
+                        .html_as_text(true)
+                        .math_allow_suffix(true);
+                    let is_streaming = s.ocr_mode == OcrOutputMode::Translated
+                        && s.is_active_ocr_translation_streaming();
+                    Markdown::new(display)
+                        .key("ocr-result-markdown")
+                        .style(md_style)
+                        .dialect(dialect)
+                        .selectable(true)
+                        .copy_source(true)
+                        .scroll_wide(true)
+                        .streaming(is_streaming)
+                        .build(&kit)
+                } else {
+                    text(display)
+                        .key("ocr-result-text")
+                        .font(body_font)
+                        .color(if muted {
+                            t.text_secondary
+                        } else {
+                            t.text_primary
+                        })
+                        .wrap()
+                        .selectable(!muted)
+                };
+                scroll_col = scroll_col.child(result_body);
+            }
+
+            scroll_col
         },
         |err| {
-            col()
+            let mut scroll_col = col()
                 .key("ocr-result-scroll")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    row().px(10.0).py(6.0).radius(6.0).fill(t.error_bg).child(
-                        text(err)
-                            .font(typo::BODY_MD)
-                            .color(t.error)
-                            .wrap()
-                            .selectable(true),
-                    ),
-                )
+                .gap(12.0)
+                .scroll(ScrollSpec::default());
+            if has_codes {
+                scroll_col = scroll_col
+                    .child(build_detected_codes_section(s, t, true))
+                    .child(el().w_full().h(1.0).fill(t.border));
+            }
+            scroll_col.child(
+                row().px(10.0).py(6.0).radius(6.0).fill(t.error_bg).child(
+                    text(err)
+                        .font(typo::BODY_MD)
+                        .color(t.error)
+                        .wrap()
+                        .selectable(true),
+                ),
+            )
         },
     );
 
@@ -317,7 +682,11 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
         right_pane.h_full().min_h(0.0)
     };
 
-    let split_body = row().w_full().child(left_pane).child(right_pane);
+    let split_body = row()
+        .key("ocr-split-body")
+        .w_full()
+        .child(left_pane)
+        .child(right_pane);
 
     let dims_label = s
         .ocr_session
@@ -353,8 +722,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             prev_group = Some(eng.group);
             let active = idx == s.active_ocr_engine_idx;
             let is_vlm = eng.group == OcrGroup::Vlm;
-            let dropdown_open =
-                s.ocr_prompt_dropdown_engine_id.as_deref() == Some(eng.id.as_str());
+            let dropdown_open = s.ocr_prompt_dropdown_engine_id.as_deref() == Some(eng.id.as_str());
             let prompt_badge = if is_vlm {
                 s.ocr_prompt_name(eng.active_prompt_id.as_deref())
             } else {
@@ -527,7 +895,11 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             ));
     }
 
-    let render_toggle_label = if s.ocr_render_markdown { "渲染" } else { "源码" };
+    let render_toggle_label = if s.ocr_render_markdown {
+        "渲染"
+    } else {
+        "源码"
+    };
     let render_toggle_a11y = if s.ocr_render_markdown {
         "切换为源码视图"
     } else {
@@ -590,12 +962,14 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
         ));
     }
 
-    output_actions = output_actions.child(render_toggle).child(toolbar_copy_button(
-        "ocr-copy",
-        s.ocr_copied_feedback,
-        t,
-        SlexAppState::trigger_copy_ocr,
-    ));
+    output_actions = output_actions
+        .child(render_toggle)
+        .child(toolbar_copy_button(
+            "ocr-copy",
+            s.ocr_copied_feedback,
+            t,
+            SlexAppState::trigger_copy_ocr,
+        ));
 
     let provider_options = s.ocr_translation_provider_options();
     let provider_select = if provider_options.is_empty() {
@@ -676,6 +1050,7 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
     }
 
     let footer = row()
+        .key("ocr-footer")
         .w_full()
         .items_center()
         .gap(8.0)
@@ -893,6 +1268,7 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .child(list);
 
     let footer = row()
+        .key("ocr-pop-footer")
         .w_full()
         .items_center()
         .justify_between()
@@ -934,4 +1310,40 @@ fn build_ocr_engines_popover(s: &SlexAppState, t: &SlexTheme) -> El {
         .child(search_box)
         .child(list_scroll)
         .child(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_bounds_never_panics_on_extreme_aspect_ratios_and_clamps_inside_fitted_image() {
+        // Exact reproduction of float-rounding edge case: 2000x80 image in 304x500 viewport.
+        let (x, y, w, h) = map_bounds_to_fitted_viewport(
+            Rect {
+                x: 100,
+                y: 10,
+                width: 400,
+                height: 60,
+            },
+            (2000, 80),
+            (304.0, 500.0),
+        )
+        .expect("mapped bounds");
+        assert!(x.is_finite() && y.is_finite() && w > 0.0 && h > 0.0);
+
+        // Extreme tall image as well: 80x2000 in 500x304 viewport.
+        let (tx, ty, tw, th) = map_bounds_to_fitted_viewport(
+            Rect {
+                x: 10,
+                y: 100,
+                width: 60,
+                height: 400,
+            },
+            (80, 2000),
+            (500.0, 304.0),
+        )
+        .expect("mapped tall bounds");
+        assert!(tx.is_finite() && ty.is_finite() && tw > 0.0 && th > 0.0);
+    }
 }

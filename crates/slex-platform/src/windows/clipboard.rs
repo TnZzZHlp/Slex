@@ -202,10 +202,9 @@ impl WindowsClipboard {
     }
 
     fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
-        let scan = u16::try_from(
-            unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } & 0xFFFF,
-        )
-        .unwrap_or(0);
+        let scan =
+            u16::try_from(unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } & 0xFFFF)
+                .unwrap_or(0);
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if matches!(vk, VK_RMENU | VK_LWIN | VK_RWIN) {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -251,7 +250,10 @@ impl WindowsClipboard {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let focused = automation.GetFocusedElement().ok()?;
-            if focused.CurrentIsPassword().is_ok_and(windows::Win32::Foundation::BOOL::as_bool) {
+            if focused
+                .CurrentIsPassword()
+                .is_ok_and(windows::Win32::Foundation::BOOL::as_bool)
+            {
                 return None;
             }
             let pattern: IUIAutomationTextPattern =
@@ -300,9 +302,7 @@ impl WindowsClipboard {
         // cannot trigger a lone-Alt menu-bar activation (`SC_KEYMENU`) in Win32 apps like Notepad.
         let mut setup = Vec::with_capacity(7);
         setup.push(Self::make_key_input(VK_LCONTROL, false));
-        for vk in [
-            VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
-        ] {
+        for vk in [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN] {
             if Self::is_key_down(vk) {
                 setup.push(Self::make_key_input(vk, true));
             }
@@ -407,6 +407,11 @@ impl ClipboardAndSelection for WindowsClipboard {
     }
 
     fn write_text(&self, text: &str) -> PlatformResult<()> {
+        if text.contains('\0') {
+            return Err(PlatformError::ClipboardFailed(
+                "clipboard text contains embedded NUL character".into(),
+            ));
+        }
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         // Allocate & populate HGLOBAL BEFORE opening/emptying the clipboard so allocation failures
         // never wipe the user's existing clipboard contents.
