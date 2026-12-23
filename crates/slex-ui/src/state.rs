@@ -948,6 +948,7 @@ pub enum CodeCopyAction {
     WifiPassword,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct OcrSession {
     pub request_id: Option<RequestId>,
@@ -971,6 +972,7 @@ pub struct OcrSession {
     pub codes_expanded: bool,
     pub code_copied_action: Option<(usize, CodeCopyAction)>,
     pub code_copied_clear_at: Option<f64>,
+    pub ocr_recognizing: bool,
     pub running: bool,
     pub error: Option<String>,
 }
@@ -999,6 +1001,7 @@ impl Default for OcrSession {
             codes_expanded: false,
             code_copied_action: None,
             code_copied_clear_at: None,
+            ocr_recognizing: false,
             running: false,
             error: None,
         }
@@ -2459,6 +2462,7 @@ impl SlexAppState {
         let was_running = self.ocr_session.running;
         self.ocr_submit_seq = self.ocr_submit_seq.wrapping_add(1);
         self.ocr_session.running = false;
+        self.ocr_session.ocr_recognizing = false;
         self.ocr_session.request_id = None;
         self.ocr_session.translation_provider_id = None;
         if was_running
@@ -3840,6 +3844,7 @@ impl SlexAppState {
             })
         else {
             self.ocr_session.running = false;
+            self.ocr_session.ocr_recognizing = false;
             self.ocr_session.error =
                 Some("未启用任何 OCR 引擎，请先在「设置 → OCR 引擎」中启用".into());
             self.ocr_notice = self.ocr_session.error.clone();
@@ -3856,6 +3861,7 @@ impl SlexAppState {
         self.ocr_session.target_lang_hint = effective_lang_hint;
         self.ocr_session.translation_provider_id = None;
         self.ocr_session.running = true;
+        self.ocr_session.ocr_recognizing = true;
         self.ocr_session.error = None;
 
         if let Some(eng) = self
@@ -3889,6 +3895,7 @@ impl SlexAppState {
             NoticeTarget::Ocr,
         ) {
             self.ocr_session.running = false;
+            self.ocr_session.ocr_recognizing = false;
             self.ocr_session.error = self.ocr_notice.clone();
         }
     }
@@ -3932,6 +3939,7 @@ impl SlexAppState {
             preview_pixels: Some(preview_pixels),
             preview_scale: preview_scale.max(1.0),
             preview_viewport_size: prev_viewport_size,
+            ocr_recognizing: true,
             running: true,
             ..OcrSession::default()
         };
@@ -3961,6 +3969,7 @@ impl SlexAppState {
             NoticeTarget::Ocr,
         ) {
             self.ocr_session.running = false;
+            self.ocr_session.ocr_recognizing = false;
             self.ocr_session.error = self.ocr_notice.clone();
         }
     }
@@ -6291,6 +6300,7 @@ impl SlexAppState {
             BackendEvent::TranslationFinished { request_id } => {
                 if self.ocr_session.running && self.ocr_session.request_id == Some(request_id) {
                     self.ocr_session.running = false;
+                    self.ocr_session.ocr_recognizing = false;
                     if let Some(tid) = self.ocr_session.target_engine_id.as_deref()
                         && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == tid)
                     {
@@ -6339,11 +6349,37 @@ impl SlexAppState {
                     return false;
                 }
                 self.ocr_session.request_id = Some(request_id);
+                self.ocr_session.ocr_recognizing = true;
                 if !engine_id.is_empty() {
                     self.ocr_session.target_engine_id = Some(engine_id);
                 }
                 self.ocr_session.error = None;
                 true
+            }
+            BackendEvent::OcrCodesDetected {
+                request_id,
+                client_seq,
+                codes,
+            } => {
+                if codes.is_empty()
+                    || !self.ocr_session.running
+                    || !self.ocr_session.ocr_recognizing
+                    || client_seq != self.ocr_submit_seq
+                    || (self.ocr_session.request_id.is_some()
+                        && self.ocr_session.request_id != Some(request_id))
+                {
+                    return false;
+                }
+                self.ocr_session.request_id = Some(request_id);
+                if self.ocr_session.detected_codes != codes {
+                    self.ocr_session.detected_codes = codes;
+                    self.ocr_session.hovered_code_idx = None;
+                    self.ocr_session.selected_code_idx = None;
+                    self.ocr_session.code_copied_action = None;
+                    self.ocr_session.code_copied_clear_at = None;
+                    return true;
+                }
+                false
             }
             BackendEvent::OcrCompleted {
                 request_id,
@@ -6364,6 +6400,7 @@ impl SlexAppState {
                     return false;
                 }
                 self.ocr_session.request_id = Some(request_id);
+                self.ocr_session.ocr_recognizing = false;
                 self.ocr_session.error = None;
                 // Preserve previously detected codes for the same screenshot if a repeat scan returns empty.
                 let should_update_codes =
@@ -6465,6 +6502,7 @@ impl SlexAppState {
                     return false;
                 }
                 self.ocr_session.running = false;
+                self.ocr_session.ocr_recognizing = false;
                 self.ocr_session.error = Some(error.clone());
                 if !codes.is_empty() && self.ocr_session.detected_codes != codes {
                     self.ocr_session.detected_codes = codes;

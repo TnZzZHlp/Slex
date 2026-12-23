@@ -4525,3 +4525,144 @@ fn ocr_panel_plan_c_renders_overlay_boxes_linked_cards_and_silent_copy() {
         rt.state.ocr_notice
     );
 }
+
+#[test]
+fn ocr_incremental_codes_render_immediately_while_ocr_running_and_enforce_lifecycle() {
+    let path = temp_config_path("ocr-incremental-codes");
+    let mut cfg = AppConfig::default();
+    cfg.ocr.engines = vec![slex_core::config::OcrEngineConfig {
+        id: "vlm_1".into(),
+        name: "Slow VLM".into(),
+        enabled: true,
+        kind: slex_core::config::OcrBackendConfig::Mock {
+            fixed_text: String::new(),
+        },
+    }];
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path, mock.into_services());
+    let img = slex_core::ImageData::new_rgba(200, 120, vec![255u8; 200 * 120 * 4]).unwrap();
+    st.ocr_submit_seq = 1;
+    st.ocr_session.running = true;
+    st.ocr_session.ocr_recognizing = true;
+    st.ocr_session.image_seq = 1;
+    st.ocr_session.image_size = Some((200, 120));
+    st.ocr_session.preview_pixels = Some(rune::Pixels::from_rgba(200, 120, img.rgba().to_vec()));
+    st.ocr_session.last_image = Some(img);
+
+    let early_qr = slex_core::DetectedCode {
+        format: slex_core::BarcodeFormat::QrCode,
+        content: "https://slex.example/early".into(),
+        bounds: Some(slex_core::Rect {
+            x: 20,
+            y: 20,
+            width: 60,
+            height: 60,
+        }),
+    };
+
+    // 1. Empty incremental event MUST be ignored without binding request_id (L2).
+    assert!(!st.apply_backend_event(BackendEvent::OcrCodesDetected {
+        request_id: RequestId(999),
+        client_seq: 1,
+        codes: vec![],
+    }));
+    assert_eq!(st.ocr_session.request_id, None);
+
+    // 2. Stale client_seq MUST be ignored (L3).
+    assert!(!st.apply_backend_event(BackendEvent::OcrCodesDetected {
+        request_id: RequestId(1),
+        client_seq: 99,
+        codes: vec![early_qr.clone()],
+    }));
+    assert_eq!(st.ocr_session.detected_codes.len(), 0);
+
+    // 3. Valid incremental OcrCodesDetected arrives while OCR is running -> renders card + overlay
+    //    AND keeps OCR loading text visible, without prematurely writing clipboard (M3, L4).
+    assert!(st.apply_backend_event(BackendEvent::OcrCodesDetected {
+        request_id: RequestId(30),
+        client_seq: 1,
+        codes: vec![early_qr.clone()],
+    }));
+    assert!(st.ocr_session.running);
+    assert!(st.ocr_session.ocr_recognizing);
+    assert_eq!(st.platform.clipboard.read_text().unwrap(), None);
+
+    let mut rt = Runtime::new(
+        st,
+        windows::view_ocr_window,
+        (840.0, 480.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("ocr-codes-section").is_some());
+    assert!(rt.find("ocr-code-card-0").is_some());
+    assert!(rt.find("ocr-code-open-0").is_some());
+    assert!(rt.find("ocr-code-box-0").is_some());
+    // Loading text remains visible with the actual recognition-in-progress copy while AI/VLM OCR runs.
+    let loading_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("ocr-result-text"))
+        .expect("ocr-result-text element");
+    assert_eq!(loading_el.text.as_deref(), Some("正在识别图像文本..."));
+
+    // 4. Duplicate identical detection and mismatched request_id do not reset user selection (L3).
+    rt.state.ocr_session.selected_code_idx = Some(0);
+    assert!(
+        !rt.state
+            .apply_backend_event(BackendEvent::OcrCodesDetected {
+                request_id: RequestId(30),
+                client_seq: 1,
+                codes: vec![early_qr.clone()],
+            })
+    );
+    assert!(
+        !rt.state
+            .apply_backend_event(BackendEvent::OcrCodesDetected {
+                request_id: RequestId(31),
+                client_seq: 1,
+                codes: vec![slex_core::DetectedCode {
+                    format: slex_core::BarcodeFormat::QrCode,
+                    content: "https://slex.example/wrong-req".into(),
+                    bounds: None,
+                }],
+            })
+    );
+    assert_eq!(rt.state.ocr_session.selected_code_idx, Some(0));
+
+    // 5. OcrCompleted in TranslateAndShow transitions out of recognizing (running stays true for
+    //    chained translation), preserves selection, and rejects late OcrCodesDetected during
+    //    translation (L1).
+    assert!(rt.state.apply_backend_event(BackendEvent::OcrCompleted {
+        request_id: RequestId(30),
+        client_seq: 1,
+        engine_id: "vlm_1".into(),
+        text: "Recognized headline".into(),
+        codes: vec![early_qr],
+        latency_ms: 120,
+        mode: OcrMode::TranslateAndShow,
+        from_cache: false,
+    }));
+    assert!(rt.state.ocr_session.running);
+    assert!(!rt.state.ocr_session.ocr_recognizing);
+    assert_eq!(rt.state.ocr_session.selected_code_idx, Some(0));
+    assert!(
+        !rt.state
+            .apply_backend_event(BackendEvent::OcrCodesDetected {
+                request_id: RequestId(30),
+                client_seq: 1,
+                codes: vec![slex_core::DetectedCode {
+                    format: slex_core::BarcodeFormat::QrCode,
+                    content: "https://slex.example/late-during-translation".into(),
+                    bounds: None,
+                }],
+            })
+    );
+    assert_eq!(
+        rt.state.ocr_session.detected_codes[0].content,
+        "https://slex.example/early"
+    );
+}

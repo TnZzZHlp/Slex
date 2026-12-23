@@ -195,6 +195,10 @@ enum CacheWorkerOp {
 /// check-then-commit races.
 #[derive(Debug)]
 pub(crate) enum InternalEvent {
+    OcrCodesDetected {
+        operation_id: RequestId,
+        codes: Vec<DetectedCode>,
+    },
     OcrCompleted {
         operation_id: RequestId,
         text: String,
@@ -1231,11 +1235,15 @@ impl Scheduler {
             }
 
             // Spawn bounded, cancellable local QR/barcode scanning in parallel with cache lookup and OCR.
+            // As soon as local decoding finds codes, it emits `InternalEvent::OcrCodesDetected`
+            // immediately so the UI shows QR/barcodes without waiting for slow AI/VLM OCR.
             let barcode_task = spawn_bounded_barcode_scan(
+                op_id,
                 target_image.clone(),
                 cancel.clone(),
                 barcode_semaphore,
                 last_barcode_scan,
+                Some(internal_tx.clone()),
             );
 
             let mut computed_cache_key: Option<String> = None;
@@ -1378,6 +1386,29 @@ impl Scheduler {
     /// Rejects any event whose `operation_id` or `attempt_id` is stale, cancelled, or already finished.
     pub(crate) fn handle_internal_event(&mut self, event: InternalEvent) {
         match event {
+            InternalEvent::OcrCodesDetected {
+                operation_id,
+                codes,
+            } => {
+                if codes.is_empty() {
+                    return;
+                }
+                let Some(active) = self.active_ocr_op.as_ref() else {
+                    return;
+                };
+                if active.id != operation_id || active.cancel.is_cancelled() {
+                    return;
+                }
+                if !matches!(active.phase, OperationPhase::Recognizing { .. }) {
+                    return;
+                }
+                let client_seq = active.client_seq;
+                self.commit(BackendEvent::OcrCodesDetected {
+                    request_id: operation_id,
+                    client_seq,
+                    codes,
+                });
+            }
             InternalEvent::OcrCompleted {
                 operation_id,
                 text,
@@ -2180,10 +2211,12 @@ fn image_content_hash(image: &ImageData) -> [u8; 32] {
 }
 
 fn spawn_bounded_barcode_scan(
+    operation_id: RequestId,
     image: ImageData,
     cancel: CancellationToken,
     semaphore: Arc<Semaphore>,
     last_scan: LastBarcodeScanCache,
+    notify_tx: Option<mpsc::Sender<InternalEvent>>,
 ) -> tokio::task::JoinHandle<Option<Vec<DetectedCode>>> {
     tokio::spawn(async move {
         if cancel.is_cancelled() {
@@ -2224,7 +2257,20 @@ fn spawn_bounded_barcode_scan(
         .await;
 
         match res {
-            Ok(Some(codes)) => Some(codes),
+            Ok(Some(codes)) => {
+                if !codes.is_empty()
+                    && !cancel.is_cancelled()
+                    && let Some(tx) = notify_tx
+                {
+                    let _ = tx
+                        .send(InternalEvent::OcrCodesDetected {
+                            operation_id,
+                            codes: codes.clone(),
+                        })
+                        .await;
+                }
+                Some(codes)
+            }
             Ok(None) => None,
             Err(err) => {
                 warn!(error = %err, "local barcode detection task panicked");
@@ -2273,8 +2319,14 @@ mod barcode_concurrency_tests {
         assert_eq!(sem.available_permits(), 0);
 
         let cancel = CancellationToken::new();
-        let mut task =
-            spawn_bounded_barcode_scan(img, cancel.clone(), Arc::clone(&sem), Arc::clone(&cache));
+        let mut task = spawn_bounded_barcode_scan(
+            RequestId(1),
+            img,
+            cancel.clone(),
+            Arc::clone(&sem),
+            Arc::clone(&cache),
+            None,
+        );
 
         // Verify deterministically that the third scan remains blocked while both permits are held.
         assert!(
@@ -2295,5 +2347,60 @@ mod barcode_concurrency_tests {
         drop(p1);
         drop(p2);
         assert_eq!(sem.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn late_codes_detected_ignored_after_ocr_failed_or_during_translation() {
+        let cfg = AppConfig::default();
+        let (internal_tx, _internal_rx) = mpsc::channel(16);
+        let event_queue = EventQueue::new();
+        let mut scheduler = Scheduler::new(
+            cfg,
+            None,
+            CacheBackend::Unconfigured,
+            internal_tx,
+            Arc::clone(&event_queue),
+            None,
+        )
+        .expect("scheduler");
+
+        let code = DetectedCode {
+            format: crate::types::BarcodeFormat::QrCode,
+            content: "https://slex.example/late".into(),
+            bounds: None,
+        };
+
+        // 1. In Failed phase: late OcrCodesDetected MUST NOT be committed.
+        scheduler.active_ocr_op = Some(ActiveOperation {
+            id: RequestId(10),
+            client_seq: 1,
+            cancel: CancellationToken::new(),
+            phase: OperationPhase::Failed,
+        });
+        scheduler.handle_internal_event(InternalEvent::OcrCodesDetected {
+            operation_id: RequestId(10),
+            codes: vec![code.clone()],
+        });
+        assert_eq!(event_queue.drain().len(), 0);
+
+        // 2. In Translating phase: late OcrCodesDetected MUST NOT be committed.
+        scheduler.active_ocr_op = Some(ActiveOperation {
+            id: RequestId(11),
+            client_seq: 2,
+            cancel: CancellationToken::new(),
+            phase: OperationPhase::Translating(ActiveTranslation {
+                request: TranslateRequest {
+                    text: "hello".into(),
+                    source_lang: Language::En,
+                    target_lang: Language::ZhCn,
+                },
+                providers: HashMap::new(),
+            }),
+        });
+        scheduler.handle_internal_event(InternalEvent::OcrCodesDetected {
+            operation_id: RequestId(11),
+            codes: vec![code],
+        });
+        assert_eq!(event_queue.drain().len(), 0);
     }
 }

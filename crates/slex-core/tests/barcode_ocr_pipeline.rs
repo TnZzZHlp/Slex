@@ -294,3 +294,148 @@ async fn run_ocr_cache_hit_still_returns_detected_codes() {
 
     assert!(backend.shutdown_and_wait(Duration::from_secs(2)));
 }
+
+struct GatedOcrEngine {
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl slex_core::OcrEngine for GatedOcrEngine {
+    fn id(&self) -> &'static str {
+        "gated_vlm"
+    }
+
+    fn name(&self) -> &'static str {
+        "Gated VLM OCR"
+    }
+
+    async fn recognize(
+        &self,
+        _image: &ImageData,
+        _language_hint: Option<&str>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> slex_core::CoreResult<slex_core::OcrResult> {
+        self.entered.notify_one();
+        tokio::select! {
+            () = cancel.cancelled() => Err(slex_core::CoreError::Cancelled),
+            () = self.release.notified() => Ok(slex_core::OcrResult {
+                text: "Gated VLM text".into(),
+                blocks: Vec::new(),
+                detected_language: Some("en".into()),
+                latency_ms: 5,
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn barcode_event_streams_immediately_before_slow_ocr_finishes() {
+    let mut cfg = AppConfig::default();
+    cfg.cache.enabled = false;
+    cfg.ocr.engines = vec![OcrEngineConfig {
+        id: "system_native".into(),
+        name: "Gated VLM".into(),
+        enabled: true,
+        kind: OcrBackendConfig::SystemNative {
+            language_hint: None,
+        },
+    }];
+
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gated_engine: std::sync::Arc<dyn slex_core::OcrEngine> =
+        std::sync::Arc::new(GatedOcrEngine {
+            entered: std::sync::Arc::clone(&entered),
+            release: std::sync::Arc::clone(&release),
+        });
+    let mut backend = BackendHandle::spawn(cfg, Some(gated_engine), None).expect("spawn backend");
+    let qr_img = render_qr_rgba("https://slex.example/fast-qr", 240);
+
+    backend
+        .send(BackendCommand::RunOcr {
+            image: qr_img,
+            crop: None,
+            mode: OcrMode::SilentCopyToClipboard,
+            language_hint: None,
+            engine_id: Some("system_native".into()),
+            client_seq: 7,
+            bypass_cache: false,
+        })
+        .expect("send RunOcr");
+
+    // 1. OcrStarted arrives first and binds request_id & client_seq.
+    let ev1 = tokio::time::timeout(Duration::from_secs(5), backend.recv_event())
+        .await
+        .expect("timeout waiting for OcrStarted")
+        .expect("event");
+    let started_req_id = match ev1 {
+        BackendEvent::OcrStarted {
+            request_id,
+            client_seq,
+            ..
+        } => {
+            assert_eq!(client_seq, 7);
+            request_id
+        }
+        other => panic!("expected OcrStarted first, got {other:?}"),
+    };
+
+    // Wait until the gated OCR engine is definitely blocked inside `recognize`.
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("timeout waiting for gated OCR to enter");
+
+    // 2. OcrCodesDetected arrives immediately while OCR is still blocked behind `release`.
+    let ev2 = tokio::time::timeout(Duration::from_secs(5), backend.recv_event())
+        .await
+        .expect("timeout waiting for OcrCodesDetected while OCR is blocked")
+        .expect("event");
+    let detected_codes = match ev2 {
+        BackendEvent::OcrCodesDetected {
+            request_id,
+            client_seq,
+            codes,
+        } => {
+            assert_eq!(request_id, started_req_id);
+            assert_eq!(client_seq, 7);
+            assert_eq!(codes.len(), 1);
+            assert_eq!(codes[0].format, BarcodeFormat::QrCode);
+            assert_eq!(codes[0].content, "https://slex.example/fast-qr");
+            codes
+        }
+        other => panic!("expected OcrCodesDetected while OCR blocked, got {other:?}"),
+    };
+
+    // 3. No OcrCompleted (and no duplicate OcrCodesDetected) may arrive before releasing OCR.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), backend.recv_event())
+            .await
+            .is_err(),
+        "no further OCR event should arrive while OCR engine is still gated"
+    );
+
+    // 4. Release the OCR engine and verify OcrCompleted carries matching request_id & codes.
+    release.notify_one();
+    let ev3 = tokio::time::timeout(Duration::from_secs(5), backend.recv_event())
+        .await
+        .expect("timeout waiting for OcrCompleted")
+        .expect("event");
+    match ev3 {
+        BackendEvent::OcrCompleted {
+            request_id,
+            client_seq,
+            text,
+            codes,
+            ..
+        } => {
+            assert_eq!(request_id, started_req_id);
+            assert_eq!(client_seq, 7);
+            assert_eq!(text, "Gated VLM text");
+            assert_eq!(codes, detected_codes);
+        }
+        other => panic!("expected OcrCompleted after releasing OCR, got {other:?}"),
+    }
+
+    assert!(backend.shutdown_and_wait(Duration::from_secs(2)));
+}

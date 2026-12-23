@@ -179,6 +179,15 @@ pub enum BackendEvent {
         engine_id: String,
         mode: OcrMode,
     },
+    /// Emitted immediately as soon as local QR/barcode decoding finishes, without waiting for
+    /// slower OCR engines (such as remote VLMs) to complete.
+    OcrCodesDetected {
+        request_id: RequestId,
+        #[serde(default)]
+        client_seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<DetectedCode>,
+    },
     OcrCompleted {
         request_id: RequestId,
         #[serde(default)]
