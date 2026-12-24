@@ -1791,12 +1791,14 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                 OcrDraftKind::PaddleOcrApi {
                     api_url,
                     token,
+                    model,
                     use_doc_orientation_classify,
                     use_doc_unwarping,
                     use_textline_orientation,
                 } => {
                     let eid_url = draft.id.clone();
                     let eid_token = draft.id.clone();
+                    let eid_model = draft.id.clone();
                     let eid_orient = draft.id.clone();
                     let eid_unwarp = draft.id.clone();
                     let eid_line = draft.id.clone();
@@ -1807,7 +1809,7 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                             styled_text_input(
                                 format!("ocr-paddle-api-url-{}", draft.id),
                                 "PaddleOCR API URL",
-                                "在 aistudio.baidu.com/paddleocr/task 获取 API_URL",
+                                "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs 或同步服务 URL",
                                 api_url,
                                 360.0,
                                 t,
@@ -1815,6 +1817,24 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                                     st.ocr_draft_edit_field_mut(
                                         &eid_url,
                                         OcrDraftField::PaddleApiUrl,
+                                    )
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "模型名称",
+                            styled_text_input(
+                                format!("ocr-paddle-api-model-{}", draft.id),
+                                "模型名称",
+                                "如 PaddleOCR-VL-1.5 / PaddleOCR-VL-1.8 / PP-OCRv5 / PP-StructureV3",
+                                model,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(
+                                        &eid_model,
+                                        OcrDraftField::PaddleModel,
                                     )
                                 },
                             ),

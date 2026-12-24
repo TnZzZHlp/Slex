@@ -4798,16 +4798,21 @@ fn paddle_ocr_local_and_api_presets_switch_models_validate_and_persist() {
     st.config_load_error = None;
     st.paddle_download_error = None;
 
-    // 2. Add PaddleOCR Official API preset: cannot enable before entering valid URL,
-    //    and remote plaintext http:// with token is rejected.
+    // 2. Add PaddleOCR Official API preset: default points to async Jobs v2 URL with model,
+    //    empty model on /api/v2/ocr/jobs is rejected, and remote plaintext http:// with token is rejected.
     st.add_ocr_from_preset(state::OcrPreset::PaddleOcrApi);
     let api_id = st.draft_ocr_engines.last().unwrap().id.clone();
     assert_eq!(api_id, "paddle_ocr_api");
     assert!(!st.draft_ocr_engines.last().unwrap().enabled);
 
+    st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleModel)
+        .text
+        .clear();
     st.toggle_ocr_engine_enabled(&api_id);
     assert!(!st.draft_ocr_engines.last().unwrap().enabled);
 
+    st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleModel)
+        .text = "PaddleOCR-VL-1.5".into();
     st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleApiUrl)
         .text = "http://remote.example.com/ocr".into();
     st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleToken)
@@ -4816,7 +4821,7 @@ fn paddle_ocr_local_and_api_presets_switch_models_validate_and_persist() {
     assert!(!st.draft_ocr_engines.last().unwrap().enabled);
 
     st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleApiUrl)
-        .text = "https://example.aistudio.baidu.com/ocr".into();
+        .text = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into();
     st.toggle_ocr_draft_paddle_api_flag(&api_id, state::PaddleApiFlag::DocOrientation);
     st.toggle_ocr_engine_enabled(&api_id);
     assert!(st.draft_ocr_engines.last().unwrap().enabled);

@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{OcrBackendConfig, OcrEngineConfig, PromptConfig};
+use crate::config::{NetworkConfig, OcrBackendConfig, OcrEngineConfig, PromptConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::types::{ImageData, OcrBlock, OcrResult};
 
@@ -89,9 +89,11 @@ pub struct BuiltOcrEngine {
 ///
 /// Returns `Ok(None)` only when `SystemNative` is configured on a platform without an injected
 /// native OCR backend, so other enabled VLM / Mock engines can still be loaded.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ocr_engine(
     cfg: &OcrEngineConfig,
     prompts: &PromptConfig,
+    network: &NetworkConfig,
     http: Client,
     http_no_redirect: Client,
     system_native: Option<Arc<dyn OcrEngine>>,
@@ -154,24 +156,27 @@ pub fn build_ocr_engine(
         OcrBackendConfig::PaddleOcrApi {
             api_url,
             token,
+            model,
             use_doc_orientation_classify,
             use_doc_unwarping,
             use_textline_orientation,
         } => {
-            paddle_api::validate_paddle_api_url(api_url, !token.trim().is_empty())?;
+            paddle_api::validate_paddle_api_config(api_url, !token.trim().is_empty(), model)?;
             Ok(Some(BuiltOcrEngine {
                 id: cfg.id.clone(),
                 name: cfg.name.clone(),
-                engine: Arc::new(paddle_api::PaddleOcrApiEngine {
-                    id: cfg.id.clone(),
-                    name: cfg.name.clone(),
-                    api_url: api_url.clone(),
-                    token: token.clone(),
-                    use_doc_orientation_classify: *use_doc_orientation_classify,
-                    use_doc_unwarping: *use_doc_unwarping,
-                    use_textline_orientation: *use_textline_orientation,
-                    http: http_no_redirect,
-                }),
+                engine: Arc::new(paddle_api::PaddleOcrApiEngine::new(
+                    cfg.id.clone(),
+                    cfg.name.clone(),
+                    api_url.clone(),
+                    token.clone(),
+                    model.clone(),
+                    *use_doc_orientation_classify,
+                    *use_doc_unwarping,
+                    *use_textline_orientation,
+                    http_no_redirect,
+                    network.clone(),
+                )),
                 default_language_hint: None,
             }))
         }

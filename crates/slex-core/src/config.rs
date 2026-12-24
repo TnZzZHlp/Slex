@@ -124,10 +124,16 @@ impl AppConfig {
                             e.name
                         )));
                     }
-                    OcrBackendConfig::PaddleOcrApi { api_url, token, .. } => {
-                        crate::ocr::paddle_api::validate_paddle_api_url(
+                    OcrBackendConfig::PaddleOcrApi {
+                        api_url,
+                        token,
+                        model,
+                        ..
+                    } => {
+                        crate::ocr::paddle_api::validate_paddle_api_config(
                             api_url,
                             !token.trim().is_empty(),
+                            model,
                         )?;
                     }
                     _ => {}
@@ -667,6 +673,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
                 OcrBackendConfig::PaddleOcrApi {
                     api_url,
                     token,
+                    model,
                     use_doc_orientation_classify,
                     use_doc_unwarping,
                     use_textline_orientation,
@@ -679,6 +686,7 @@ impl<'de> Deserialize<'de> for OcrConfig {
                         kind: OcrBackendConfig::PaddleOcrApi {
                             api_url,
                             token,
+                            model,
                             use_doc_orientation_classify,
                             use_doc_unwarping,
                             use_textline_orientation,
@@ -859,11 +867,13 @@ pub enum OcrBackendConfig {
         #[serde(default)]
         download_source: ModelDownloadSource,
     },
-    /// Baidu AI Studio / `PaddleOCR` official serving API (`Kmfl2ycs0`).
+    /// Baidu AI Studio / `PaddleOCR` official serving or async Jobs v2 API (`Kmfl2ycs0` / `Cmkz2m0ma`).
     PaddleOcrApi {
         api_url: String,
         #[serde(default)]
         token: String,
+        #[serde(default)]
+        model: String,
         #[serde(default)]
         use_doc_orientation_classify: bool,
         #[serde(default)]

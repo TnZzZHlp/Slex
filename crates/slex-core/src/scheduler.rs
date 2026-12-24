@@ -2177,6 +2177,7 @@ fn build_runtime_engines(
         if let Some(built) = build_ocr_engine(
             entry,
             &config.prompts,
+            &config.network,
             http.clone(),
             http_no_redirect.clone(),
             system_ocr.cloned(),

@@ -21,7 +21,7 @@ flate2 = "1"
 ndarray = "0.17"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-20"] }
 png = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "charset", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream", "charset", "http2"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rxing = { version = "0.8", default-features = false, features = ["encoding_rs"] }
 serde = { version = "1", features = ["derive"] }

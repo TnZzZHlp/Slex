@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -22,6 +23,35 @@ pub fn build_http_client(cfg: &NetworkConfig) -> CoreResult<Client> {
 /// (e.g. screenshots & API tokens) can never be downgraded to plaintext HTTP via `307`/`308`.
 pub fn build_http_client_no_redirect(cfg: &NetworkConfig) -> CoreResult<Client> {
     build_http_client_inner(cfg, false)
+}
+
+/// Builds a dedicated, redirect-disabled, direct-only (`no_proxy`) `reqwest::Client` for
+/// downloading a single validated result hop with connection-time DNS pinning (`resolve_to_addrs`).
+///
+/// Disabling proxies guarantees that outbound connections cannot bypass local SSRF / DNS
+/// validation via proxy-side DNS resolution, while `resolve_to_addrs` binds TCP connections
+/// strictly to the pre-validated `SocketAddr` list and preserves the original hostname for TLS
+/// SNI and certificate verification.
+pub fn build_pinned_download_client(
+    cfg: &NetworkConfig,
+    pinned_dns: Option<(&str, &[SocketAddr])>,
+) -> CoreResult<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(1)))
+        .read_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .user_agent("Slex/0.1")
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+
+    if let Some((host, addrs)) = pinned_dns
+        && !addrs.is_empty()
+    {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+
+    builder
+        .build()
+        .map_err(|e| CoreError::Network(format!("failed to build download client: {e}")))
 }
 
 fn build_http_client_inner(cfg: &NetworkConfig, follow_redirects: bool) -> CoreResult<Client> {

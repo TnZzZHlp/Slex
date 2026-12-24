@@ -387,6 +387,7 @@ pub enum OcrDraftField {
     Prompt,
     PaddleApiUrl,
     PaddleToken,
+    PaddleModel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -594,6 +595,7 @@ pub enum OcrDraftKind {
     PaddleOcrApi {
         api_url: TextEdit,
         token: TextEdit,
+        model: TextEdit,
         use_doc_orientation_classify: bool,
         use_doc_unwarping: bool,
         use_textline_orientation: bool,
@@ -648,12 +650,14 @@ impl OcrEngineDraft {
             OcrBackendConfig::PaddleOcrApi {
                 api_url,
                 token,
+                model,
                 use_doc_orientation_classify,
                 use_doc_unwarping,
                 use_textline_orientation,
             } => OcrDraftKind::PaddleOcrApi {
                 api_url: TextEdit::new(api_url),
                 token: TextEdit::new(token),
+                model: TextEdit::new(model),
                 use_doc_orientation_classify: *use_doc_orientation_classify,
                 use_doc_unwarping: *use_doc_unwarping,
                 use_textline_orientation: *use_textline_orientation,
@@ -713,12 +717,14 @@ impl OcrEngineDraft {
             OcrDraftKind::PaddleOcrApi {
                 api_url,
                 token,
+                model,
                 use_doc_orientation_classify,
                 use_doc_unwarping,
                 use_textline_orientation,
             } => OcrBackendConfig::PaddleOcrApi {
                 api_url: api_url.text.trim().to_string(),
                 token: token.text.trim().to_string(),
+                model: model.text.trim().to_string(),
                 use_doc_orientation_classify: *use_doc_orientation_classify,
                 use_doc_unwarping: *use_doc_unwarping,
                 use_textline_orientation: *use_textline_orientation,
@@ -802,15 +808,26 @@ impl OcrEngineDraft {
                     ModelDownloadSource::HuggingFace => "HuggingFace",
                 }
             ),
-            OcrDraftKind::PaddleOcrApi { api_url, token, .. } => {
+            OcrDraftKind::PaddleOcrApi {
+                api_url,
+                token,
+                model,
+                ..
+            } => {
                 let url_s = api_url.text.trim();
+                let model_s = model.text.trim();
+                let prefix = if model_s.is_empty() {
+                    "PaddleOCR API".to_string()
+                } else {
+                    format!("PaddleOCR · {model_s}")
+                };
                 if url_s.is_empty() {
-                    return "百度 AI Studio · 未填写 API URL".into();
+                    return format!("{prefix} · 未填写 API URL");
                 }
                 if token.text.trim().is_empty() {
-                    "PaddleOCR API · 无 Token".into()
+                    format!("{prefix} · 无 Token")
                 } else {
-                    format!("PaddleOCR API · Token {}", mask_key(&token.text))
+                    format!("{prefix} · Token {}", mask_key(&token.text))
                 }
             }
             OcrDraftKind::Mock { .. } => "测试引擎 · Mock OCR".into(),
@@ -4793,10 +4810,16 @@ impl SlexAppState {
                             Some("请先填写 Base URL 和视觉模型后再启用此 OCR 来源".into());
                         return;
                     }
-                    OcrDraftKind::PaddleOcrApi { api_url, token, .. } => {
-                        if let Err(err) = slex_core::ocr::paddle_api::validate_paddle_api_url(
+                    OcrDraftKind::PaddleOcrApi {
+                        api_url,
+                        token,
+                        model,
+                        ..
+                    } => {
+                        if let Err(err) = slex_core::ocr::paddle_api::validate_paddle_api_config(
                             &api_url.text,
                             !token.text.trim().is_empty(),
+                            &model.text,
                         ) {
                             self.editing_ocr_engine_id = Some(engine_id.to_string());
                             self.settings_notice = Some(err.to_string());
@@ -4847,6 +4870,10 @@ impl SlexAppState {
                 },
                 OcrDraftField::PaddleToken => match &mut d.kind {
                     OcrDraftKind::PaddleOcrApi { token, .. } => token,
+                    _ => &mut d.name,
+                },
+                OcrDraftField::PaddleModel => match &mut d.kind {
+                    OcrDraftKind::PaddleOcrApi { model, .. } => model,
                     _ => &mut d.name,
                 },
             };
@@ -5006,8 +5033,9 @@ impl SlexAppState {
             OcrPreset::PaddleOcrApi => (
                 false,
                 OcrDraftKind::PaddleOcrApi {
-                    api_url: TextEdit::new(""),
+                    api_url: TextEdit::new("https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"),
                     token: TextEdit::new(""),
+                    model: TextEdit::new("PP-OCRv5"),
                     use_doc_orientation_classify: false,
                     use_doc_unwarping: false,
                     use_textline_orientation: false,

@@ -884,6 +884,7 @@ pub fn ocr_config_fingerprint(
         }
         OcrBackendConfig::PaddleOcrApi {
             api_url,
+            model,
             use_doc_orientation_classify,
             use_doc_unwarping,
             use_textline_orientation,
@@ -891,6 +892,7 @@ pub fn ocr_config_fingerprint(
         } => {
             hash_str(&mut hasher, "paddle_ocr_api");
             hash_str(&mut hasher, api_url.trim_end_matches('/'));
+            hash_str(&mut hasher, model.trim());
             hasher.update(&[
                 u8::from(*use_doc_orientation_classify),
                 u8::from(*use_doc_unwarping),

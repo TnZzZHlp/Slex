@@ -355,16 +355,20 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
                         "已启用的 VLM OCR 引擎缺少接口地址或模型名称".into(),
                     ));
                 }
-                crate::config::OcrBackendConfig::PaddleOcrApi { api_url, token, .. }
-                    if crate::ocr::paddle_api::validate_paddle_api_url(
-                        api_url,
-                        !token.trim().is_empty(),
-                    )
-                    .is_err() =>
+                crate::config::OcrBackendConfig::PaddleOcrApi {
+                    api_url,
+                    token,
+                    model,
+                    ..
+                } if crate::ocr::paddle_api::validate_paddle_api_config(
+                    api_url,
+                    !token.trim().is_empty(),
+                    model,
+                )
+                .is_err() =>
                 {
                     return Err(CoreError::WebDav(
-                        "已启用的 PaddleOCR API 引擎接口地址无效（远程带 Token 须使用 https://）"
-                            .into(),
+                        "已启用的 PaddleOCR API 引擎配置无效（请检查接口地址与模型名称）".into(),
                     ));
                 }
                 _ => {}
@@ -548,6 +552,7 @@ fn validate_ocr_engine_item_table(val: &toml::Value) -> CoreResult<()> {
                 "type",
                 "api_url",
                 "token",
+                "model",
                 "use_doc_orientation_classify",
                 "use_doc_unwarping",
                 "use_textline_orientation",
@@ -2330,6 +2335,7 @@ mod tests {
             kind: OcrBackendConfig::PaddleOcrApi {
                 api_url: "https://aistudio.baidu.com/ocr".into(),
                 token: "tok-secret".into(),
+                model: "PaddleOCR-VL-1.5".into(),
                 use_doc_orientation_classify: true,
                 use_doc_unwarping: false,
                 use_textline_orientation: true,
