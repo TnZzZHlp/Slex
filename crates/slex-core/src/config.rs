@@ -42,6 +42,24 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Migrates legacy persisted configurations in-place before validation.
+    ///
+    /// Specifically, `v0.7.0` configs could save `PaddleOcrApi` entries targeting
+    /// `/api/v2/ocr/jobs` before the `model` field existed. Backfilling `DEFAULT_ASYNC_JOBS_MODEL`
+    /// when `model` is blank keeps local startup and `WebDAV` pull backward-compatible.
+    pub fn migrate_legacy(&mut self) {
+        for eng in &mut self.ocr.engines {
+            if let OcrBackendConfig::PaddleOcrApi {
+                api_url, model, ..
+            } = &mut eng.kind
+                && model.trim().is_empty()
+                && crate::ocr::paddle_api::is_async_jobs_endpoint(api_url)
+            {
+                *model = crate::ocr::paddle_api::DEFAULT_ASYNC_JOBS_MODEL.to_string();
+            }
+        }
+    }
+
     /// Validates structural invariants (unique non-empty provider IDs, sane timeouts, UI bounds).
     pub fn validate(&self) -> CoreResult<()> {
         if self.network.timeout_secs == 0 {
@@ -1160,8 +1178,9 @@ impl ConfigStore {
             Err(e) => return Err(CoreError::Io(e)),
         };
 
-        let cfg = toml::from_str::<AppConfig>(&raw)
+        let mut cfg = toml::from_str::<AppConfig>(&raw)
             .map_err(|e| CoreError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        cfg.migrate_legacy();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1481,5 +1500,42 @@ translate_input = "Alt+Q"
         let mut empty_name = cfg;
         empty_name.prompts.ocr[0].name = "   ".into();
         assert!(empty_name.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_v070_paddle_async_jobs_config_without_model_migrates_on_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let legacy_toml = r#"
+schema_version = 1
+
+[ocr]
+[[ocr.engines]]
+id = "paddle_ocr_api"
+name = "PaddleOCR 官方 API"
+enabled = true
+type = "paddle_ocr_api"
+api_url = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+token = "test-token"
+use_doc_orientation_classify = false
+use_doc_unwarping = false
+use_textline_orientation = false
+"#;
+        fs::write(&path, legacy_toml).unwrap();
+
+        let loaded = ConfigStore::load_or_default(&path).unwrap();
+        let eng = loaded
+            .ocr
+            .engines
+            .iter()
+            .find(|e| e.id == "paddle_ocr_api")
+            .unwrap();
+        match &eng.kind {
+            OcrBackendConfig::PaddleOcrApi { api_url, model, .. } => {
+                assert_eq!(api_url, "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs");
+                assert_eq!(model, "PP-OCRv5");
+            }
+            other => panic!("expected PaddleOcrApi, got {other:?}"),
+        }
     }
 }

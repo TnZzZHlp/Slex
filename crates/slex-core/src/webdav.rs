@@ -341,8 +341,9 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
         validate_prompts_table(prompts_val)?;
     }
 
-    let remote_cfg = toml::from_str::<AppConfig>(raw_text)
+    let mut remote_cfg = toml::from_str::<AppConfig>(raw_text)
         .map_err(|_| CoreError::WebDav("远端配置文件字段类型或结构无效".into()))?;
+    remote_cfg.migrate_legacy();
     // Check enabled VLM OCR / OpenAI required fields before generic validate() so users receive
     // specific Chinese diagnostics while staying symmetrical with AppConfig::validate().
     for eng in &remote_cfg.ocr.engines {
@@ -2367,5 +2368,25 @@ mod tests {
             1,
         );
         assert!(parse_and_merge_pulled_toml(&local, &insecure_toml).is_err());
+
+        // Legacy v0.7.0 remote config with async `/api/v2/ocr/jobs` and NO `model` field must
+        // pull cleanly and backfill the default model (`PP-OCRv5`).
+        let mut legacy_val: toml::Value = toml::from_str(&toml_str).unwrap();
+        let api_tbl = legacy_val["ocr"]["engines"].as_array_mut().unwrap()[2]
+            .as_table_mut()
+            .unwrap();
+        api_tbl.insert(
+            "api_url".into(),
+            toml::Value::String("https://paddleocr.aistudio-app.com/api/v2/ocr/jobs".into()),
+        );
+        api_tbl.remove("model");
+        let legacy_toml = toml::to_string_pretty(&legacy_val).unwrap();
+        let merged_legacy = parse_and_merge_pulled_toml(&local, &legacy_toml).unwrap();
+        match &merged_legacy.ocr.engines[2].kind {
+            OcrBackendConfig::PaddleOcrApi { model, .. } => {
+                assert_eq!(model, "PP-OCRv5");
+            }
+            other => panic!("expected PaddleOcrApi, got {other:?}"),
+        }
     }
 }

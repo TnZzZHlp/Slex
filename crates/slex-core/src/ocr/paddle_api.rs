@@ -20,6 +20,10 @@ use crate::http::{build_pinned_download_client, read_error_body_bounded};
 use crate::ocr::OcrEngine;
 use crate::types::{ImageData, OcrBlock, OcrResult, Rect, validate_http_url};
 
+/// Default model name used for the official async `/api/v2/ocr/jobs` preset and when migrating
+/// pre-`v0.7.1` configurations that saved `/api/v2/ocr/jobs` before the `model` field existed.
+pub const DEFAULT_ASYNC_JOBS_MODEL: &str = "PP-OCRv5";
+
 /// Maximum `PaddleOCR` API OCR result payload size (16 MiB).
 const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum async job submit/poll metadata response size (256 KiB).
