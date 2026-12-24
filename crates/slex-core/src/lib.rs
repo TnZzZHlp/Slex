@@ -14,13 +14,14 @@ pub mod webdav;
 
 pub use cache::{CacheStats, CacheStore, default_cache_path_for_config};
 pub use config::{
-    AppConfig, CacheConfig, ConfigStore, LogLevel, OcrOutputView, OcrPromptPreset, PromptConfig,
-    ProxyMode, SavedWindowPlacement, ThemePreference, TranslationPromptPreset, UiConfig,
-    WebDavConfig,
+    AppConfig, CacheConfig, ConfigStore, LogLevel, ModelDownloadSource, OcrOutputView,
+    OcrPromptPreset, PaddleOcrModelVariant, PromptConfig, ProxyMode, SavedWindowPlacement,
+    ThemePreference, TranslationPromptPreset, UiConfig, WebDavConfig,
+    default_models_dir_for_config,
 };
 pub use error::{CoreError, CoreResult};
 pub use mock::{AppSnapshot, MockScenario, ProviderCardSnapshot, ProviderCardStatus};
-pub use ocr::OcrEngine;
+pub use ocr::{OcrEngine, PaddleOcrModelsSnapshot, PaddleOcrVariantStatus};
 pub use ocr::barcode::{detect_codes, detect_codes_cancellable};
 pub use protocol::{
     BackendCommand, BackendEvent, CacheOpKind, OperationSlot, ProviderDescriptor, TriggerSource,

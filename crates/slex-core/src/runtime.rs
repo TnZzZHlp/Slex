@@ -91,6 +91,14 @@ impl BackendHandle {
         let worker_shutdown = shutdown_token.clone();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<CoreResult<()>>();
 
+        // Fail-closed: only derive a managed local models directory from an explicit private
+        // config/cache directory; never fall back to a shared system temporary directory.
+        let models_dir = cache_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|parent| parent.join("models").join("paddleocr"));
+
         let worker = thread::Builder::new()
             .name("slex-backend".into())
             .spawn(move || {
@@ -138,6 +146,7 @@ impl BackendHandle {
                         config,
                         system_ocr,
                         cache,
+                        models_dir,
                         internal_tx,
                         Arc::clone(&worker_events),
                         wake,
@@ -164,6 +173,7 @@ impl BackendHandle {
                             () = worker_shutdown.cancelled() => {
                                 scheduler.cancel_current();
                                 scheduler.cancel_webdav_for_shutdown();
+                                scheduler.cancel_paddle_ocr_download();
                                 break;
                             }
                             maybe_cmd = cmd_rx.recv() => {
@@ -276,9 +286,26 @@ impl BackendHandle {
                                     BackendCommand::CancelPendingWebDavAutoUpload => {
                                         scheduler.cancel_pending_webdav_auto_upload();
                                     }
+                                    BackendCommand::QueryPaddleOcrModelStatus => {
+                                        scheduler.query_paddle_ocr_model_status();
+                                    }
+                                    BackendCommand::DownloadPaddleOcrModel {
+                                        op_id,
+                                        variant,
+                                        source,
+                                    } => {
+                                        scheduler.start_paddle_ocr_download(op_id, variant, source);
+                                    }
+                                    BackendCommand::CancelPaddleOcrDownload => {
+                                        scheduler.cancel_paddle_ocr_download();
+                                    }
+                                    BackendCommand::DeletePaddleOcrModel { op_id, variant } => {
+                                        scheduler.delete_paddle_ocr_model(op_id, variant);
+                                    }
                                     BackendCommand::Shutdown => {
                                         scheduler.cancel_current();
                                         scheduler.cancel_webdav_for_shutdown();
+                                        scheduler.cancel_paddle_ocr_download();
                                         break;
                                     }
                                 }

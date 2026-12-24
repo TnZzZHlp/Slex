@@ -1837,7 +1837,12 @@ fn multi_openai_translators_and_on_demand_cached_ocr_engines() {
     );
     assert_eq!(
         state::OcrPreset::ALL,
-        [state::OcrPreset::SystemNative, state::OcrPreset::CustomVlm,]
+        [
+            state::OcrPreset::SystemNative,
+            state::OcrPreset::PaddleOcrLocal,
+            state::OcrPreset::PaddleOcrApi,
+            state::OcrPreset::CustomVlm,
+        ]
     );
 
     // 1. Add multiple custom OpenAI-compatible translation providers alongside default empty one.
@@ -4665,4 +4670,169 @@ fn ocr_incremental_codes_render_immediately_while_ocr_running_and_enforce_lifecy
         rt.state.ocr_session.detected_codes[0].content,
         "https://slex.example/early"
     );
+}
+
+#[test]
+fn paddle_ocr_local_and_api_presets_switch_models_validate_and_persist() {
+    use slex_core::{
+        ModelDownloadSource, PaddleOcrModelVariant, PaddleOcrModelsSnapshot,
+        PaddleOcrVariantStatus,
+    };
+
+    let path = temp_config_path("paddle-ocr-presets");
+    let mock = MockPlatform::new();
+    let mut st = SlexAppState::from_config_and_platform(path.clone(), mock.into_services());
+
+    // 1. Add PP-OCRv6 local preset and switch between small and tiny models + mirrors.
+    st.add_ocr_from_preset(state::OcrPreset::PaddleOcrLocal);
+    let local_id = st.draft_ocr_engines.last().unwrap().id.clone();
+    assert_eq!(local_id, "paddle_ocr_local");
+    assert!(st.draft_ocr_engines.last().unwrap().enabled);
+
+    st.set_ocr_draft_paddle_variant(&local_id, PaddleOcrModelVariant::Tiny);
+    st.set_ocr_draft_paddle_download_source(&local_id, ModelDownloadSource::HuggingFace);
+    match &st.draft_ocr_engines.last().unwrap().kind {
+        state::OcrDraftKind::PaddleOcrLocal {
+            variant,
+            download_source,
+        } => {
+            assert_eq!(*variant, PaddleOcrModelVariant::Tiny);
+            assert_eq!(*download_source, ModelDownloadSource::HuggingFace);
+        }
+        other => panic!("expected PaddleOcrLocal draft, got {other:?}"),
+    }
+
+    // Model status & download lifecycle events with end-to-end op_id + seq ordering.
+    st.paddle_download_active = Some(state::PaddleOcrDownloadUiState {
+        op_id: 7,
+        variant: PaddleOcrModelVariant::Tiny,
+        stage: "准备下载".into(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        cancelling: false,
+    });
+
+    // Stale op_id progress must be ignored.
+    assert!(!st.apply_backend_event(BackendEvent::PaddleOcrDownloadProgress {
+        op_id: 6,
+        variant: PaddleOcrModelVariant::Tiny,
+        stage: "stale".into(),
+        downloaded_bytes: 999,
+        total_bytes: Some(1000),
+    }));
+
+    assert!(st.apply_backend_event(BackendEvent::PaddleOcrDownloadProgress {
+        op_id: 7,
+        variant: PaddleOcrModelVariant::Tiny,
+        stage: "下载 PP-OCRv6_tiny 识别模型".into(),
+        downloaded_bytes: 2_000_000,
+        total_bytes: Some(4_000_000),
+    }));
+    assert_eq!(
+        st.paddle_download_active
+            .as_ref()
+            .map(|d| d.downloaded_bytes),
+        Some(2_000_000)
+    );
+
+    // Cancelling when backend is detached MUST NOT stick UI in `cancelling` state (P2-04).
+    st.cancel_paddle_model_download();
+    assert!(!st.paddle_download_active.as_ref().unwrap().cancelling);
+
+    // Once cancelling is accepted by backend, late progress is ignored until Cancelled arrives.
+    st.paddle_download_active.as_mut().unwrap().cancelling = true;
+    assert!(!st.apply_backend_event(BackendEvent::PaddleOcrDownloadProgress {
+        op_id: 7,
+        variant: PaddleOcrModelVariant::Tiny,
+        stage: "late progress".into(),
+        downloaded_bytes: 3_000_000,
+        total_bytes: Some(4_000_000),
+    }));
+    assert!(st.apply_backend_event(BackendEvent::PaddleOcrDownloadCancelled {
+        op_id: 7,
+        variant: PaddleOcrModelVariant::Tiny,
+        seq: 2,
+        status: PaddleOcrModelsSnapshot::default(),
+    }));
+    assert!(st.paddle_download_active.is_none());
+
+    // Start new op_id 8 and complete it with seq 3; older seq 1 status must not overwrite it.
+    st.paddle_download_active = Some(state::PaddleOcrDownloadUiState {
+        op_id: 8,
+        variant: PaddleOcrModelVariant::Tiny,
+        stage: "准备下载".into(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        cancelling: false,
+    });
+    let ready_snapshot = PaddleOcrModelsSnapshot {
+        runtime_ready: true,
+        runtime_size_bytes: 15_000_000,
+        small: PaddleOcrVariantStatus::default(),
+        tiny: PaddleOcrVariantStatus {
+            ready: true,
+            size_bytes: 6_200_000,
+        },
+    };
+    assert!(st.apply_backend_event(BackendEvent::PaddleOcrDownloadCompleted {
+        op_id: 8,
+        variant: PaddleOcrModelVariant::Tiny,
+        seq: 3,
+        status: ready_snapshot,
+    }));
+    assert!(st.paddle_download_active.is_none());
+    assert!(st.paddle_models_status.is_variant_runnable(PaddleOcrModelVariant::Tiny));
+    assert!(!st.paddle_models_status.is_variant_runnable(PaddleOcrModelVariant::Small));
+
+    assert!(st.apply_backend_event(BackendEvent::PaddleOcrModelStatus {
+        seq: 1,
+        status: PaddleOcrModelsSnapshot::default(),
+    }));
+    assert!(st.paddle_models_status.is_variant_runnable(PaddleOcrModelVariant::Tiny));
+
+    // Config load error fail-closed guard blocks new downloads and deletions.
+    st.config_load_error = Some("broken config".into());
+    st.start_paddle_model_download(PaddleOcrModelVariant::Small, ModelDownloadSource::ModelScope);
+    assert!(st.paddle_download_active.is_none());
+    assert!(st.paddle_download_error.is_some());
+    st.config_load_error = None;
+    st.paddle_download_error = None;
+
+    // 2. Add PaddleOCR Official API preset: cannot enable before entering valid URL,
+    //    and remote plaintext http:// with token is rejected.
+    st.add_ocr_from_preset(state::OcrPreset::PaddleOcrApi);
+    let api_id = st.draft_ocr_engines.last().unwrap().id.clone();
+    assert_eq!(api_id, "paddle_ocr_api");
+    assert!(!st.draft_ocr_engines.last().unwrap().enabled);
+
+    st.toggle_ocr_engine_enabled(&api_id);
+    assert!(!st.draft_ocr_engines.last().unwrap().enabled);
+
+    st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleApiUrl)
+        .text = "http://remote.example.com/ocr".into();
+    st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleToken)
+        .text = "test-access-token".into();
+    st.toggle_ocr_engine_enabled(&api_id);
+    assert!(!st.draft_ocr_engines.last().unwrap().enabled);
+
+    st.ocr_draft_edit_field_mut(&api_id, state::OcrDraftField::PaddleApiUrl)
+        .text = "https://example.aistudio.baidu.com/ocr".into();
+    st.toggle_ocr_draft_paddle_api_flag(&api_id, state::PaddleApiFlag::DocOrientation);
+    st.toggle_ocr_engine_enabled(&api_id);
+    assert!(st.draft_ocr_engines.last().unwrap().enabled);
+
+    // 3. Adding a second local engine generates a distinct unique ID.
+    st.add_ocr_from_preset(state::OcrPreset::PaddleOcrLocal);
+    assert_eq!(st.draft_ocr_engines.last().unwrap().id, "paddle_ocr_local_2");
+
+    // 3. Persist draft engines into config and reload to verify TOML roundtrip.
+    let mut candidate = st.config.clone();
+    candidate.ocr.engines = st
+        .draft_ocr_engines
+        .iter()
+        .map(state::OcrEngineDraft::to_config)
+        .collect();
+    slex_core::ConfigStore::save_atomic(&path, &candidate).expect("save config");
+    let reloaded = slex_core::ConfigStore::load_or_default(&path).expect("reload config");
+    assert_eq!(reloaded.ocr.engines, candidate.ocr.engines);
 }

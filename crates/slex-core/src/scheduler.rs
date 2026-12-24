@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,10 +11,18 @@ use crate::cache::{
     CacheStats, CacheStore, CachedOcrEntry, ocr_cache_key, ocr_config_fingerprint,
     translation_cache_key, translator_config_fingerprint,
 };
-use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
+use crate::config::{
+    AppConfig, ModelDownloadSource, NetworkConfig, PaddleOcrModelVariant, WebDavConfig,
+};
 use crate::error::CoreResult;
-use crate::http::build_http_client;
-use crate::ocr::{BuiltOcrEngine, OcrEngine, build_ocr_engine, detect_codes_cancellable};
+use crate::http::{build_http_client, build_http_client_no_redirect};
+use crate::ocr::paddle_models::{
+    PaddleOcrModelsSnapshot, delete_variant_models, download_variant_and_runtime,
+    inspect_models_snapshot,
+};
+use crate::ocr::{
+    BuiltOcrEngine, OcrEngine, PaddleOcrModelRegistry, build_ocr_engine, detect_codes_cancellable,
+};
 use crate::protocol::{BackendEvent, CacheOpKind, OperationSlot, TriggerSource, WebDavOpKind};
 use crate::text::{TextCleanOptions, clean_text};
 use crate::translator::{StreamSink, TranslateRequest, Translator, build_translator};
@@ -280,6 +289,38 @@ pub(crate) enum InternalEvent {
     WebDavOpCancelled {
         request_id: u64,
     },
+    PaddleOcrModelStatus {
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadProgress {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        stage: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    PaddleOcrDownloadCompleted {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadCancelled {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadFailed {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        status: PaddleOcrModelsSnapshot,
+        error: String,
+    },
+    PaddleOcrDeleteFailed {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        status: PaddleOcrModelsSnapshot,
+        error: String,
+    },
 }
 
 struct ActiveWebDavOp {
@@ -379,6 +420,12 @@ pub struct Scheduler {
     pending_webdav_manual: Option<PendingWebDavOp>,
     pending_webdav_auto_upload: Option<(u64, Box<AppConfig>)>,
 
+    models_dir: Option<PathBuf>,
+    paddle_registry: Arc<PaddleOcrModelRegistry>,
+    paddle_fs_lock: Arc<tokio::sync::Mutex<()>>,
+    paddle_status_seq: u64,
+    active_paddle_download: Option<(u64, CancellationToken)>,
+
     next_id: u64,
     active_translation: Option<ActiveOperation>,
     active_ocr_op: Option<ActiveOperation>,
@@ -395,11 +442,18 @@ impl Scheduler {
         config: AppConfig,
         system_ocr: Option<Arc<dyn OcrEngine>>,
         cache: CacheBackend,
+        models_dir: Option<PathBuf>,
         internal_tx: mpsc::Sender<InternalEvent>,
         event_queue: Arc<EventQueue>,
         wake: Option<WakeCallback>,
     ) -> CoreResult<Self> {
-        let (translators, ocr_engines) = build_runtime_engines(&config, system_ocr.as_ref())?;
+        let paddle_registry = Arc::new(PaddleOcrModelRegistry::new());
+        let (translators, ocr_engines) = build_runtime_engines(
+            &config,
+            system_ocr.as_ref(),
+            models_dir.as_deref(),
+            &paddle_registry,
+        )?;
         let cache_writer_tx = match &cache {
             CacheBackend::Ready(store) => Some(spawn_cache_write_worker(
                 Arc::clone(store),
@@ -419,6 +473,11 @@ impl Scheduler {
             webdav_in_flight: None,
             pending_webdav_manual: None,
             pending_webdav_auto_upload: None,
+            models_dir,
+            paddle_registry,
+            paddle_fs_lock: Arc::new(tokio::sync::Mutex::new(())),
+            paddle_status_seq: 0,
+            active_paddle_download: None,
             next_id: 1,
             active_translation: None,
             active_ocr_op: None,
@@ -742,7 +801,12 @@ impl Scheduler {
     /// Transactionally validates and builds new engines before replacing active configuration.
     /// On error, existing config and engines remain untouched and `ConfigUpdateFailed` is emitted.
     pub fn update_config(&mut self, tx_id: u64, new_config: AppConfig) {
-        match build_runtime_engines(&new_config, self.system_ocr.as_ref()) {
+        match build_runtime_engines(
+            &new_config,
+            self.system_ocr.as_ref(),
+            self.models_dir.as_deref(),
+            &self.paddle_registry,
+        ) {
             Ok((translators, ocr_engines)) => {
                 if self.config.cache.enabled != new_config.cache.enabled {
                     // Advance generation on ANY enable/disable transition so operations started
@@ -809,6 +873,204 @@ impl Scheduler {
         {
             wake();
         }
+    }
+
+    const fn alloc_paddle_status_seq(&mut self) -> u64 {
+        self.paddle_status_seq = self.paddle_status_seq.saturating_add(1);
+        self.paddle_status_seq
+    }
+
+    pub fn query_paddle_ocr_model_status(&mut self) {
+        let Some(models_dir) = self.models_dir.clone() else {
+            let seq = self.alloc_paddle_status_seq();
+            self.commit(BackendEvent::PaddleOcrModelStatus {
+                seq,
+                status: PaddleOcrModelsSnapshot::default(),
+            });
+            return;
+        };
+        let fs_lock = Arc::clone(&self.paddle_fs_lock);
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let _guard = fs_lock.lock().await;
+            let status = tokio::task::spawn_blocking(move || inspect_models_snapshot(&models_dir))
+                .await
+                .unwrap_or_default();
+            let _ = internal_tx
+                .send(InternalEvent::PaddleOcrModelStatus { status })
+                .await;
+        });
+    }
+
+    pub fn start_paddle_ocr_download(
+        &mut self,
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        source: ModelDownloadSource,
+    ) {
+        if let Some((_, prev_cancel)) = self.active_paddle_download.take() {
+            prev_cancel.cancel();
+        }
+        let Some(models_dir) = self.models_dir.clone() else {
+            let seq = self.alloc_paddle_status_seq();
+            self.commit(BackendEvent::PaddleOcrDownloadFailed {
+                op_id,
+                variant,
+                seq,
+                status: PaddleOcrModelsSnapshot::default(),
+                error: "未配置安全的本地模型目录（可能配置文件加载失败），已禁止下载模型".into(),
+            });
+            return;
+        };
+
+        let http = match build_http_client(&self.config.network) {
+            Ok(client) => client,
+            Err(err) => {
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrDownloadFailed {
+                    op_id,
+                    variant,
+                    seq,
+                    status: PaddleOcrModelsSnapshot::default(),
+                    error: format!("初始化网络客户端失败: {err}"),
+                });
+                return;
+            }
+        };
+
+        let cancel = CancellationToken::new();
+        self.active_paddle_download = Some((op_id, cancel.clone()));
+
+        let fs_lock = Arc::clone(&self.paddle_fs_lock);
+        let registry = Arc::clone(&self.paddle_registry);
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            // Serialize all filesystem mutations (download / delete) so cancelled tasks finish
+            // cleanup before the next task touches disk.
+            let _fs_guard = fs_lock.lock().await;
+            let progress_tx = internal_tx.clone();
+            let res = download_variant_and_runtime(
+                &http,
+                &models_dir,
+                variant,
+                source,
+                &cancel,
+                move |upd| {
+                    let _ = progress_tx.try_send(InternalEvent::PaddleOcrDownloadProgress {
+                        op_id,
+                        variant,
+                        stage: upd.stage,
+                        downloaded_bytes: upd.downloaded_bytes,
+                        total_bytes: upd.total_bytes,
+                    });
+                },
+            )
+            .await;
+
+            match res {
+                Ok(status) => {
+                    registry.invalidate(variant).await;
+                    let _ = internal_tx
+                        .send(InternalEvent::PaddleOcrDownloadCompleted {
+                            op_id,
+                            variant,
+                            status,
+                        })
+                        .await;
+                }
+                Err(err) if err.is_cancelled() => {
+                    let status =
+                        tokio::task::spawn_blocking(move || inspect_models_snapshot(&models_dir))
+                            .await
+                            .unwrap_or_default();
+                    let _ = internal_tx
+                        .send(InternalEvent::PaddleOcrDownloadCancelled {
+                            op_id,
+                            variant,
+                            status,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let status =
+                        tokio::task::spawn_blocking(move || inspect_models_snapshot(&models_dir))
+                            .await
+                            .unwrap_or_default();
+                    let _ = internal_tx
+                        .send(InternalEvent::PaddleOcrDownloadFailed {
+                            op_id,
+                            variant,
+                            status,
+                            error: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    pub fn cancel_paddle_ocr_download(&mut self) {
+        if let Some((_, cancel)) = &self.active_paddle_download {
+            cancel.cancel();
+        }
+    }
+
+    pub fn delete_paddle_ocr_model(&mut self, op_id: u64, variant: PaddleOcrModelVariant) {
+        self.cancel_paddle_ocr_download();
+        let Some(models_dir) = self.models_dir.clone() else {
+            let seq = self.alloc_paddle_status_seq();
+            self.commit(BackendEvent::PaddleOcrDeleteFailed {
+                op_id,
+                variant,
+                seq,
+                status: PaddleOcrModelsSnapshot::default(),
+                error: "未配置安全的本地模型目录，已禁止删除模型".into(),
+            });
+            return;
+        };
+        let fs_lock = Arc::clone(&self.paddle_fs_lock);
+        let registry = Arc::clone(&self.paddle_registry);
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let _fs_guard = fs_lock.lock().await;
+            let (del_res, status) = registry
+                .with_variant_exclusive(variant, || async move {
+                    tokio::task::spawn_blocking(move || {
+                        let res = delete_variant_models(&models_dir, variant);
+                        let snap = inspect_models_snapshot(&models_dir);
+                        (res, snap)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            Err(crate::error::CoreError::Ocr(format!(
+                                "删除模型任务异常: {e}"
+                            ))),
+                            PaddleOcrModelsSnapshot::default(),
+                        )
+                    })
+                })
+                .await;
+
+            match del_res {
+                Ok(()) => {
+                    let _ = internal_tx
+                        .send(InternalEvent::PaddleOcrModelStatus { status })
+                        .await;
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to delete PP-OCRv6 model files");
+                    let _ = internal_tx
+                        .send(InternalEvent::PaddleOcrDeleteFailed {
+                            op_id,
+                            variant,
+                            status,
+                            error: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
     }
 
     /// Cancels any active operation (both OCR and translation) and invalidates its generation.
@@ -1725,6 +1987,108 @@ impl Scheduler {
                     self.drain_next_webdav_op();
                 }
             }
+            InternalEvent::PaddleOcrModelStatus { status } => {
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrModelStatus { seq, status });
+            }
+            InternalEvent::PaddleOcrDownloadProgress {
+                op_id,
+                variant,
+                stage,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if self
+                    .active_paddle_download
+                    .as_ref()
+                    .is_some_and(|(active_op, _)| *active_op == op_id)
+                {
+                    self.commit(BackendEvent::PaddleOcrDownloadProgress {
+                        op_id,
+                        variant,
+                        stage,
+                        downloaded_bytes,
+                        total_bytes,
+                    });
+                }
+            }
+            InternalEvent::PaddleOcrDownloadCompleted {
+                op_id,
+                variant,
+                status,
+            } => {
+                if self
+                    .active_paddle_download
+                    .as_ref()
+                    .is_some_and(|(active_op, _)| *active_op == op_id)
+                {
+                    self.active_paddle_download = None;
+                }
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrDownloadCompleted {
+                    op_id,
+                    variant,
+                    seq,
+                    status,
+                });
+            }
+            InternalEvent::PaddleOcrDownloadCancelled {
+                op_id,
+                variant,
+                status,
+            } => {
+                if self
+                    .active_paddle_download
+                    .as_ref()
+                    .is_some_and(|(active_op, _)| *active_op == op_id)
+                {
+                    self.active_paddle_download = None;
+                }
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrDownloadCancelled {
+                    op_id,
+                    variant,
+                    seq,
+                    status,
+                });
+            }
+            InternalEvent::PaddleOcrDownloadFailed {
+                op_id,
+                variant,
+                status,
+                error,
+            } => {
+                if self
+                    .active_paddle_download
+                    .as_ref()
+                    .is_some_and(|(active_op, _)| *active_op == op_id)
+                {
+                    self.active_paddle_download = None;
+                }
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrDownloadFailed {
+                    op_id,
+                    variant,
+                    seq,
+                    status,
+                    error,
+                });
+            }
+            InternalEvent::PaddleOcrDeleteFailed {
+                op_id,
+                variant,
+                status,
+                error,
+            } => {
+                let seq = self.alloc_paddle_status_seq();
+                self.commit(BackendEvent::PaddleOcrDeleteFailed {
+                    op_id,
+                    variant,
+                    seq,
+                    status,
+                    error,
+                });
+            }
         }
     }
 
@@ -1789,9 +2153,12 @@ type BuiltEngines = (Vec<BuiltTranslator>, Vec<ScheduledOcrEngine>);
 fn build_runtime_engines(
     config: &AppConfig,
     system_ocr: Option<&Arc<dyn OcrEngine>>,
+    models_dir: Option<&Path>,
+    paddle_registry: &Arc<PaddleOcrModelRegistry>,
 ) -> CoreResult<BuiltEngines> {
     config.validate()?;
     let http = build_http_client(&config.network)?;
+    let http_no_redirect = build_http_client_no_redirect(&config.network)?;
     let translators = config
         .translators
         .iter()
@@ -1803,13 +2170,19 @@ fn build_runtime_engines(
         .collect();
 
     // Only allow skipping `SystemNative` without an injected platform OCR backend;
-    // explicit VLM / Mock configuration errors on enabled engines MUST surface and roll back updates.
+    // explicit VLM / Mock / PaddleOCR configuration errors on enabled engines MUST surface and roll back updates.
     let native_backend = system_ocr.map(|e| (e.id(), e.name()));
     let mut ocr_engines = Vec::new();
     for entry in config.ocr.engines.iter().filter(|e| e.enabled) {
-        if let Some(built) =
-            build_ocr_engine(entry, &config.prompts, http.clone(), system_ocr.cloned())?
-        {
+        if let Some(built) = build_ocr_engine(
+            entry,
+            &config.prompts,
+            http.clone(),
+            http_no_redirect.clone(),
+            system_ocr.cloned(),
+            models_dir,
+            Arc::clone(paddle_registry),
+        )? {
             ocr_engines.push(ScheduledOcrEngine {
                 built,
                 fingerprint: ocr_config_fingerprint(entry, &config.prompts, native_backend),
@@ -2358,6 +2731,7 @@ mod barcode_concurrency_tests {
             cfg,
             None,
             CacheBackend::Unconfigured,
+            None,
             internal_tx,
             Arc::clone(&event_queue),
             None,

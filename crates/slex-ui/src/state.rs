@@ -13,9 +13,10 @@ use slex_core::config::{
 use slex_core::webdav::{WebDavTargetIdentity, parse_and_merge_pulled_toml, syncable_config_hash};
 use slex_core::{
     AppConfig, AttemptId, BackendCommand, BackendEvent, BackendHandle, CacheOpKind, CacheStats,
-    ConfigStore, DetectedCode, ImageData, Language, LogLevel, OcrMode, OcrOutputView,
-    OperationSlot, ProxyMode, Rect, RequestId, SavedWindowPlacement, ThemePreference,
-    TriggerSource, WebDavConfig, WebDavOpKind, validate_http_url,
+    ConfigStore, DetectedCode, ImageData, Language, LogLevel, ModelDownloadSource, OcrMode,
+    OcrOutputView, OperationSlot, PaddleOcrModelVariant, PaddleOcrModelsSnapshot, ProxyMode, Rect,
+    RequestId, SavedWindowPlacement, ThemePreference, TriggerSource, WebDavConfig, WebDavOpKind,
+    validate_http_url,
 };
 use slex_platform::{PlatformServices, ScreenFrame};
 
@@ -206,6 +207,7 @@ pub struct ProviderItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OcrGroup {
     Local,
+    CloudApi,
     Vlm,
 }
 
@@ -213,6 +215,7 @@ impl OcrGroup {
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Local => "本地",
+            Self::CloudApi => "云端",
             Self::Vlm => "VLM",
         }
     }
@@ -382,6 +385,25 @@ pub enum OcrDraftField {
     ApiKey,
     Model,
     Prompt,
+    PaddleApiUrl,
+    PaddleToken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaddleApiFlag {
+    DocOrientation,
+    DocUnwarping,
+    TextlineOrientation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaddleOcrDownloadUiState {
+    pub op_id: u64,
+    pub variant: PaddleOcrModelVariant,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub cancelling: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,15 +524,24 @@ impl TranslatorPreset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OcrPreset {
     SystemNative,
+    PaddleOcrLocal,
+    PaddleOcrApi,
     CustomVlm,
 }
 
 impl OcrPreset {
-    pub const ALL: [Self; 2] = [Self::SystemNative, Self::CustomVlm];
+    pub const ALL: [Self; 4] = [
+        Self::SystemNative,
+        Self::PaddleOcrLocal,
+        Self::PaddleOcrApi,
+        Self::CustomVlm,
+    ];
 
     pub const fn menu_label(self) -> &'static str {
         match self {
             Self::SystemNative => "系统原生 OCR（离线）",
+            Self::PaddleOcrLocal => "PP-OCRv6 本地离线（Small / Tiny）",
+            Self::PaddleOcrApi => "PaddleOCR 官方 API（百度 AI Studio）",
             Self::CustomVlm => "自定义视觉模型 · OpenAI 兼容 VLM",
         }
     }
@@ -518,6 +549,8 @@ impl OcrPreset {
     pub const fn default_name(self) -> &'static str {
         match self {
             Self::SystemNative => default_system_ocr_name(),
+            Self::PaddleOcrLocal => "PP-OCRv6 本地",
+            Self::PaddleOcrApi => "PaddleOCR 官方 API",
             Self::CustomVlm => "VLM OCR",
         }
     }
@@ -525,12 +558,18 @@ impl OcrPreset {
     pub const fn id_prefix(self) -> &'static str {
         match self {
             Self::SystemNative => "system_native",
+            Self::PaddleOcrLocal => "paddle_ocr_local",
+            Self::PaddleOcrApi => "paddle_ocr_api",
             Self::CustomVlm => "vlm_custom",
         }
     }
 
     pub const fn is_local(self) -> bool {
-        matches!(self, Self::SystemNative)
+        matches!(self, Self::SystemNative | Self::PaddleOcrLocal)
+    }
+
+    pub const fn is_vlm(self) -> bool {
+        matches!(self, Self::CustomVlm)
     }
 }
 
@@ -547,6 +586,17 @@ pub enum OcrDraftKind {
         model: TextEdit,
         prompt: TextEdit,
         active_prompt_id: Option<String>,
+    },
+    PaddleOcrLocal {
+        variant: PaddleOcrModelVariant,
+        download_source: ModelDownloadSource,
+    },
+    PaddleOcrApi {
+        api_url: TextEdit,
+        token: TextEdit,
+        use_doc_orientation_classify: bool,
+        use_doc_unwarping: bool,
+        use_textline_orientation: bool,
     },
     Mock {
         fixed_text: String,
@@ -587,6 +637,26 @@ impl OcrEngineDraft {
                 model: TextEdit::new(model),
                 prompt: TextEdit::new(prompt),
                 active_prompt_id: active_prompt_id.clone(),
+            },
+            OcrBackendConfig::PaddleOcrLocal {
+                variant,
+                download_source,
+            } => OcrDraftKind::PaddleOcrLocal {
+                variant: *variant,
+                download_source: *download_source,
+            },
+            OcrBackendConfig::PaddleOcrApi {
+                api_url,
+                token,
+                use_doc_orientation_classify,
+                use_doc_unwarping,
+                use_textline_orientation,
+            } => OcrDraftKind::PaddleOcrApi {
+                api_url: TextEdit::new(api_url),
+                token: TextEdit::new(token),
+                use_doc_orientation_classify: *use_doc_orientation_classify,
+                use_doc_unwarping: *use_doc_unwarping,
+                use_textline_orientation: *use_textline_orientation,
             },
             OcrBackendConfig::Mock { fixed_text } => OcrDraftKind::Mock {
                 fixed_text: fixed_text.clone(),
@@ -633,6 +703,26 @@ impl OcrEngineDraft {
                     active_prompt_id: active_prompt_id.clone(),
                 }
             }
+            OcrDraftKind::PaddleOcrLocal {
+                variant,
+                download_source,
+            } => OcrBackendConfig::PaddleOcrLocal {
+                variant: *variant,
+                download_source: *download_source,
+            },
+            OcrDraftKind::PaddleOcrApi {
+                api_url,
+                token,
+                use_doc_orientation_classify,
+                use_doc_unwarping,
+                use_textline_orientation,
+            } => OcrBackendConfig::PaddleOcrApi {
+                api_url: api_url.text.trim().to_string(),
+                token: token.text.trim().to_string(),
+                use_doc_orientation_classify: *use_doc_orientation_classify,
+                use_doc_unwarping: *use_doc_unwarping,
+                use_textline_orientation: *use_textline_orientation,
+            },
             OcrDraftKind::Mock { fixed_text } => OcrBackendConfig::Mock {
                 fixed_text: fixed_text.clone(),
             },
@@ -654,6 +744,8 @@ impl OcrEngineDraft {
         match &self.kind {
             OcrDraftKind::SystemNative { .. } => "系统原生",
             OcrDraftKind::VlmOpenAi { .. } => "VLM · OpenAI 兼容",
+            OcrDraftKind::PaddleOcrLocal { .. } => "PP-OCRv6 本地",
+            OcrDraftKind::PaddleOcrApi { .. } => "PaddleOCR 官方 API",
             OcrDraftKind::Mock { .. } => "Mock",
         }
     }
@@ -697,6 +789,28 @@ impl OcrEngineDraft {
                     }
                 } else {
                     format!("{model_disp} · Key {}", mask_key(&api_key.text))
+                }
+            }
+            OcrDraftKind::PaddleOcrLocal {
+                variant,
+                download_source,
+            } => format!(
+                "离线 ONNX · {} · 源：{}",
+                variant.short_label(),
+                match download_source {
+                    ModelDownloadSource::ModelScope => "ModelScope",
+                    ModelDownloadSource::HuggingFace => "HuggingFace",
+                }
+            ),
+            OcrDraftKind::PaddleOcrApi { api_url, token, .. } => {
+                let url_s = api_url.text.trim();
+                if url_s.is_empty() {
+                    return "百度 AI Studio · 未填写 API URL".into();
+                }
+                if token.text.trim().is_empty() {
+                    "PaddleOCR API · 无 Token".into()
+                } else {
+                    format!("PaddleOCR API · Token {}", mask_key(&token.text))
                 }
             }
             OcrDraftKind::Mock { .. } => "测试引擎 · Mock OCR".into(),
@@ -1221,6 +1335,11 @@ pub struct SlexAppState {
     pub mini_notice: Option<String>,
     pub ocr_notice: Option<String>,
     pub settings_notice: Option<String>,
+    pub paddle_models_status: PaddleOcrModelsSnapshot,
+    pub paddle_status_seq: u64,
+    pub next_paddle_op_id: u64,
+    pub paddle_download_active: Option<PaddleOcrDownloadUiState>,
+    pub paddle_download_error: Option<(PaddleOcrModelVariant, String)>,
     pub clock_now: f64,
 }
 
@@ -1531,6 +1650,11 @@ impl SlexAppState {
             mini_notice: None,
             ocr_notice: None,
             settings_notice: initial_autostart_notice,
+            paddle_models_status: PaddleOcrModelsSnapshot::default(),
+            paddle_status_seq: 0,
+            next_paddle_op_id: 1,
+            paddle_download_active: None,
+            paddle_download_error: None,
             clock_now: 0.0,
         };
         st.last_observed_candidate = st.build_candidate_config();
@@ -3156,6 +3280,99 @@ impl SlexAppState {
         self.rerun_ocr_for_active_engine(img, mode, true);
     }
 
+    fn alloc_paddle_op_id(&mut self) -> u64 {
+        let id = self.next_paddle_op_id.max(1);
+        self.next_paddle_op_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Queries the backend for on-disk PP-OCRv6 model & ONNX Runtime readiness.
+    pub fn request_paddle_model_status(&mut self) {
+        if self.is_demo_scene || self.config_load_error.is_some() {
+            return;
+        }
+        let _ = self.send_backend_cmd_to(
+            BackendCommand::QueryPaddleOcrModelStatus,
+            NoticeTarget::Settings,
+        );
+    }
+
+    /// Starts downloading ONNX Runtime (if missing) and PP-OCRv6 model weights for `variant`.
+    pub fn start_paddle_model_download(
+        &mut self,
+        variant: PaddleOcrModelVariant,
+        source: ModelDownloadSource,
+    ) {
+        if self.is_demo_scene {
+            return;
+        }
+        if self.config_load_error.is_some() {
+            let msg = "配置文件加载失败，已禁止下载本地 OCR 模型".to_string();
+            self.paddle_download_error = Some((variant, msg.clone()));
+            self.settings_notice = Some(msg);
+            return;
+        }
+        let op_id = self.alloc_paddle_op_id();
+        self.paddle_download_error = None;
+        self.paddle_download_active = Some(PaddleOcrDownloadUiState {
+            op_id,
+            variant,
+            stage: format!("准备下载 {}", variant.short_label()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            cancelling: false,
+        });
+        if !self.send_backend_cmd_to(
+            BackendCommand::DownloadPaddleOcrModel {
+                op_id,
+                variant,
+                source,
+            },
+            NoticeTarget::Settings,
+        ) {
+            self.paddle_download_active = None;
+            self.paddle_download_error = Some((variant, "后端未就绪，无法启动下载".into()));
+        }
+    }
+
+    /// Cancels any active PP-OCRv6 model download (enters `cancelling` state only after the
+    /// command is accepted by the backend queue, so the user can retry if the queue is full).
+    pub fn cancel_paddle_model_download(&mut self) {
+        if self.is_demo_scene {
+            return;
+        }
+        if self.send_backend_cmd_to(
+            BackendCommand::CancelPaddleOcrDownload,
+            NoticeTarget::Settings,
+        ) && let Some(active) = self.paddle_download_active.as_mut()
+        {
+            active.cancelling = true;
+            active.stage = "正在取消下载并清理临时文件...".into();
+        }
+    }
+
+    /// Deletes on-disk PP-OCRv6 model weights for `variant`.
+    pub fn delete_paddle_model(&mut self, variant: PaddleOcrModelVariant) {
+        if self.is_demo_scene {
+            return;
+        }
+        if self.config_load_error.is_some() {
+            let msg = "配置文件加载失败，已禁止删除本地 OCR 模型".to_string();
+            self.paddle_download_error = Some((variant, msg.clone()));
+            self.settings_notice = Some(msg);
+            return;
+        }
+        let op_id = self.alloc_paddle_op_id();
+        if let Some(active) = self.paddle_download_active.as_mut() {
+            active.cancelling = true;
+        }
+        self.paddle_download_error = None;
+        let _ = self.send_backend_cmd_to(
+            BackendCommand::DeletePaddleOcrModel { op_id, variant },
+            NoticeTarget::Settings,
+        );
+    }
+
     /// Queries the backend for up-to-date SQLite cache statistics.
     pub fn request_cache_stats(&mut self) {
         if self.is_demo_scene {
@@ -4566,16 +4783,28 @@ impl SlexAppState {
             .iter_mut()
             .find(|item| item.id == engine_id)
         {
-            if !d.enabled
-                && let OcrDraftKind::VlmOpenAi {
-                    base_url, model, ..
-                } = &d.kind
-                && (base_url.text.trim().is_empty() || model.text.trim().is_empty())
-            {
-                self.editing_ocr_engine_id = Some(engine_id.to_string());
-                self.settings_notice =
-                    Some("请先填写 Base URL 和视觉模型后再启用此 OCR 来源".into());
-                return;
+            if !d.enabled {
+                match &d.kind {
+                    OcrDraftKind::VlmOpenAi {
+                        base_url, model, ..
+                    } if base_url.text.trim().is_empty() || model.text.trim().is_empty() => {
+                        self.editing_ocr_engine_id = Some(engine_id.to_string());
+                        self.settings_notice =
+                            Some("请先填写 Base URL 和视觉模型后再启用此 OCR 来源".into());
+                        return;
+                    }
+                    OcrDraftKind::PaddleOcrApi { api_url, token, .. } => {
+                        if let Err(err) = slex_core::ocr::paddle_api::validate_paddle_api_url(
+                            &api_url.text,
+                            !token.text.trim().is_empty(),
+                        ) {
+                            self.editing_ocr_engine_id = Some(engine_id.to_string());
+                            self.settings_notice = Some(err.to_string());
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
             }
             d.enabled = !d.enabled;
             self.draft_revision = self.draft_revision.wrapping_add(1);
@@ -4612,9 +4841,89 @@ impl SlexAppState {
                     OcrDraftKind::VlmOpenAi { prompt, .. } => prompt,
                     _ => &mut d.name,
                 },
+                OcrDraftField::PaddleApiUrl => match &mut d.kind {
+                    OcrDraftKind::PaddleOcrApi { api_url, .. } => api_url,
+                    _ => &mut d.name,
+                },
+                OcrDraftField::PaddleToken => match &mut d.kind {
+                    OcrDraftKind::PaddleOcrApi { token, .. } => token,
+                    _ => &mut d.name,
+                },
             };
         }
         &mut self.scratch_edit
+    }
+
+    pub fn set_ocr_draft_paddle_variant(
+        &mut self,
+        engine_id: &str,
+        variant: PaddleOcrModelVariant,
+    ) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+        if let Some(d) = self
+            .draft_ocr_engines
+            .iter_mut()
+            .find(|item| item.id == engine_id)
+            && let OcrDraftKind::PaddleOcrLocal { variant: v, .. } = &mut d.kind
+        {
+            *v = variant;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
+        self.settings_dropdown = None;
+    }
+
+    pub fn set_ocr_draft_paddle_download_source(
+        &mut self,
+        engine_id: &str,
+        source: ModelDownloadSource,
+    ) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+        if let Some(d) = self
+            .draft_ocr_engines
+            .iter_mut()
+            .find(|item| item.id == engine_id)
+            && let OcrDraftKind::PaddleOcrLocal {
+                download_source: s, ..
+            } = &mut d.kind
+        {
+            *s = source;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
+        self.settings_dropdown = None;
+    }
+
+    pub fn toggle_ocr_draft_paddle_api_flag(&mut self, engine_id: &str, flag: PaddleApiFlag) {
+        if self.config_save_state == ConfigSaveState::Applying {
+            return;
+        }
+        if let Some(d) = self
+            .draft_ocr_engines
+            .iter_mut()
+            .find(|item| item.id == engine_id)
+            && let OcrDraftKind::PaddleOcrApi {
+                use_doc_orientation_classify,
+                use_doc_unwarping,
+                use_textline_orientation,
+                ..
+            } = &mut d.kind
+        {
+            match flag {
+                PaddleApiFlag::DocOrientation => {
+                    *use_doc_orientation_classify = !*use_doc_orientation_classify;
+                }
+                PaddleApiFlag::DocUnwarping => {
+                    *use_doc_unwarping = !*use_doc_unwarping;
+                }
+                PaddleApiFlag::TextlineOrientation => {
+                    *use_textline_orientation = !*use_textline_orientation;
+                }
+            }
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
     }
 
     pub fn set_ocr_draft_native_lang(&mut self, engine_id: &str, lang_idx: usize) {
@@ -4687,6 +4996,23 @@ impl SlexAppState {
                     custom_language_hint: None,
                 },
             ),
+            OcrPreset::PaddleOcrLocal => (
+                true,
+                OcrDraftKind::PaddleOcrLocal {
+                    variant: PaddleOcrModelVariant::Small,
+                    download_source: ModelDownloadSource::ModelScope,
+                },
+            ),
+            OcrPreset::PaddleOcrApi => (
+                false,
+                OcrDraftKind::PaddleOcrApi {
+                    api_url: TextEdit::new(""),
+                    token: TextEdit::new(""),
+                    use_doc_orientation_classify: false,
+                    use_doc_unwarping: false,
+                    use_textline_orientation: false,
+                },
+            ),
             OcrPreset::CustomVlm => (
                 false,
                 OcrDraftKind::VlmOpenAi {
@@ -4709,6 +5035,9 @@ impl SlexAppState {
         self.editing_ocr_engine_id = Some(id);
         self.settings_dropdown = None;
         self.settings_notice = None;
+        if matches!(preset, OcrPreset::PaddleOcrLocal) {
+            self.request_paddle_model_status();
+        }
     }
 
     pub fn delete_draft_ocr_engine(&mut self, engine_id: &str) {
@@ -7259,6 +7588,111 @@ impl SlexAppState {
                 }
                 true
             }
+            BackendEvent::PaddleOcrModelStatus { seq, status } => {
+                if seq >= self.paddle_status_seq {
+                    self.paddle_status_seq = seq;
+                    self.paddle_models_status = status;
+                }
+                true
+            }
+            BackendEvent::PaddleOcrDownloadProgress {
+                op_id,
+                variant,
+                stage,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                // Strictly ignore stale/out-of-order progress events from cancelled or older ops.
+                let Some(active) = self.paddle_download_active.as_mut() else {
+                    return false;
+                };
+                if active.op_id != op_id || active.cancelling {
+                    return false;
+                }
+                active.variant = variant;
+                active.stage = stage;
+                active.downloaded_bytes = downloaded_bytes;
+                active.total_bytes = total_bytes;
+                true
+            }
+            BackendEvent::PaddleOcrDownloadCompleted {
+                op_id,
+                variant,
+                seq,
+                status,
+            } => {
+                if seq >= self.paddle_status_seq {
+                    self.paddle_status_seq = seq;
+                    self.paddle_models_status = status;
+                }
+                if self
+                    .paddle_download_active
+                    .as_ref()
+                    .is_some_and(|a| a.op_id == op_id)
+                {
+                    self.paddle_download_active = None;
+                    self.paddle_download_error = None;
+                    self.settings_notice =
+                        Some(format!("{} 模型已下载完成并就绪", variant.short_label()));
+                }
+                true
+            }
+            BackendEvent::PaddleOcrDownloadCancelled {
+                op_id,
+                variant: _,
+                seq,
+                status,
+            } => {
+                if seq >= self.paddle_status_seq {
+                    self.paddle_status_seq = seq;
+                    self.paddle_models_status = status;
+                }
+                if self
+                    .paddle_download_active
+                    .as_ref()
+                    .is_some_and(|a| a.op_id == op_id)
+                {
+                    self.paddle_download_active = None;
+                }
+                true
+            }
+            BackendEvent::PaddleOcrDownloadFailed {
+                op_id,
+                variant,
+                seq,
+                status,
+                error,
+            } => {
+                if seq >= self.paddle_status_seq {
+                    self.paddle_status_seq = seq;
+                    self.paddle_models_status = status;
+                }
+                if self
+                    .paddle_download_active
+                    .as_ref()
+                    .is_some_and(|a| a.op_id == op_id)
+                {
+                    self.paddle_download_active = None;
+                    self.paddle_download_error =
+                        Some((variant, format!("下载 {} 失败：{error}", variant.short_label())));
+                }
+                true
+            }
+            BackendEvent::PaddleOcrDeleteFailed {
+                op_id: _,
+                variant,
+                seq,
+                status,
+                error,
+            } => {
+                if seq >= self.paddle_status_seq {
+                    self.paddle_status_seq = seq;
+                    self.paddle_models_status = status;
+                }
+                self.paddle_download_error =
+                    Some((variant, format!("删除 {} 失败：{error}", variant.short_label())));
+                true
+            }
         }
     }
 
@@ -7736,7 +8170,10 @@ fn production_ocr_engines_from_config(
                 OcrBackendConfig::SystemNative { language_hint } => {
                     (OcrGroup::Local, language_hint.clone(), None)
                 }
-                OcrBackendConfig::Mock { .. } => (OcrGroup::Local, None, None),
+                OcrBackendConfig::PaddleOcrLocal { .. } | OcrBackendConfig::Mock { .. } => {
+                    (OcrGroup::Local, None, None)
+                }
+                OcrBackendConfig::PaddleOcrApi { .. } => (OcrGroup::CloudApi, None, None),
             };
             OcrEngineItem {
                 id: e.id.clone(),

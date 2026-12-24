@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -114,16 +114,24 @@ impl AppConfig {
                     "duplicate ocr engine id '{trimmed}'"
                 )));
             }
-            if e.enabled
-                && let OcrBackendConfig::VlmOpenAi {
-                    base_url, model, ..
-                } = &e.kind
-                && (base_url.trim().is_empty() || model.trim().is_empty())
-            {
-                return Err(CoreError::Config(format!(
-                    "enabled VLM OCR '{}' requires non-empty base_url and model",
-                    e.name
-                )));
+            if e.enabled {
+                match &e.kind {
+                    OcrBackendConfig::VlmOpenAi {
+                        base_url, model, ..
+                    } if base_url.trim().is_empty() || model.trim().is_empty() => {
+                        return Err(CoreError::Config(format!(
+                            "enabled VLM OCR '{}' requires non-empty base_url and model",
+                            e.name
+                        )));
+                    }
+                    OcrBackendConfig::PaddleOcrApi { api_url, token, .. } => {
+                        crate::ocr::paddle_api::validate_paddle_api_url(
+                            api_url,
+                            !token.trim().is_empty(),
+                        )?;
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -641,6 +649,42 @@ impl<'de> Deserialize<'de> for OcrConfig {
                         ],
                     )
                 }
+                OcrBackendConfig::PaddleOcrLocal {
+                    variant,
+                    download_source,
+                } => (
+                    Some("paddle_ocr_local".into()),
+                    vec![OcrEngineConfig {
+                        id: "paddle_ocr_local".into(),
+                        name: format!("PP-OCRv6 · {}", variant.short_label()),
+                        enabled: true,
+                        kind: OcrBackendConfig::PaddleOcrLocal {
+                            variant,
+                            download_source,
+                        },
+                    }],
+                ),
+                OcrBackendConfig::PaddleOcrApi {
+                    api_url,
+                    token,
+                    use_doc_orientation_classify,
+                    use_doc_unwarping,
+                    use_textline_orientation,
+                } => (
+                    Some("paddle_ocr_api".into()),
+                    vec![OcrEngineConfig {
+                        id: "paddle_ocr_api".into(),
+                        name: "PaddleOCR 官方 API".into(),
+                        enabled: true,
+                        kind: OcrBackendConfig::PaddleOcrApi {
+                            api_url,
+                            token,
+                            use_doc_orientation_classify,
+                            use_doc_unwarping,
+                            use_textline_orientation,
+                        },
+                    }],
+                ),
                 OcrBackendConfig::Mock { fixed_text } => (
                     Some("mock_ocr".into()),
                     vec![OcrEngineConfig {
@@ -700,6 +744,94 @@ impl Default for OcrConfig {
     }
 }
 
+/// Local PP-OCRv6 model size tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaddleOcrModelVariant {
+    /// `PP-OCRv6_small` (~7.7M params, ~31 MB ONNX, 50 languages, higher accuracy).
+    #[default]
+    Small,
+    /// `PP-OCRv6_tiny` (~1.5M params, ~6.2 MB ONNX, 49 languages, ultra-lightweight).
+    Tiny,
+}
+
+impl PaddleOcrModelVariant {
+    pub const ALL: [Self; 2] = [Self::Small, Self::Tiny];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Tiny => "tiny",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Small => "PP-OCRv6_small (7.7M)",
+            Self::Tiny => "PP-OCRv6_tiny (1.5M)",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Small => "PP-OCRv6_small（7.7M · 高精度 · ~31MB）",
+            Self::Tiny => "PP-OCRv6_tiny（1.5M · 极速轻量 · ~6.2MB）",
+        }
+    }
+
+    pub const fn det_repo(self) -> &'static str {
+        match self {
+            Self::Small => "PaddlePaddle/PP-OCRv6_small_det_onnx",
+            Self::Tiny => "PaddlePaddle/PP-OCRv6_tiny_det_onnx",
+        }
+    }
+
+    pub const fn rec_repo(self) -> &'static str {
+        match self {
+            Self::Small => "PaddlePaddle/PP-OCRv6_small_rec_onnx",
+            Self::Tiny => "PaddlePaddle/PP-OCRv6_tiny_rec_onnx",
+        }
+    }
+}
+
+/// Mirror / origin used to download PP-OCRv6 ONNX models and ONNX Runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDownloadSource {
+    /// `ModelScope` (faster in mainland China).
+    #[default]
+    ModelScope,
+    /// `HuggingFace` official repository.
+    HuggingFace,
+}
+
+impl ModelDownloadSource {
+    pub const ALL: [Self; 2] = [Self::ModelScope, Self::HuggingFace];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelScope => "model_scope",
+            Self::HuggingFace => "hugging_face",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::ModelScope => "ModelScope（国内推荐）",
+            Self::HuggingFace => "HuggingFace（官方源）",
+        }
+    }
+}
+
+/// Resolves `<config_dir>/models/paddleocr` alongside `config.toml` and `cache.db`.
+pub fn default_models_dir_for_config(config_path: &Path) -> PathBuf {
+    let base = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    base.join("models").join("paddleocr")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OcrBackendConfig {
@@ -719,6 +851,25 @@ pub enum OcrBackendConfig {
         prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_prompt_id: Option<String>,
+    },
+    /// Local offline PP-OCRv6 ONNX engine (`PP-OCRv6_small` 7.7M or `PP-OCRv6_tiny` 1.5M).
+    PaddleOcrLocal {
+        #[serde(default)]
+        variant: PaddleOcrModelVariant,
+        #[serde(default)]
+        download_source: ModelDownloadSource,
+    },
+    /// Baidu AI Studio / `PaddleOCR` official serving API (`Kmfl2ycs0`).
+    PaddleOcrApi {
+        api_url: String,
+        #[serde(default)]
+        token: String,
+        #[serde(default)]
+        use_doc_orientation_classify: bool,
+        #[serde(default)]
+        use_doc_unwarping: bool,
+        #[serde(default)]
+        use_textline_orientation: bool,
     },
     /// Deterministic mock OCR engine for testing and headless UI verification.
     Mock {

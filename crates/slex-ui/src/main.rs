@@ -40,6 +40,7 @@ fn setup_backend(s: &mut SlexAppState, waker: Waker) {
     {
         Ok(handle) => {
             s.backend = Some(handle);
+            s.request_paddle_model_status();
             s.maybe_trigger_startup_webdav_pull();
         }
         Err(e) => {

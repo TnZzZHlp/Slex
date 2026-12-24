@@ -874,6 +874,29 @@ pub fn ocr_config_fingerprint(
             hash_str(&mut hasher, model);
             hash_str(&mut hasher, effective_prompt);
         }
+        OcrBackendConfig::PaddleOcrLocal { variant, .. } => {
+            hash_str(&mut hasher, "paddle_ocr_local");
+            hash_str(&mut hasher, variant.as_str());
+            hash_str(
+                &mut hasher,
+                crate::ocr::paddle_models::variant_cache_digest(*variant),
+            );
+        }
+        OcrBackendConfig::PaddleOcrApi {
+            api_url,
+            use_doc_orientation_classify,
+            use_doc_unwarping,
+            use_textline_orientation,
+            ..
+        } => {
+            hash_str(&mut hasher, "paddle_ocr_api");
+            hash_str(&mut hasher, api_url.trim_end_matches('/'));
+            hasher.update(&[
+                u8::from(*use_doc_orientation_classify),
+                u8::from(*use_doc_unwarping),
+                u8::from(*use_textline_orientation),
+            ]);
+        }
         OcrBackendConfig::Mock { fixed_text } => {
             hash_str(&mut hasher, "mock");
             hash_str(&mut hasher, fixed_text);

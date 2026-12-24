@@ -15,10 +15,24 @@ pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 /// Uses `read_timeout` instead of a hard total timeout so long streaming LLM responses are not aborted
 /// while actively producing tokens.
 pub fn build_http_client(cfg: &NetworkConfig) -> CoreResult<Client> {
+    build_http_client_inner(cfg, true)
+}
+
+/// Builds a `reqwest::Client` with automatic HTTP redirects disabled so sensitive POST payloads
+/// (e.g. screenshots & API tokens) can never be downgraded to plaintext HTTP via `307`/`308`.
+pub fn build_http_client_no_redirect(cfg: &NetworkConfig) -> CoreResult<Client> {
+    build_http_client_inner(cfg, false)
+}
+
+fn build_http_client_inner(cfg: &NetworkConfig, follow_redirects: bool) -> CoreResult<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(1)))
         .read_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
         .user_agent("Slex/0.1");
+
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
 
     match cfg.effective_proxy_mode() {
         ProxyMode::Direct => {

@@ -2,6 +2,7 @@ use rune::tok::motion;
 use rune::{
     Align, Color, El, ScrollSpec, Side, SystemMaterial, col, el, icon, row, text, text_input,
 };
+use slex_core::{ModelDownloadSource, PaddleOcrModelVariant};
 
 use crate::components::{
     h_divider, icon_button, icon_button_tx, kbd_pill, select_dropdown, select_dropdown_labeled,
@@ -11,7 +12,7 @@ use crate::icons;
 use crate::shell;
 use crate::state::{
     ActiveScreen, ConfigSaveState, DraftField, OcrDraftField, OcrDraftKind, OcrPreset,
-    OcrPromptField, SETTINGS_CACHE_TTL_OPTS, SETTINGS_DEFAULT_SOURCE_CHOICES,
+    OcrPromptField, PaddleApiFlag, SETTINGS_CACHE_TTL_OPTS, SETTINGS_DEFAULT_SOURCE_CHOICES,
     SETTINGS_DEFAULT_TARGET_CHOICES, SETTINGS_FONT_SIZE_OPTS, SETTINGS_LOG_LEVEL_OPTS,
     SETTINGS_MINI_WIDTH_OPTS, SETTINGS_OCR_NATIVE_LANG_LABELS, SETTINGS_OPACITY_OPTS,
     SETTINGS_PROXY_OPTS, SETTINGS_THEME_OPTS, SettingsTab, SlexAppState, TranslatorDraftKind,
@@ -20,6 +21,15 @@ use crate::state::{
 };
 use crate::theme::{SlexTheme, typo};
 use crate::updater::UpdateUiStatus;
+
+const PADDLE_VARIANT_LABELS: [&str; 2] = [
+    PaddleOcrModelVariant::Small.display_label(),
+    PaddleOcrModelVariant::Tiny.display_label(),
+];
+const PADDLE_SOURCE_LABELS: [&str; 2] = [
+    ModelDownloadSource::ModelScope.display_label(),
+    ModelDownloadSource::HuggingFace.display_label(),
+];
 
 /// Screens 4–8: Slex — 配置与设置中心 (General, Sources, OCR, Shortcuts, Appearance).
 pub fn view_settings(s: &SlexAppState, tab: SettingsTab, t: &SlexTheme, layer: &mut Vec<El>) -> El {
@@ -1589,6 +1599,294 @@ fn view_ocr_tab(s: &SlexAppState, t: &SlexTheme, layer: &mut Vec<El>) -> El {
                             t,
                         ));
                 }
+                OcrDraftKind::PaddleOcrLocal {
+                    variant,
+                    download_source,
+                } => {
+                    let eid_variant = draft.id.clone();
+                    let eid_source = draft.id.clone();
+                    let variant_val = *variant;
+                    let source_val = *download_source;
+
+                    let variant_idx = match variant_val {
+                        PaddleOcrModelVariant::Small => 0,
+                        PaddleOcrModelVariant::Tiny => 1,
+                    };
+
+                    let source_idx = match source_val {
+                        ModelDownloadSource::ModelScope => 0,
+                        ModelDownloadSource::HuggingFace => 1,
+                    };
+
+                    let v_status = s.paddle_models_status.variant_status(variant_val);
+                    let runnable = s.paddle_models_status.is_variant_runnable(variant_val);
+                    let active_dl = s.paddle_download_active.as_ref();
+
+                    let status_text = active_dl.map_or_else(
+                        || {
+                            if runnable {
+                                format!(
+                                    "已就绪 · 模型 {} + ONNX Runtime {}",
+                                    format_model_bytes(v_status.size_bytes),
+                                    format_model_bytes(s.paddle_models_status.runtime_size_bytes)
+                                )
+                            } else if v_status.ready && !s.paddle_models_status.runtime_ready {
+                                "模型已下载，缺少已校验的 ONNX Runtime 运行时（点击下载自动补齐）"
+                                    .into()
+                            } else if v_status.size_bytes > 0 {
+                                format!(
+                                    "检测到不完整或损坏的模型文件（{}），请重新下载或删除后重试",
+                                    format_model_bytes(v_status.size_bytes)
+                                )
+                            } else {
+                                "未下载 · 首次使用前请点击「下载模型」自动获取模型与 ONNX Runtime"
+                                    .into()
+                            }
+                        },
+                        |dl| {
+                            if dl.cancelling {
+                                return dl.stage.clone();
+                            }
+                            let prefix = if dl.variant == variant_val {
+                                "正在下载"
+                            } else {
+                                "另一规格正在下载"
+                            };
+                            let progress = match dl.total_bytes {
+                                Some(total) if total > 0 => {
+                                    let pct = (dl.downloaded_bytes.saturating_mul(100)) / total;
+                                    format!(
+                                        "{} ({} / {}, {}%)",
+                                        dl.stage,
+                                        format_model_bytes(dl.downloaded_bytes),
+                                        format_model_bytes(total),
+                                        pct.min(100)
+                                    )
+                                }
+                                _ if dl.downloaded_bytes > 0 => {
+                                    format!(
+                                        "{} ({})",
+                                        dl.stage,
+                                        format_model_bytes(dl.downloaded_bytes)
+                                    )
+                                }
+                                _ => dl.stage.clone(),
+                            };
+                            format!("{prefix}：{progress}")
+                        },
+                    );
+
+                    let mut action_btns = row().items_center().gap(8.0);
+                    if let Some(dl) = active_dl {
+                        if !dl.cancelling {
+                            action_btns = action_btns.child(small_action_btn(
+                                format!("ocr-paddle-cancel-dl-{}", draft.id),
+                                "取消下载",
+                                t,
+                                SlexAppState::cancel_paddle_model_download,
+                            ));
+                        }
+                    } else {
+                        if !runnable {
+                            action_btns = action_btns.child(small_action_btn(
+                                format!("ocr-paddle-download-{}", draft.id),
+                                "下载模型",
+                                t,
+                                move |st| st.start_paddle_model_download(variant_val, source_val),
+                            ));
+                        }
+                        if v_status.ready || v_status.size_bytes > 0 {
+                            action_btns = action_btns.child(small_action_btn(
+                                format!("ocr-paddle-delete-{}", draft.id),
+                                "删除模型",
+                                t,
+                                move |st| st.delete_paddle_model(variant_val),
+                            ));
+                        }
+                        action_btns = action_btns.child(small_action_btn(
+                            format!("ocr-paddle-refresh-{}", draft.id),
+                            "刷新状态",
+                            t,
+                            SlexAppState::request_paddle_model_status,
+                        ));
+                    }
+
+                    form = form
+                        .child(form_field_row(
+                            "识别模型",
+                            select_dropdown(
+                                "set-ocr-paddle-variant",
+                                &PADDLE_VARIANT_LABELS,
+                                variant_idx,
+                                true,
+                                s.settings_dropdown == Some("set-ocr-paddle-variant"),
+                                t,
+                                layer,
+                                |st| toggle_dropdown(st, "set-ocr-paddle-variant"),
+                                |st| st.settings_dropdown = None,
+                                move |st, idx| {
+                                    let chosen = if idx == 1 {
+                                        PaddleOcrModelVariant::Tiny
+                                    } else {
+                                        PaddleOcrModelVariant::Small
+                                    };
+                                    st.set_ocr_draft_paddle_variant(&eid_variant, chosen);
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "下载源",
+                            select_dropdown(
+                                "set-ocr-paddle-source",
+                                &PADDLE_SOURCE_LABELS,
+                                source_idx,
+                                true,
+                                s.settings_dropdown == Some("set-ocr-paddle-source"),
+                                t,
+                                layer,
+                                |st| toggle_dropdown(st, "set-ocr-paddle-source"),
+                                |st| st.settings_dropdown = None,
+                                move |st, idx| {
+                                    let chosen = if idx == 1 {
+                                        ModelDownloadSource::HuggingFace
+                                    } else {
+                                        ModelDownloadSource::ModelScope
+                                    };
+                                    st.set_ocr_draft_paddle_download_source(&eid_source, chosen);
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "本地资源",
+                            col()
+                                .gap(6.0)
+                                .items_end()
+                                .child(
+                                    text(status_text)
+                                        .font(typo::LABEL_SM)
+                                        .color(if runnable {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .wrap(),
+                                )
+                                .child(action_btns),
+                            t,
+                        ));
+
+                    if let Some((err_variant, dl_err)) = &s.paddle_download_error
+                        && *err_variant == variant_val
+                    {
+                        form = form.child(
+                            text(dl_err.as_str())
+                                .font(typo::LABEL_SM)
+                                .color(t.error)
+                                .wrap(),
+                        );
+                    }
+                }
+                OcrDraftKind::PaddleOcrApi {
+                    api_url,
+                    token,
+                    use_doc_orientation_classify,
+                    use_doc_unwarping,
+                    use_textline_orientation,
+                } => {
+                    let eid_url = draft.id.clone();
+                    let eid_token = draft.id.clone();
+                    let eid_orient = draft.id.clone();
+                    let eid_unwarp = draft.id.clone();
+                    let eid_line = draft.id.clone();
+
+                    form = form
+                        .child(form_field_row(
+                            "API URL",
+                            styled_text_input(
+                                format!("ocr-paddle-api-url-{}", draft.id),
+                                "PaddleOCR API URL",
+                                "在 aistudio.baidu.com/paddleocr/task 获取 API_URL",
+                                api_url,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(
+                                        &eid_url,
+                                        OcrDraftField::PaddleApiUrl,
+                                    )
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "Access Token",
+                            styled_secret_input(
+                                format!("ocr-paddle-api-token-{}", draft.id),
+                                "AI Studio Access Token",
+                                "填写 AI Studio Access Token（本地服务可留空）",
+                                token,
+                                360.0,
+                                t,
+                                move |st| {
+                                    st.ocr_draft_edit_field_mut(
+                                        &eid_token,
+                                        OcrDraftField::PaddleToken,
+                                    )
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "文档方向矫正",
+                            build_provider_switch(
+                                format!("ocr-paddle-orient-{}", draft.id),
+                                "文档方向矫正",
+                                *use_doc_orientation_classify,
+                                t,
+                                move |st| {
+                                    st.toggle_ocr_draft_paddle_api_flag(
+                                        &eid_orient,
+                                        PaddleApiFlag::DocOrientation,
+                                    );
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "图像扭曲矫正",
+                            build_provider_switch(
+                                format!("ocr-paddle-unwarp-{}", draft.id),
+                                "图像扭曲矫正",
+                                *use_doc_unwarping,
+                                t,
+                                move |st| {
+                                    st.toggle_ocr_draft_paddle_api_flag(
+                                        &eid_unwarp,
+                                        PaddleApiFlag::DocUnwarping,
+                                    );
+                                },
+                            ),
+                            t,
+                        ))
+                        .child(form_field_row(
+                            "文本行方向矫正",
+                            build_provider_switch(
+                                format!("ocr-paddle-line-orient-{}", draft.id),
+                                "文本行方向矫正",
+                                *use_textline_orientation,
+                                t,
+                                move |st| {
+                                    st.toggle_ocr_draft_paddle_api_flag(
+                                        &eid_line,
+                                        PaddleApiFlag::TextlineOrientation,
+                                    );
+                                },
+                            ),
+                            t,
+                        ));
+                }
                 OcrDraftKind::Mock { .. } => {}
             }
 
@@ -2505,10 +2803,27 @@ fn build_add_translator_popover(t: &SlexTheme) -> El {
         .child(list)
 }
 
+fn format_model_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    #[allow(clippy::cast_precision_loss)]
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn build_add_ocr_popover(t: &SlexTheme) -> El {
     let mut list = col().w_full().gap(2.0);
     let local_presets = OcrPreset::ALL.into_iter().filter(|p| p.is_local());
-    let vlm_presets = OcrPreset::ALL.into_iter().filter(|p| !p.is_local());
+    let api_presets = OcrPreset::ALL
+        .into_iter()
+        .filter(|p| !p.is_local() && !p.is_vlm());
+    let vlm_presets = OcrPreset::ALL.into_iter().filter(|p| p.is_vlm());
 
     let preset_item = |preset: OcrPreset| {
         row()
@@ -2532,8 +2847,13 @@ fn build_add_ocr_popover(t: &SlexTheme) -> El {
             )
     };
 
-    list = list.child(popover_section_header("本地引擎", t));
+    list = list.child(popover_section_header("本地离线引擎", t));
     for preset in local_presets {
+        list = list.child(preset_item(preset));
+    }
+    list = list.child(el().py(4.0).child(h_divider(t)));
+    list = list.child(popover_section_header("官方 OCR API", t));
+    for preset in api_presets {
         list = list.child(preset_item(preset));
     }
     list = list.child(el().py(4.0).child(h_divider(t)));

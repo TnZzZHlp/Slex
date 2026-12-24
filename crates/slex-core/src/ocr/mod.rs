@@ -1,8 +1,14 @@
 pub mod barcode;
+pub mod paddle_api;
+pub mod paddle_local;
+pub mod paddle_models;
 pub mod vlm;
 
 pub use barcode::{detect_codes, detect_codes_cancellable};
+pub use paddle_local::PaddleOcrModelRegistry;
+pub use paddle_models::{PaddleOcrModelsSnapshot, PaddleOcrVariantStatus};
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -87,7 +93,10 @@ pub fn build_ocr_engine(
     cfg: &OcrEngineConfig,
     prompts: &PromptConfig,
     http: Client,
+    http_no_redirect: Client,
     system_native: Option<Arc<dyn OcrEngine>>,
+    models_dir: Option<&Path>,
+    paddle_registry: Arc<PaddleOcrModelRegistry>,
 ) -> CoreResult<Option<BuiltOcrEngine>> {
     match &cfg.kind {
         OcrBackendConfig::SystemNative { language_hint } => {
@@ -126,6 +135,42 @@ pub fn build_ocr_engine(
                     model: model.clone(),
                     prompt: effective_prompt.to_string(),
                     http,
+                }),
+                default_language_hint: None,
+            }))
+        }
+        OcrBackendConfig::PaddleOcrLocal { variant, .. } => Ok(Some(BuiltOcrEngine {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            engine: Arc::new(paddle_local::PaddleOcrLocalEngine::new(
+                cfg.id.clone(),
+                cfg.name.clone(),
+                *variant,
+                models_dir.map(Path::to_path_buf),
+                paddle_registry,
+            )),
+            default_language_hint: None,
+        })),
+        OcrBackendConfig::PaddleOcrApi {
+            api_url,
+            token,
+            use_doc_orientation_classify,
+            use_doc_unwarping,
+            use_textline_orientation,
+        } => {
+            paddle_api::validate_paddle_api_url(api_url, !token.trim().is_empty())?;
+            Ok(Some(BuiltOcrEngine {
+                id: cfg.id.clone(),
+                name: cfg.name.clone(),
+                engine: Arc::new(paddle_api::PaddleOcrApiEngine {
+                    id: cfg.id.clone(),
+                    name: cfg.name.clone(),
+                    api_url: api_url.clone(),
+                    token: token.clone(),
+                    use_doc_orientation_classify: *use_doc_orientation_classify,
+                    use_doc_unwarping: *use_doc_unwarping,
+                    use_textline_orientation: *use_textline_orientation,
+                    http: http_no_redirect,
                 }),
                 default_language_hint: None,
             }))

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cache::CacheStats;
-use crate::config::{AppConfig, NetworkConfig, WebDavConfig};
+use crate::config::{
+    AppConfig, ModelDownloadSource, NetworkConfig, PaddleOcrModelVariant, WebDavConfig,
+};
+use crate::ocr::PaddleOcrModelsSnapshot;
 use crate::text::TextCleanOptions;
 use crate::types::{AttemptId, DetectedCode, ImageData, Language, OcrMode, Rect, RequestId};
 
@@ -112,6 +115,21 @@ pub enum BackendCommand {
     CancelWebDav,
     /// Cancel only queued (not yet started) automatic `WebDAV` uploads.
     CancelPendingWebDavAutoUpload,
+    /// Query current on-disk readiness of local PP-OCRv6 models and ONNX Runtime.
+    QueryPaddleOcrModelStatus,
+    /// Download ONNX Runtime (if missing) and PP-OCRv6 ONNX model files for `variant`.
+    DownloadPaddleOcrModel {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        source: ModelDownloadSource,
+    },
+    /// Cancel any in-flight PP-OCRv6 model download.
+    CancelPaddleOcrDownload,
+    /// Delete local PP-OCRv6 ONNX model files for `variant`.
+    DeletePaddleOcrModel {
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+    },
     /// Gracefully stop the background worker thread.
     Shutdown,
 }
@@ -263,6 +281,54 @@ pub enum BackendEvent {
         #[serde(default)]
         request_id: u64,
         is_auto: bool,
+        error: String,
+    },
+    PaddleOcrModelStatus {
+        #[serde(default)]
+        seq: u64,
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadProgress {
+        #[serde(default)]
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        stage: String,
+        downloaded_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+    },
+    PaddleOcrDownloadCompleted {
+        #[serde(default)]
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        #[serde(default)]
+        seq: u64,
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadCancelled {
+        #[serde(default)]
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        #[serde(default)]
+        seq: u64,
+        status: PaddleOcrModelsSnapshot,
+    },
+    PaddleOcrDownloadFailed {
+        #[serde(default)]
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        #[serde(default)]
+        seq: u64,
+        status: PaddleOcrModelsSnapshot,
+        error: String,
+    },
+    PaddleOcrDeleteFailed {
+        #[serde(default)]
+        op_id: u64,
+        variant: PaddleOcrModelVariant,
+        #[serde(default)]
+        seq: u64,
+        status: PaddleOcrModelsSnapshot,
         error: String,
     },
 }

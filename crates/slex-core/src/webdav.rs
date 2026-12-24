@@ -346,15 +346,29 @@ pub fn validate_remote_toml(raw_text: &str) -> CoreResult<AppConfig> {
     // Check enabled VLM OCR / OpenAI required fields before generic validate() so users receive
     // specific Chinese diagnostics while staying symmetrical with AppConfig::validate().
     for eng in &remote_cfg.ocr.engines {
-        if eng.enabled
-            && let crate::config::OcrBackendConfig::VlmOpenAi {
-                base_url, model, ..
-            } = &eng.kind
-            && (base_url.trim().is_empty() || model.trim().is_empty())
-        {
-            return Err(CoreError::WebDav(
-                "已启用的 VLM OCR 引擎缺少接口地址或模型名称".into(),
-            ));
+        if eng.enabled {
+            match &eng.kind {
+                crate::config::OcrBackendConfig::VlmOpenAi {
+                    base_url, model, ..
+                } if base_url.trim().is_empty() || model.trim().is_empty() => {
+                    return Err(CoreError::WebDav(
+                        "已启用的 VLM OCR 引擎缺少接口地址或模型名称".into(),
+                    ));
+                }
+                crate::config::OcrBackendConfig::PaddleOcrApi { api_url, token, .. }
+                    if crate::ocr::paddle_api::validate_paddle_api_url(
+                        api_url,
+                        !token.trim().is_empty(),
+                    )
+                    .is_err() =>
+                {
+                    return Err(CoreError::WebDav(
+                        "已启用的 PaddleOCR API 引擎接口地址无效（远程带 Token 须使用 https://）"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
         }
     }
     for tr in &remote_cfg.translators {
@@ -514,6 +528,31 @@ fn validate_ocr_engine_item_table(val: &toml::Value) -> CoreResult<()> {
             &[
                 "id", "name", "enabled", "type", "base_url", "api_key", "model", "prompt",
             ],
+        ),
+        "paddle_ocr_local" => (
+            &[
+                "id",
+                "name",
+                "enabled",
+                "type",
+                "variant",
+                "download_source",
+            ],
+            &["id", "name", "enabled", "type"],
+        ),
+        "paddle_ocr_api" => (
+            &[
+                "id",
+                "name",
+                "enabled",
+                "type",
+                "api_url",
+                "token",
+                "use_doc_orientation_classify",
+                "use_doc_unwarping",
+                "use_textline_orientation",
+            ],
+            &["id", "name", "enabled", "type", "api_url"],
         ),
         "mock" => (
             &["id", "name", "enabled", "type", "fixed_text"],
@@ -2265,5 +2304,62 @@ mod tests {
                 .contains("远端 OCR Prompt 预设包含未识别或缺失字段"),
             "expected ocr item whitelist error, got: {err}"
         );
+    }
+
+    #[test]
+    fn webdav_sync_roundtrip_with_paddle_ocr_local_and_api_and_rejects_unknown_fields() {
+        use crate::config::{
+            ModelDownloadSource, OcrBackendConfig, OcrEngineConfig, PaddleOcrModelVariant,
+        };
+
+        let local = AppConfig::default();
+        let mut remote = AppConfig::default();
+        remote.ocr.engines.push(OcrEngineConfig {
+            id: "paddle_local_1".into(),
+            name: "PP-OCRv6 Tiny".into(),
+            enabled: true,
+            kind: OcrBackendConfig::PaddleOcrLocal {
+                variant: PaddleOcrModelVariant::Tiny,
+                download_source: ModelDownloadSource::HuggingFace,
+            },
+        });
+        remote.ocr.engines.push(OcrEngineConfig {
+            id: "paddle_api_1".into(),
+            name: "AI Studio OCR".into(),
+            enabled: true,
+            kind: OcrBackendConfig::PaddleOcrApi {
+                api_url: "https://aistudio.baidu.com/ocr".into(),
+                token: "tok-secret".into(),
+                use_doc_orientation_classify: true,
+                use_doc_unwarping: false,
+                use_textline_orientation: true,
+            },
+        });
+
+        let (toml_str, _hash) = serialize_sync_payload(&remote).unwrap();
+        let merged = parse_and_merge_pulled_toml(&local, &toml_str).unwrap();
+        assert_eq!(merged.ocr.engines, remote.ocr.engines);
+
+        // Unknown field inside paddle_ocr_local must be rejected by whitelist.
+        let mut bad_val: toml::Value = toml::from_str(&toml_str).unwrap();
+        bad_val["ocr"]["engines"].as_array_mut().unwrap()[1]
+            .as_table_mut()
+            .unwrap()
+            .insert("typo_field".into(), toml::Value::Boolean(true));
+        let bad_toml = toml::to_string_pretty(&bad_val).unwrap();
+        assert!(parse_and_merge_pulled_toml(&local, &bad_toml).is_err());
+
+        // Plaintext remote HTTP with token must be rejected both before upload and during pull.
+        let mut insecure = remote;
+        if let OcrBackendConfig::PaddleOcrApi { api_url, .. } = &mut insecure.ocr.engines[2].kind {
+            *api_url = "http://remote.example.com/ocr".into();
+        }
+        assert!(serialize_sync_payload(&insecure).is_err());
+        let insecure_toml = toml_str.replacen(
+            "https://aistudio.baidu.com/ocr",
+            "http://remote.example.com/ocr",
+            1,
+        );
+        assert!(parse_and_merge_pulled_toml(&local, &insecure_toml).is_err());
     }
 }
