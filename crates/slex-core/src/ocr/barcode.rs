@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use rxing::common::HybridBinarizer;
 use rxing::multi::{GenericMultipleBarcodeReader, MultipleBarcodeReader};
@@ -42,15 +43,19 @@ where
         return Vec::new();
     }
 
-    let hints = build_decode_hints();
-    let mut raw_results = decode_multi_luma(luma.clone(), width, height, &hints);
-
-    if !is_cancelled() {
-        let inverted_luma: Vec<u8> = luma.into_iter().map(|v| 255u8 - v).collect();
-        if !is_cancelled() {
-            raw_results.extend(decode_multi_luma(inverted_luma, width, height, &hints));
-        }
+    let hints = decode_hints();
+    let inverted_luma: Vec<u8> = luma.iter().map(|&v| v ^ 255).collect();
+    if is_cancelled() {
+        return Vec::new();
     }
+
+    let (mut raw_results, inv_results) = std::thread::scope(|s| {
+        let inv_handle = s.spawn(|| decode_multi_luma(inverted_luma, width, height, hints));
+        let normal = decode_multi_luma(luma, width, height, hints);
+        let inv = inv_handle.join().unwrap_or_default();
+        (normal, inv)
+    });
+    raw_results.extend(inv_results);
 
     let mut codes: Vec<DetectedCode> = raw_results
         .into_iter()
@@ -75,26 +80,71 @@ fn decode_multi_luma(
         .unwrap_or_default()
 }
 
-fn rgba_to_luma8(rgba: &[u8]) -> Vec<u8> {
-    let mut luma = Vec::with_capacity(rgba.len() / 4);
-    for px in rgba.as_chunks::<4>().0 {
-        let r = u32::from(px[0]);
-        let g = u32::from(px[1]);
-        let b = u32::from(px[2]);
-        let a = u32::from(px[3]);
-        // Composite semi-transparent pixels over white so dark QR modules on transparent PNGs decode cleanly.
-        let gray = (77 * r + 150 * g + 29 * b) >> 8;
+#[allow(clippy::cast_possible_truncation)]
+fn rgba_to_luma8_slice(pixels: &[[u8; 4]], out: &mut [u8]) {
+    let (px_blocks, px_rem) = pixels.as_chunks::<64>();
+    let (out_blocks, out_rem) = out.as_chunks_mut::<64>();
+
+    for (block, dst_block) in px_blocks.iter().zip(out_blocks.iter_mut()) {
+        if block.iter().all(|px| px[3] == 255) {
+            // Opaque fast path (100% of screen captures): u16 arithmetic doubles SIMD lane width
+            // (`77*255 + 150*255 + 29*255 = 65280 <= u16::MAX`).
+            for (dst, px) in dst_block.iter_mut().zip(block.iter()) {
+                let gray =
+                    (77 * u16::from(px[0]) + 150 * u16::from(px[1]) + 29 * u16::from(px[2])) >> 8;
+                *dst = gray as u8;
+            }
+        } else {
+            // Alpha-composited over white using exact integer `/ 255` identity in u16:
+            // `max(num) = 255*255 = 65025`, `max(num + 1 + (num >> 8)) = 65280 <= u16::MAX`.
+            for (dst, px) in dst_block.iter_mut().zip(block.iter()) {
+                let gray =
+                    (77 * u16::from(px[0]) + 150 * u16::from(px[1]) + 29 * u16::from(px[2])) >> 8;
+                let a = u16::from(px[3]);
+                let num = gray * a + 255 * (255 - a);
+                *dst = ((num + 1 + (num >> 8)) >> 8) as u8;
+            }
+        }
+    }
+
+    for (dst, px) in out_rem.iter_mut().zip(px_rem.iter()) {
+        let gray = (77 * u16::from(px[0]) + 150 * u16::from(px[1]) + 29 * u16::from(px[2])) >> 8;
+        let a = u16::from(px[3]);
         let composited = if a == 255 {
             gray
         } else {
-            (gray * a + 255 * (255 - a)) / 255
+            let num = gray * a + 255 * (255 - a);
+            (num + 1 + (num >> 8)) >> 8
         };
-        luma.push(u8::try_from(composited.min(255)).unwrap_or(255));
+        *dst = composited as u8;
     }
+}
+
+fn rgba_to_luma8(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut luma = vec![0u8; pixels.len()];
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, 6);
+    if threads > 1 && pixels.len() >= 262_144 {
+        let chunk_len = pixels.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for (px_chunk, out_chunk) in pixels
+                .chunks(chunk_len)
+                .zip(luma.chunks_mut(chunk_len))
+            {
+                s.spawn(move || rgba_to_luma8_slice(px_chunk, out_chunk));
+            }
+        });
+    } else {
+        rgba_to_luma8_slice(pixels, &mut luma);
+    }
+
     luma
 }
 
-fn build_decode_hints() -> DecodeHints {
+static DECODE_HINTS: LazyLock<DecodeHints> = LazyLock::new(|| {
     let formats = HashSet::from([
         RxingFormat::QR_CODE,
         RxingFormat::MICRO_QR_CODE,
@@ -116,6 +166,10 @@ fn build_decode_hints() -> DecodeHints {
         PossibleFormats: Some(formats),
         ..DecodeHints::default()
     }
+});
+
+fn decode_hints() -> &'static DecodeHints {
+    &DECODE_HINTS
 }
 
 fn map_format(fmt: RxingFormat) -> BarcodeFormat {
@@ -285,6 +339,11 @@ fn rects_overlap_significantly(a: Rect, b: Rect) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn bench_rgba_to_luma8(rgba: &[u8]) -> Vec<u8> {
+    rgba_to_luma8(rgba)
+}
+
+#[cfg(test)]
 mod tests {
     use rxing::MultiFormatWriter;
     use rxing::Writer;
@@ -321,6 +380,18 @@ mod tests {
                 let si = ((y * src.width() + x) * 4) as usize;
                 let di = (((oy + y) * canvas_w + (ox + x)) * 4) as usize;
                 dst[di..di + 4].copy_from_slice(&src.rgba()[si..si + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_alpha_composite_is_bit_exact_for_all_inputs() {
+        for gray in 0u16..=255 {
+            for a in 0u16..=255 {
+                let expected = (u32::from(gray) * u32::from(a) + 255 * (255 - u32::from(a))) / 255;
+                let num = gray * a + 255 * (255 - a);
+                let fast = u32::from((num + 1 + (num >> 8)) >> 8);
+                assert_eq!(fast, expected, "mismatch at gray={gray}, a={a}");
             }
         }
     }

@@ -1,6 +1,5 @@
 #![allow(clippy::suboptimal_flops)]
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -446,12 +445,7 @@ fn run_pipeline(
         let batch_n = chunk.len();
 
         let mut batch = Array4::<f32>::zeros((batch_n, 3, REC_IMG_HEIGHT, max_w));
-        for (b, &desc_idx) in chunk.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            fill_rotated_crop_into_batch(image, &descriptors[desc_idx], &mut batch, b);
-        }
+        fill_rotated_crops_batch(image, &descriptors, chunk, &mut batch, cancel)?;
 
         let rec_tensor = Tensor::from_array(batch)
             .map_err(|e| CoreError::Ocr(format!("构建识别输入张量失败: {e}")))?;
@@ -526,8 +520,18 @@ fn run_pipeline(
     clippy::cast_sign_loss
 )]
 fn preprocess_det(image: &ImageData) -> (Array4<f32>, usize, usize) {
-    let orig_w = image.width() as f32;
-    let orig_h = image.height() as f32;
+    const INV_255: f32 = 1.0 / 255.0;
+    const SCALE_B: f32 = INV_255 / DET_STD[0];
+    const SCALE_G: f32 = INV_255 / DET_STD[1];
+    const SCALE_R: f32 = INV_255 / DET_STD[2];
+    const BIAS_B: f32 = -DET_MEAN[0] / DET_STD[0];
+    const BIAS_G: f32 = -DET_MEAN[1] / DET_STD[1];
+    const BIAS_R: f32 = -DET_MEAN[2] / DET_STD[2];
+
+    let src_w = image.width() as usize;
+    let src_h = image.height() as usize;
+    let orig_w = src_w as f32;
+    let orig_h = src_h as f32;
     let max_side = orig_w.max(orig_h);
     let ratio = if max_side > DET_LIMIT_SIDE_LEN {
         DET_LIMIT_SIDE_LEN / max_side
@@ -538,62 +542,104 @@ fn preprocess_det(image: &ImageData) -> (Array4<f32>, usize, usize) {
     let target_w = (((orig_w * ratio) / 32.0).round() as usize).max(1) * 32;
     let target_h = (((orig_h * ratio) / 32.0).round() as usize).max(1) * 32;
 
-    let mut tensor = Array4::<f32>::zeros((1, 3, target_h, target_w));
     let scale_x = orig_w / target_w as f32;
     let scale_y = orig_h / target_h as f32;
-
-    for y in 0..target_h {
-        let sy = (y as f32 + 0.5) * scale_y - 0.5;
-        for x in 0..target_w {
-            let sx = (x as f32 + 0.5) * scale_x - 0.5;
-            let [r, g, b] = sample_rgb_bilinear(image, sx, sy);
-            // PP-OCR det expects BGR order with ImageNet mean/std.
-            tensor[[0, 0, y, x]] = (b / 255.0 - DET_MEAN[0]) / DET_STD[0];
-            tensor[[0, 1, y, x]] = (g / 255.0 - DET_MEAN[1]) / DET_STD[1];
-            tensor[[0, 2, y, x]] = (r / 255.0 - DET_MEAN[2]) / DET_STD[2];
-        }
-    }
-
-    (tensor, target_w, target_h)
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn sample_rgb_bilinear(image: &ImageData, x: f32, y: f32) -> [f32; 3] {
-    let w = image.width() as usize;
-    let h = image.height() as usize;
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
+    let row_stride = src_w * 4;
     let rgba = image.rgba();
 
-    let cx = x.clamp(0.0, (w - 1) as f32);
-    let cy = y.clamp(0.0, (h - 1) as f32);
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = cx - x0 as f32;
-    let fy = cy - y0 as f32;
-
-    let p00 = (y0 * w + x0) * 4;
-    let p10 = (y0 * w + x1) * 4;
-    let p01 = (y1 * w + x0) * 4;
-    let p11 = (y1 * w + x1) * 4;
-
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
-    let w11 = fx * fy;
-
-    let mut out = [0.0f32; 3];
-    for c in 0..3 {
-        out[c] = f32::from(rgba[p00 + c]) * w00
-            + f32::from(rgba[p10 + c]) * w10
-            + f32::from(rgba[p01 + c]) * w01
-            + f32::from(rgba[p11 + c]) * w11;
+    // Precompute horizontal bilinear offsets & fractions once for all rows.
+    let mut x_table = Vec::with_capacity(target_w);
+    for x in 0..target_w {
+        let cx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+        let x0 = cx as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        let fx = cx - x0 as f32;
+        x_table.push((x0 * 4, x1 * 4, fx));
     }
-    out
+
+    let plane_len = target_h * target_w;
+    let mut buf = vec![0.0f32; 3 * plane_len];
+    let (b_plane, rest) = buf.split_at_mut(plane_len);
+    let (g_plane, r_plane) = rest.split_at_mut(plane_len);
+
+    let process_strip = |y_start: usize,
+                         b_strip: &mut [f32],
+                         g_strip: &mut [f32],
+                         r_strip: &mut [f32]| {
+        let rows = b_strip.len() / target_w;
+        for local_y in 0..rows {
+            let y = y_start + local_y;
+            let cy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = cy as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = cy - y0 as f32;
+
+            let row0 = &rgba[y0 * row_stride..(y0 + 1) * row_stride];
+            let row1 = &rgba[y1 * row_stride..(y1 + 1) * row_stride];
+
+            let out_off = local_y * target_w;
+            let b_out = &mut b_strip[out_off..out_off + target_w];
+            let g_out = &mut g_strip[out_off..out_off + target_w];
+            let r_out = &mut r_strip[out_off..out_off + target_w];
+
+            for (x, &(x0_4, x1_4, fx)) in x_table.iter().enumerate() {
+                let p00 = &row0[x0_4..x0_4 + 3];
+                let p10 = &row0[x1_4..x1_4 + 3];
+                let p01 = &row1[x0_4..x0_4 + 3];
+                let p11 = &row1[x1_4..x1_4 + 3];
+
+                let r00 = f32::from(p00[0]);
+                let r01 = f32::from(p01[0]);
+                let r_top = r00 + (f32::from(p10[0]) - r00) * fx;
+                let r_bot = r01 + (f32::from(p11[0]) - r01) * fx;
+                let r = r_top + (r_bot - r_top) * fy;
+
+                let g00 = f32::from(p00[1]);
+                let g01 = f32::from(p01[1]);
+                let g_top = g00 + (f32::from(p10[1]) - g00) * fx;
+                let g_bot = g01 + (f32::from(p11[1]) - g01) * fx;
+                let g = g_top + (g_bot - g_top) * fy;
+
+                let b00 = f32::from(p00[2]);
+                let b01 = f32::from(p01[2]);
+                let b_top = b00 + (f32::from(p10[2]) - b00) * fx;
+                let b_bot = b01 + (f32::from(p11[2]) - b01) * fx;
+                let b = b_top + (b_bot - b_top) * fy;
+
+                b_out[x] = b * SCALE_B + BIAS_B;
+                g_out[x] = g * SCALE_G + BIAS_G;
+                r_out[x] = r * SCALE_R + BIAS_R;
+            }
+        }
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, 6);
+    if threads > 1 && target_h >= 128 {
+        let rows_per_thread = target_h.div_ceil(threads);
+        let strip_elems = rows_per_thread * target_w;
+        std::thread::scope(|s| {
+            let mut y_start = 0usize;
+            for ((b_chunk, g_chunk), r_chunk) in b_plane
+                .chunks_mut(strip_elems)
+                .zip(g_plane.chunks_mut(strip_elems))
+                .zip(r_plane.chunks_mut(strip_elems))
+            {
+                let ys = y_start;
+                y_start += b_chunk.len() / target_w;
+                s.spawn(move || process_strip(ys, b_chunk, g_chunk, r_chunk));
+            }
+        });
+    } else {
+        process_strip(0, b_plane, g_plane, r_plane);
+    }
+
+    let tensor = Array4::from_shape_vec((1, 3, target_h, target_w), buf)
+        .expect("preprocess_det buffer length matches (1, 3, target_h, target_w)");
+    (tensor, target_w, target_h)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -605,7 +651,10 @@ struct Point2 {
 type Quad = [Point2; 4];
 
 /// `DBNet` post-processing: threshold -> connected components -> box-region score -> min-area rotated rect -> unclip -> reading order.
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
 fn db_postprocess(
     prob: &[f32],
     w: usize,
@@ -619,81 +668,148 @@ fn db_postprocess(
         return Ok(Vec::new());
     }
 
-    let mut visited = vec![false; w * h];
-    let mut queue = VecDeque::new();
+    // Compact L2-resident state mask: 0 = background (<= thresh), 1 = unvisited fg, 2 = visited fg.
+    // Eliminates touching the 4x larger `prob` array during connected-component traversal.
+    let total_px = w * h;
+    let mut mask = vec![0u8; total_px];
+    let thresh = cfg.thresh;
+    for (m, &p) in mask.iter_mut().zip(prob[..total_px].iter()) {
+        *m = u8::from(p > thresh);
+    }
+
+    let mut stack: Vec<(u32, u32)> = Vec::with_capacity(128);
+    let mut boundary: Vec<Point2> = Vec::with_capacity(128);
+    let mut hull_lower: Vec<Point2> = Vec::with_capacity(64);
+    let mut hull_upper: Vec<Point2> = Vec::with_capacity(64);
+    let mut row_extrema: Vec<(usize, usize)> = vec![(usize::MAX, 0); h];
+    let mut touched_rows: Vec<usize> = Vec::with_capacity(64);
     let mut quads: Vec<Quad> = Vec::new();
     let scale_x = orig_w as f32 / w as f32;
     let scale_y = orig_h as f32 / h as f32;
     let max_boxes = cfg.max_candidates.min(MAX_CANDIDATE_BOXES);
+    let wm1 = w - 1;
+    let hm1 = h - 1;
 
     for sy in 0..h {
         if sy % 32 == 0 && cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        for sx in 0..w {
-            let idx = sy * w + sx;
-            if visited[idx] || prob[idx] <= cfg.thresh {
+        let row_base = sy * w;
+        let mut sx = 0usize;
+        while sx < w {
+            // Skip 8 empty/visited pixels at a time when possible.
+            if sx + 8 <= w && mask[row_base + sx..row_base + sx + 8] == [0u8; 8] {
+                sx += 8;
                 continue;
             }
-            visited[idx] = true;
-            queue.clear();
-            queue.push_back((sx, sy));
+            let idx = row_base + sx;
+            if mask[idx] != 1 {
+                sx += 1;
+                continue;
+            }
+
+            stack.clear();
+            stack.push((sx as u32, sy as u32));
 
             let mut count = 0usize;
             let mut min_x = sx;
             let mut max_x = sx;
             let mut min_y = sy;
             let mut max_y = sy;
-            let mut boundary: Vec<Point2> = Vec::new();
+            boundary.clear();
+            touched_rows.clear();
 
-            while let Some((cx, cy)) = queue.pop_front() {
-                count += 1;
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
+            // 8-connected scanline flood fill: processes entire horizontal runs at once and
+            // records only per-row `(min_x, max_x)` extreme points (which strictly contain all
+            // convex hull vertices, shrinking hull input by 20x-50x).
+            while let Some((cx_u32, cy_u32)) = stack.pop() {
+                let cx = cx_u32 as usize;
+                let cy = cy_u32 as usize;
+                let crow = cy * w;
+                if mask[crow + cx] != 1 {
+                    continue;
+                }
+
+                let mut x_left = cx;
+                while x_left > 0 && mask[crow + x_left - 1] == 1 {
+                    x_left -= 1;
+                }
+                let mut x_right = cx;
+                while x_right < wm1 && mask[crow + x_right + 1] == 1 {
+                    x_right += 1;
+                }
+
+                mask[crow + x_left..=crow + x_right].fill(2);
+                count += x_right - x_left + 1;
+                min_x = min_x.min(x_left);
+                max_x = max_x.max(x_right);
                 min_y = min_y.min(cy);
                 max_y = max_y.max(cy);
 
-                let mut is_boundary = cx == 0 || cy == 0 || cx + 1 == w || cy + 1 == h;
+                let ext = &mut row_extrema[cy];
+                if ext.0 == usize::MAX {
+                    touched_rows.push(cy);
+                    *ext = (x_left, x_right);
+                } else {
+                    ext.0 = ext.0.min(x_left);
+                    ext.1 = ext.1.max(x_right);
+                }
 
-                for dy in -1isize..=1 {
-                    for dx in -1isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = cx.checked_add_signed(dx);
-                        let ny = cy.checked_add_signed(dy);
-                        let (Some(nx), Some(ny)) = (nx, ny) else {
-                            is_boundary = true;
-                            continue;
-                        };
-                        if nx >= w || ny >= h {
-                            is_boundary = true;
-                            continue;
-                        }
-                        let nidx = ny * w + nx;
-                        if prob[nidx] <= cfg.thresh {
-                            is_boundary = true;
-                        } else if !visited[nidx] {
-                            visited[nidx] = true;
-                            queue.push_back((nx, ny));
+                let scan_lo = x_left.saturating_sub(1);
+                let scan_hi = (x_right + 1).min(wm1);
+                if cy > 0 {
+                    let ny = cy - 1;
+                    let nrow = ny * w;
+                    let mut in_run = false;
+                    for nx in scan_lo..=scan_hi {
+                        if mask[nrow + nx] == 1 {
+                            if !in_run {
+                                stack.push((nx as u32, ny as u32));
+                                in_run = true;
+                            }
+                        } else {
+                            in_run = false;
                         }
                     }
                 }
-
-                if is_boundary {
-                    boundary.push(Point2 {
-                        x: cx as f32,
-                        y: cy as f32,
-                    });
+                if cy < hm1 {
+                    let ny = cy + 1;
+                    let nrow = ny * w;
+                    let mut in_run = false;
+                    for nx in scan_lo..=scan_hi {
+                        if mask[nrow + nx] == 1 {
+                            if !in_run {
+                                stack.push((nx as u32, ny as u32));
+                                in_run = true;
+                            }
+                        } else {
+                            in_run = false;
+                        }
+                    }
                 }
             }
+
+            for &ry in &touched_rows {
+                let (lx, rx) = row_extrema[ry];
+                row_extrema[ry] = (usize::MAX, 0);
+                let fy = ry as f32;
+                boundary.push(Point2 { x: lx as f32, y: fy });
+                if rx != lx {
+                    boundary.push(Point2 { x: rx as f32, y: fy });
+                }
+            }
+            touched_rows.clear();
+
+            sx += 1;
 
             if count < 4 || max_x <= min_x || max_y <= min_y {
                 continue;
             }
 
             let rect_pts = min_area_rect(
-                &boundary,
+                &mut boundary,
+                &mut hull_lower,
+                &mut hull_upper,
                 min_x as f32,
                 min_y as f32,
                 max_x as f32,
@@ -744,7 +860,12 @@ fn db_postprocess(
     Ok(quads)
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
 fn compute_quad_mean_score(
     prob: &[f32],
     w: usize,
@@ -757,17 +878,54 @@ fn compute_quad_mean_score(
 ) -> f32 {
     let x_end = max_x.min(w - 1);
     let y_end = max_y.min(h - 1);
+
+    // Precompute edge metadata once per quad so each scanline computes exact [x_lo, x_hi] with no divisions.
+    let mut edges = [(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, false); 4];
+    for i in 0..4 {
+        let a = quad[i];
+        let b = quad[(i + 1) & 3];
+        let (y_lo, y_hi) = if a.y <= b.y { (a.y, b.y) } else { (b.y, a.y) };
+        let dy = b.y - a.y;
+        let is_horiz = dy.abs() < 1e-6;
+        let dx_dy = if is_horiz { 0.0 } else { (b.x - a.x) / dy };
+        edges[i] = (y_lo, y_hi, a.x, a.y, dx_dy, is_horiz);
+    }
+
     let mut sum = 0.0f32;
     let mut area_cnt = 0usize;
 
     for py in min_y..=y_end {
         let fy = py as f32;
-        for px in min_x..=x_end {
-            let pt = Point2 { x: px as f32, y: fy };
-            if point_in_convex_quad(pt, quad) {
-                sum += prob[py * w + px];
-                area_cnt += 1;
+        let mut x_left = f32::INFINITY;
+        let mut x_right = f32::NEG_INFINITY;
+
+        for (i, &(y_lo, y_hi, ax, ay, dx_dy, is_horiz)) in edges.iter().enumerate() {
+            if fy >= y_lo - 1e-4 && fy <= y_hi + 1e-4 {
+                if is_horiz {
+                    let bx = quad[(i + 1) & 3].x;
+                    x_left = x_left.min(ax.min(bx));
+                    x_right = x_right.max(ax.max(bx));
+                } else {
+                    let x_int = ax + (fy - ay) * dx_dy;
+                    x_left = x_left.min(x_int);
+                    x_right = x_right.max(x_int);
+                }
             }
+        }
+
+        if x_left > x_right {
+            continue;
+        }
+        let xl = ((x_left - 1e-4).ceil().max(0.0) as usize).max(min_x);
+        let xr = ((x_right + 1e-4).floor().max(0.0) as usize).min(x_end);
+        if xl <= xr {
+            let row = &prob[py * w + xl..=py * w + xr];
+            let mut row_sum = 0.0f32;
+            for &v in row {
+                row_sum += v;
+            }
+            sum += row_sum;
+            area_cnt += row.len();
         }
     }
     if area_cnt == 0 {
@@ -776,45 +934,32 @@ fn compute_quad_mean_score(
     sum / area_cnt as f32
 }
 
-fn point_in_convex_quad(p: Point2, q: &Quad) -> bool {
-    let mut pos = false;
-    let mut neg = false;
-    for i in 0..4 {
-        let c = cross(q[i], q[(i + 1) % 4], p);
-        if c > 1e-5 {
-            pos = true;
-        } else if c < -1e-5 {
-            neg = true;
-        }
-        if pos && neg {
-            return false;
-        }
-    }
-    true
-}
-
+#[allow(clippy::imprecise_flops)]
 fn dist(a: Point2, b: Point2) -> f32 {
-    (a.x - b.x).hypot(a.y - b.y)
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn cross(o: Point2, a: Point2, b: Point2) -> f32 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
 }
 
-/// Computes the convex hull using Andrew's monotone chain.
-fn convex_hull(mut pts: Vec<Point2>) -> Vec<Point2> {
+/// Computes the convex hull in-place into `lower` using Andrew's monotone chain, reusing scratch buffers.
+fn convex_hull_into(pts: &mut [Point2], lower: &mut Vec<Point2>, upper: &mut Vec<Point2>) {
+    lower.clear();
+    upper.clear();
     if pts.len() <= 3 {
-        return pts;
+        lower.extend_from_slice(pts);
+        return;
     }
-    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
-    let mut lower = Vec::with_capacity(pts.len());
-    for &p in &pts {
+    pts.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    for &p in pts.iter() {
         while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
             lower.pop();
         }
         lower.push(p);
     }
-    let mut upper = Vec::with_capacity(pts.len());
     for &p in pts.iter().rev() {
         while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
             upper.pop();
@@ -823,13 +968,21 @@ fn convex_hull(mut pts: Vec<Point2>) -> Vec<Point2> {
     }
     lower.pop();
     upper.pop();
-    lower.extend(upper);
-    lower
+    lower.extend_from_slice(upper);
 }
 
-/// Computes the minimum-area enclosing rotated rectangle of `pts`.
-fn min_area_rect(pts: &[Point2], min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Quad {
-    let hull = convex_hull(pts.to_vec());
+/// Computes the minimum-area enclosing rotated rectangle of `pts`, reusing scratch buffers.
+#[allow(clippy::too_many_arguments, clippy::imprecise_flops)]
+fn min_area_rect(
+    pts: &mut [Point2],
+    hull: &mut Vec<Point2>,
+    upper_scratch: &mut Vec<Point2>,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Quad {
+    convex_hull_into(pts, hull, upper_scratch);
     if hull.len() < 3 {
         return [
             Point2 { x: min_x, y: min_y },
@@ -853,12 +1006,13 @@ fn min_area_rect(pts: &[Point2], min_x: f32, min_y: f32, max_x: f32, max_y: f32)
         let p1 = hull[(i + 1) % n];
         let dx = p1.x - p0.x;
         let dy = p1.y - p0.y;
-        let len = dx.hypot(dy);
+        let len = (dx * dx + dy * dy).sqrt();
         if len < 1e-6 {
             continue;
         }
-        let ux = dx / len;
-        let uy = dy / len;
+        let inv_len = 1.0 / len;
+        let ux = dx * inv_len;
+        let uy = dy * inv_len;
         let vx = -uy;
         let vy = ux;
 
@@ -867,7 +1021,7 @@ fn min_area_rect(pts: &[Point2], min_x: f32, min_y: f32, max_x: f32, max_y: f32)
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
 
-        for &p in &hull {
+        for &p in hull.iter() {
             let u = p.x * ux + p.y * uy;
             let v = p.x * vx + p.y * vy;
             min_u = min_u.min(u);
@@ -1066,44 +1220,219 @@ fn describe_crop(
     })
 }
 
+/// Warps a batch of 4-point text boxes into `batch` in parallel across batch items.
+fn fill_rotated_crops_batch(
+    image: &ImageData,
+    descriptors: &[CropDescriptor],
+    chunk: &[usize],
+    batch: &mut Array4<f32>,
+    cancel: &CancellationToken,
+) -> CoreResult<()> {
+    let (_, _, _, max_w) = batch.dim();
+    let sample_stride = 3 * REC_IMG_HEIGHT * max_w;
+    let batch_slice = batch
+        .as_slice_mut()
+        .expect("recognition batch tensor is standard C-contiguous");
+
+    if chunk.len() > 1 {
+        std::thread::scope(|s| {
+            for (sample_buf, &desc_idx) in batch_slice
+                .chunks_exact_mut(sample_stride)
+                .zip(chunk.iter())
+            {
+                let desc = &descriptors[desc_idx];
+                s.spawn(move || {
+                    if !cancel.is_cancelled() {
+                        fill_rotated_crop_into_sample(image, desc, sample_buf, max_w);
+                    }
+                });
+            }
+        });
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+    } else if let Some(&desc_idx) = chunk.first() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        fill_rotated_crop_into_sample(image, &descriptors[desc_idx], batch_slice, max_w);
+    }
+    Ok(())
+}
+
 /// Warps a 4-point text box directly into `batch[batch_idx, :, :, 0..resized_width]` in BGR `[-1, 1]`.
-#[allow(clippy::cast_precision_loss)]
+#[cfg(test)]
 fn fill_rotated_crop_into_batch(
     image: &ImageData,
     desc: &CropDescriptor,
     batch: &mut Array4<f32>,
     batch_idx: usize,
 ) {
+    let (_, _, _, max_w) = batch.dim();
+    let sample_stride = 3 * REC_IMG_HEIGHT * max_w;
+    let sample_offset = batch_idx * sample_stride;
+    let batch_slice = batch
+        .as_slice_mut()
+        .expect("recognition batch tensor is standard C-contiguous");
+    fill_rotated_crop_into_sample(
+        image,
+        desc,
+        &mut batch_slice[sample_offset..sample_offset + sample_stride],
+        max_w,
+    );
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn fill_rotated_crop_into_sample(
+    image: &ImageData,
+    desc: &CropDescriptor,
+    sample_buf: &mut [f32],
+    max_w: usize,
+) {
+    const REC_SCALE: f32 = 2.0 / 255.0;
+
     let quad = &desc.quad;
-    let max_w = batch.dim().3;
     let width = desc.resized_width.min(max_w);
+    if width == 0 {
+        return;
+    }
+
+    let src_w = image.width() as usize;
+    let src_h = image.height() as usize;
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
+    let rgba = image.rgba();
+
+    let plane_stride = REC_IMG_HEIGHT * max_w;
+    let (b_plane, rest) = sample_buf.split_at_mut(plane_stride);
+    let (g_plane, r_plane) = rest.split_at_mut(plane_stride);
+
+    let inv_h = 1.0 / REC_IMG_HEIGHT as f32;
+    let inv_w = 1.0 / width as f32;
+    let q0 = quad[0];
+    let q1 = quad[1];
+    let q2 = quad[2];
+    let q3 = quad[3];
 
     for row_y in 0..REC_IMG_HEIGHT {
-        let v_out = (row_y as f32 + 0.5) / REC_IMG_HEIGHT as f32;
+        let v_out = (row_y as f32 + 0.5) * inv_h;
+        // Source coordinates (sx, sy) vary strictly linearly along each output scanline.
+        let (start_x, start_y, end_x, end_y) = if desc.rotate_90_ccw {
+            let norm_u = 1.0 - v_out;
+            (
+                q0.x + (q1.x - q0.x) * norm_u,
+                q0.y + (q1.y - q0.y) * norm_u,
+                q3.x + (q2.x - q3.x) * norm_u,
+                q3.y + (q2.y - q3.y) * norm_u,
+            )
+        } else {
+            (
+                q0.x + (q3.x - q0.x) * v_out,
+                q0.y + (q3.y - q0.y) * v_out,
+                q1.x + (q2.x - q1.x) * v_out,
+                q1.y + (q2.y - q1.y) * v_out,
+            )
+        };
+        let dsx = (end_x - start_x) * inv_w;
+        let dsy = (end_y - start_y) * inv_w;
+        let sx0 = start_x + 0.5 * dsx;
+        let sy0 = start_y + 0.5 * dsy;
+
+        let row_off = row_y * max_w;
+        let b_row = &mut b_plane[row_off..row_off + width];
+        let g_row = &mut g_plane[row_off..row_off + width];
+        let r_row = &mut r_plane[row_off..row_off + width];
+
         for col_x in 0..width {
-            let u_out = (col_x as f32 + 0.5) / width as f32;
-            // Inverse mapping for 90 deg CCW rotation (`np.rot90`):
-            // Output top-left (0, 0) samples source top-right (1, 0);
-            // Output bottom-left (0, 1) samples source top-left (0, 0).
-            let (norm_u, norm_v) = if desc.rotate_90_ccw {
-                (1.0 - v_out, u_out)
-            } else {
-                (u_out, v_out)
-            };
+            let cx = (sx0 + col_x as f32 * dsx).clamp(0.0, max_sx);
+            let cy = (sy0 + col_x as f32 * dsy).clamp(0.0, max_sy);
+            // `cx` and `cy` are clamped to `[0.0, max]`, so `as usize` equals `floor()` without calling `libm::floorf`.
+            let x0 = cx as usize;
+            let y0 = cy as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fx = cx - x0 as f32;
+            let fy = cy - y0 as f32;
 
-            let top_x = quad[0].x * (1.0 - norm_u) + quad[1].x * norm_u;
-            let top_y = quad[0].y * (1.0 - norm_u) + quad[1].y * norm_u;
-            let bot_x = quad[3].x * (1.0 - norm_u) + quad[2].x * norm_u;
-            let bot_y = quad[3].y * (1.0 - norm_u) + quad[2].y * norm_u;
-            let sx = top_x * (1.0 - norm_v) + bot_x * norm_v;
-            let sy = top_y * (1.0 - norm_v) + bot_y * norm_v;
+            let p00 = (y0 * src_w + x0) * 4;
+            let p10 = (y0 * src_w + x1) * 4;
+            let p01 = (y1 * src_w + x0) * 4;
+            let p11 = (y1 * src_w + x1) * 4;
 
-            let [red, green, blue] = sample_rgb_bilinear(image, sx, sy);
-            batch[[batch_idx, 0, row_y, col_x]] = (blue / 255.0 - 0.5) / 0.5;
-            batch[[batch_idx, 1, row_y, col_x]] = (green / 255.0 - 0.5) / 0.5;
-            batch[[batch_idx, 2, row_y, col_x]] = (red / 255.0 - 0.5) / 0.5;
+            let r00 = f32::from(rgba[p00]);
+            let r01 = f32::from(rgba[p01]);
+            let r_top = r00 + (f32::from(rgba[p10]) - r00) * fx;
+            let r_bot = r01 + (f32::from(rgba[p11]) - r01) * fx;
+            let red = r_top + (r_bot - r_top) * fy;
+
+            let g00 = f32::from(rgba[p00 + 1]);
+            let g01 = f32::from(rgba[p01 + 1]);
+            let g_top = g00 + (f32::from(rgba[p10 + 1]) - g00) * fx;
+            let g_bot = g01 + (f32::from(rgba[p11 + 1]) - g01) * fx;
+            let green = g_top + (g_bot - g_top) * fy;
+
+            let b00 = f32::from(rgba[p00 + 2]);
+            let b01 = f32::from(rgba[p01 + 2]);
+            let b_top = b00 + (f32::from(rgba[p10 + 2]) - b00) * fx;
+            let b_bot = b01 + (f32::from(rgba[p11 + 2]) - b01) * fx;
+            let blue = b_top + (b_bot - b_top) * fy;
+
+            b_row[col_x] = blue * REC_SCALE - 1.0;
+            g_row[col_x] = green * REC_SCALE - 1.0;
+            r_row[col_x] = red * REC_SCALE - 1.0;
         }
     }
+}
+
+/// Two-level SIMD-friendly argmax over `f32` slices (preserves exact first-index tie breaking).
+#[inline]
+fn argmax_f32(row: &[f32]) -> (usize, f32) {
+    const BLOCK: usize = 64;
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+
+    let (blocks, remainder) = row.as_chunks::<BLOCK>();
+    let mut offset = 0usize;
+    for block in blocks {
+        let mut m = [f32::NEG_INFINITY; 8];
+        for lane in block.as_chunks::<8>().0 {
+            for k in 0..8 {
+                if lane[k] > m[k] {
+                    m[k] = lane[k];
+                }
+            }
+        }
+        let m01 = if m[0] > m[1] { m[0] } else { m[1] };
+        let m23 = if m[2] > m[3] { m[2] } else { m[3] };
+        let m45 = if m[4] > m[5] { m[4] } else { m[5] };
+        let m67 = if m[6] > m[7] { m[6] } else { m[7] };
+        let m03 = if m01 > m23 { m01 } else { m23 };
+        let m47 = if m45 > m67 { m45 } else { m67 };
+        let block_max = if m03 > m47 { m03 } else { m47 };
+
+        if block_max > best_val {
+            for (i, &v) in block.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_idx = offset + i;
+                }
+            }
+        }
+        offset += BLOCK;
+    }
+
+    for (i, &v) in remainder.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = offset + i;
+        }
+    }
+
+    (best_idx, best_val)
 }
 
 /// CTC greedy decoder: index 0 is blank; indices `1..=char_dict.len()` map to `char_dict`.
@@ -1114,21 +1443,14 @@ fn ctc_decode(
     num_classes: usize,
     char_dict: &[String],
 ) -> (String, f32) {
-    let mut text = String::new();
+    let mut text = String::with_capacity(time_steps);
     let mut score_sum = 0.0f32;
     let mut char_count = 0usize;
     let mut prev_idx = 0usize;
 
     for t in 0..time_steps {
         let row = &logits[t * num_classes..(t + 1) * num_classes];
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (c, &val) in row.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_idx = c;
-            }
-        }
+        let (best_idx, best_val) = argmax_f32(row);
         if best_idx != 0
             && best_idx != prev_idx
             && let Some(ch) = char_dict.get(best_idx - 1)
@@ -1270,6 +1592,51 @@ fn parse_yaml_scalar(raw: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod bench_hooks {
+    use super::*;
+
+    pub fn bench_preprocess_det(image: &ImageData) -> (usize, usize, f32) {
+        let (t, w, h) = preprocess_det(image);
+        (w, h, t[[0, 0, 0, 0]])
+    }
+
+    pub fn bench_db_postprocess(prob: &[f32], w: usize, h: usize, orig_w: u32, orig_h: u32) -> usize {
+        let cfg = DetConfig::default_for(PaddleOcrModelVariant::Small);
+        let cancel = CancellationToken::new();
+        db_postprocess(prob, w, h, orig_w, orig_h, &cfg, &cancel)
+            .map_or(0, |q| q.len())
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn bench_fill_crops(image: &ImageData, count: usize) -> f32 {
+        let mut descs = Vec::with_capacity(count);
+        for i in 0..count {
+            let y = 40.0 + (i as f32) * 32.0;
+            let quad = [
+                Point2 { x: 40.0, y },
+                Point2 { x: 520.0, y: y + 4.0 },
+                Point2 { x: 520.0, y: y + 28.0 },
+                Point2 { x: 40.0, y: y + 24.0 },
+            ];
+            if let Some(d) = describe_crop(image, i, quad, REC_MAX_WIDTH) {
+                descs.push(d);
+            }
+        }
+        let max_w = descs.iter().map(|d| d.resized_width).max().unwrap_or(32);
+        let mut batch = Array4::<f32>::zeros((descs.len(), 3, REC_IMG_HEIGHT, max_w));
+        let indices: Vec<usize> = (0..descs.len()).collect();
+        let cancel = CancellationToken::new();
+        fill_rotated_crops_batch(image, &descs, &indices, &mut batch, &cancel).unwrap();
+        batch[[0, 0, 0, 0]]
+    }
+
+    pub fn bench_ctc_decode(logits: &[f32], time_steps: usize, num_classes: usize, dict: &[String]) -> (usize, f32) {
+        let (text, score) = ctc_decode(logits, time_steps, num_classes, dict);
+        (text.len(), score)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1347,6 +1714,31 @@ mod tests {
         // Output bottom-left (y=46, x=1) should be Green -> BGR = (-1, +1, -1).
         assert!(batch[[0, 1, REC_IMG_HEIGHT - 2, 1]] > 0.8, "expected Green at output bottom-left");
         assert!(batch[[0, 2, REC_IMG_HEIGHT - 2, 1]] < -0.8);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn argmax_f32_matches_scalar_reference_on_ties_nans_and_remainders() {
+        for len in [1usize, 7, 8, 63, 64, 65, 127, 128, 129, 257, 1025] {
+            let mut v: Vec<f32> = (0..len)
+                .map(|i| -10.0 + ((i * 37) % 100) as f32 * 0.1)
+                .collect();
+            if len > 5 {
+                v[len / 3] = 42.5;
+                v[len - 2] = 42.5; // tie -> must return first index (len / 3)
+                v[len / 2] = f32::NAN;
+            }
+            let (got_idx, got_val) = argmax_f32(&v);
+            let mut exp_idx = 0usize;
+            let mut exp_val = f32::NEG_INFINITY;
+            for (i, &x) in v.iter().enumerate() {
+                if x > exp_val {
+                    exp_val = x;
+                    exp_idx = i;
+                }
+            }
+            assert_eq!((got_idx, got_val.to_bits()), (exp_idx, exp_val.to_bits()), "len={len}");
+        }
     }
 
     #[test]

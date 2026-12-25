@@ -2,7 +2,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -46,6 +46,7 @@ pub struct CacheStore {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     access_seq: AtomicI64,
+    wal_perms_enforced: AtomicBool,
 }
 
 impl CacheStore {
@@ -70,6 +71,7 @@ impl CacheStore {
             conn: Mutex::new(conn),
             path: Some(path.to_path_buf()),
             access_seq: AtomicI64::new(0),
+            wal_perms_enforced: AtomicBool::new(false),
         };
         store.init_schema()?;
         store.restrict_file_permissions()?;
@@ -84,6 +86,7 @@ impl CacheStore {
             conn: Mutex::new(conn),
             path: None,
             access_seq: AtomicI64::new(0),
+            wal_perms_enforced: AtomicBool::new(true),
         };
         store.init_schema()?;
         Ok(store)
@@ -131,7 +134,10 @@ impl CacheStore {
                 .map_err(|e| CoreError::Cache(format!("failed to enable WAL mode: {e}")))?;
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|e| CoreError::Cache(format!("failed to set synchronous=NORMAL: {e}")))?;
+            let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
         }
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -8000_i64);
 
         let tx = conn
             .transaction()
@@ -161,6 +167,8 @@ impl CacheStore {
                 ON translation_cache(last_accessed_at, last_access_seq);
             CREATE INDEX IF NOT EXISTS idx_translation_exp
                 ON translation_cache(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_translation_created
+                ON translation_cache(created_at);
 
             CREATE TABLE IF NOT EXISTS ocr_cache (
                 cache_key         TEXT PRIMARY KEY,
@@ -175,7 +183,9 @@ impl CacheStore {
             CREATE INDEX IF NOT EXISTS idx_ocr_lru
                 ON ocr_cache(last_accessed_at, last_access_seq);
             CREATE INDEX IF NOT EXISTS idx_ocr_exp
-                ON ocr_cache(expires_at);",
+                ON ocr_cache(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_ocr_created
+                ON ocr_cache(created_at);",
         )
         .map_err(|e| CoreError::Cache(format!("failed to initialize cache schema: {e}")))?;
 
@@ -249,6 +259,26 @@ impl CacheStore {
         Ok(())
     }
 
+    fn ensure_wal_permissions_once(&self) -> CoreResult<()> {
+        if self.wal_perms_enforced.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.restrict_file_permissions()?;
+        #[cfg(unix)]
+        if let Some(path) = self.path.as_deref() {
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            if PathBuf::from(wal_os).exists() {
+                self.wal_perms_enforced.store(true, Ordering::Release);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.wal_perms_enforced.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn next_access_seq(&self) -> i64 {
         self.access_seq.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
@@ -273,16 +303,18 @@ impl CacheStore {
             .conn
             .lock()
             .map_err(|_| CoreError::Cache("cache mutex poisoned".into()))?;
-        let row: Option<(String, i64, Option<i64>)> = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT translated_text, created_at, expires_at
                  FROM translation_cache
                  WHERE cache_key = ?1",
-                params![cache_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .map_err(|e| CoreError::Cache(format!("failed to prepare translation query: {e}")))?;
+        let row: Option<(String, i64, Option<i64>)> = stmt
+            .query_row(params![cache_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(|e| CoreError::Cache(format!("failed to query translation cache: {e}")))?;
+        drop(stmt);
         drop(conn);
 
         let Some((text, created_at, expires_at)) = row else {
@@ -307,11 +339,14 @@ impl CacheStore {
             .conn
             .lock()
             .map_err(|_| CoreError::Cache("cache mutex poisoned".into()))?;
-        conn.execute(
-            "UPDATE translation_cache SET last_accessed_at = ?1, last_access_seq = ?2 WHERE cache_key = ?3",
-            params![now_ms, seq, cache_key],
-        )
-        .map_err(|e| CoreError::Cache(format!("failed to touch translation cache: {e}")))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "UPDATE translation_cache SET last_accessed_at = ?1, last_access_seq = ?2 WHERE cache_key = ?3",
+            )
+            .map_err(|e| CoreError::Cache(format!("failed to prepare translation touch: {e}")))?;
+        stmt.execute(params![now_ms, seq, cache_key])
+            .map_err(|e| CoreError::Cache(format!("failed to touch translation cache: {e}")))?;
+        drop(stmt);
         drop(conn);
         Ok(())
     }
@@ -364,11 +399,15 @@ impl CacheStore {
         let tx = conn
             .transaction()
             .map_err(|e| CoreError::Cache(format!("failed to begin translation write tx: {e}")))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO translation_cache
-                (cache_key, provider_id, source_lang, target_lang, translated_text, created_at, last_accessed_at, last_access_seq, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO translation_cache
+                        (cache_key, provider_id, source_lang, target_lang, translated_text, created_at, last_accessed_at, last_access_seq, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(|e| CoreError::Cache(format!("failed to prepare translation write: {e}")))?;
+            stmt.execute(params![
                 cache_key,
                 provider_id,
                 source_lang,
@@ -378,15 +417,15 @@ impl CacheStore {
                 now_ms,
                 seq,
                 expires_at
-            ],
-        )
-        .map_err(|e| CoreError::Cache(format!("failed to write translation cache: {e}")))?;
+            ])
+            .map_err(|e| CoreError::Cache(format!("failed to write translation cache: {e}")))?;
+        }
 
-        enforce_table_limits(&tx, "translation_cache", ttl_hours, max_entries, now_ms)?;
+        enforce_table_limits(&tx, CacheTable::Translation, ttl_hours, max_entries, now_ms)?;
         tx.commit()
             .map_err(|e| CoreError::Cache(format!("failed to commit translation write tx: {e}")))?;
         drop(conn);
-        self.restrict_file_permissions()?;
+        self.ensure_wal_permissions_once()?;
         Ok(())
     }
 
@@ -406,16 +445,20 @@ impl CacheStore {
             .conn
             .lock()
             .map_err(|_| CoreError::Cache("cache mutex poisoned".into()))?;
-        let row: Option<(String, Option<String>, i64, Option<i64>)> = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT recognized_text, detected_language, created_at, expires_at
                  FROM ocr_cache
                  WHERE cache_key = ?1",
-                params![cache_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
+            .map_err(|e| CoreError::Cache(format!("failed to prepare ocr query: {e}")))?;
+        let row: Option<(String, Option<String>, i64, Option<i64>)> = stmt
+            .query_row(params![cache_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .optional()
             .map_err(|e| CoreError::Cache(format!("failed to query ocr cache: {e}")))?;
+        drop(stmt);
         drop(conn);
 
         let Some((text, detected_language, created_at, expires_at)) = row else {
@@ -443,11 +486,14 @@ impl CacheStore {
             .conn
             .lock()
             .map_err(|_| CoreError::Cache("cache mutex poisoned".into()))?;
-        conn.execute(
-            "UPDATE ocr_cache SET last_accessed_at = ?1, last_access_seq = ?2 WHERE cache_key = ?3",
-            params![now_ms, seq, cache_key],
-        )
-        .map_err(|e| CoreError::Cache(format!("failed to touch ocr cache: {e}")))?;
+        let mut stmt = conn
+            .prepare_cached(
+                "UPDATE ocr_cache SET last_accessed_at = ?1, last_access_seq = ?2 WHERE cache_key = ?3",
+            )
+            .map_err(|e| CoreError::Cache(format!("failed to prepare ocr touch: {e}")))?;
+        stmt.execute(params![now_ms, seq, cache_key])
+            .map_err(|e| CoreError::Cache(format!("failed to touch ocr cache: {e}")))?;
+        drop(stmt);
         drop(conn);
         Ok(())
     }
@@ -496,11 +542,15 @@ impl CacheStore {
         let tx = conn
             .transaction()
             .map_err(|e| CoreError::Cache(format!("failed to begin ocr write tx: {e}")))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO ocr_cache
-                (cache_key, engine_id, recognized_text, detected_language, created_at, last_accessed_at, last_access_seq, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO ocr_cache
+                        (cache_key, engine_id, recognized_text, detected_language, created_at, last_accessed_at, last_access_seq, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|e| CoreError::Cache(format!("failed to prepare ocr write: {e}")))?;
+            stmt.execute(params![
                 cache_key,
                 engine_id,
                 recognized_text,
@@ -509,15 +559,15 @@ impl CacheStore {
                 now_ms,
                 seq,
                 expires_at
-            ],
-        )
-        .map_err(|e| CoreError::Cache(format!("failed to write ocr cache: {e}")))?;
+            ])
+            .map_err(|e| CoreError::Cache(format!("failed to write ocr cache: {e}")))?;
+        }
 
-        enforce_table_limits(&tx, "ocr_cache", ttl_hours, max_entries, now_ms)?;
+        enforce_table_limits(&tx, CacheTable::Ocr, ttl_hours, max_entries, now_ms)?;
         tx.commit()
             .map_err(|e| CoreError::Cache(format!("failed to commit ocr write tx: {e}")))?;
         drop(conn);
-        self.restrict_file_permissions()?;
+        self.ensure_wal_permissions_once()?;
         Ok(())
     }
 
@@ -583,6 +633,7 @@ impl CacheStore {
 
         let stats = query_stats_locked(&conn, self.path.as_deref(), 0, unix_now_ms())?;
         drop(conn);
+        self.wal_perms_enforced.store(false, Ordering::Release);
         self.restrict_file_permissions()?;
         Ok(stats)
     }
@@ -660,39 +711,107 @@ fn measure_sqlite_files_bytes(path: &Path, conn: &Connection) -> u64 {
     total
 }
 
+#[derive(Clone, Copy)]
+enum CacheTable {
+    Translation,
+    Ocr,
+}
+
+impl CacheTable {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Translation => "translation_cache",
+            Self::Ocr => "ocr_cache",
+        }
+    }
+
+    const fn expire_by_expires_at_sql(self) -> &'static str {
+        match self {
+            Self::Translation => {
+                "DELETE FROM translation_cache WHERE expires_at IS NOT NULL AND expires_at <= ?1"
+            }
+            Self::Ocr => "DELETE FROM ocr_cache WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+        }
+    }
+
+    const fn expire_by_created_at_sql(self) -> &'static str {
+        match self {
+            Self::Translation => "DELETE FROM translation_cache WHERE created_at <= ?1",
+            Self::Ocr => "DELETE FROM ocr_cache WHERE created_at <= ?1",
+        }
+    }
+
+    const fn count_sql(self) -> &'static str {
+        match self {
+            Self::Translation => "SELECT COUNT(*) FROM translation_cache",
+            Self::Ocr => "SELECT COUNT(*) FROM ocr_cache",
+        }
+    }
+
+    const fn evict_lru_sql(self) -> &'static str {
+        match self {
+            Self::Translation => {
+                "DELETE FROM translation_cache WHERE cache_key IN (
+                    SELECT cache_key FROM translation_cache
+                    ORDER BY last_accessed_at ASC, last_access_seq ASC, created_at ASC, cache_key ASC
+                    LIMIT ?1
+                )"
+            }
+            Self::Ocr => {
+                "DELETE FROM ocr_cache WHERE cache_key IN (
+                    SELECT cache_key FROM ocr_cache
+                    ORDER BY last_accessed_at ASC, last_access_seq ASC, created_at ASC, cache_key ASC
+                    LIMIT ?1
+                )"
+            }
+        }
+    }
+}
+
 fn enforce_table_limits(
     tx: &rusqlite::Transaction<'_>,
-    table: &str,
+    table: CacheTable,
     ttl_hours: u64,
     max_entries: u32,
     now_ms: i64,
 ) -> CoreResult<()> {
-    // Always purge logically expired entries under both stored `expires_at` and active `ttl_hours`.
-    let min_created_at = min_valid_created_at(now_ms, ttl_hours);
-    let expire_sql = format!(
-        "DELETE FROM {table}
-         WHERE (expires_at IS NOT NULL AND expires_at <= ?1)
-            OR (?2 IS NOT NULL AND created_at <= ?2)"
-    );
-    tx.execute(&expire_sql, params![now_ms, min_created_at])
-        .map_err(|e| CoreError::Cache(format!("failed to expire rows in {table}: {e}")))?;
+    let table_name = table.name();
+    // Split into two indexed range deletes so SQLite uses `idx_*_exp` and `idx_*_created`
+    // instead of a full table scan from an `OR` predicate.
+    {
+        let mut stmt = tx
+            .prepare_cached(table.expire_by_expires_at_sql())
+            .map_err(|e| CoreError::Cache(format!("failed to prepare expire in {table_name}: {e}")))?;
+        stmt.execute(params![now_ms])
+            .map_err(|e| CoreError::Cache(format!("failed to expire rows in {table_name}: {e}")))?;
+    }
+    if let Some(min_created_at) = min_valid_created_at(now_ms, ttl_hours) {
+        let mut stmt = tx
+            .prepare_cached(table.expire_by_created_at_sql())
+            .map_err(|e| {
+                CoreError::Cache(format!("failed to prepare ttl expire in {table_name}: {e}"))
+            })?;
+        stmt.execute(params![min_created_at]).map_err(|e| {
+            CoreError::Cache(format!("failed to expire ttl rows in {table_name}: {e}"))
+        })?;
+    }
 
-    let count_sql = format!("SELECT COUNT(*) FROM {table}");
-    let remaining: i64 = tx
-        .query_row(&count_sql, [], |r| r.get(0))
-        .map_err(|e| CoreError::Cache(format!("failed to count {table}: {e}")))?;
+    let remaining: i64 = {
+        let mut stmt = tx
+            .prepare_cached(table.count_sql())
+            .map_err(|e| CoreError::Cache(format!("failed to prepare count {table_name}: {e}")))?;
+        stmt.query_row([], |r| r.get(0))
+            .map_err(|e| CoreError::Cache(format!("failed to count {table_name}: {e}")))?
+    };
     let max_i64 = i64::from(max_entries);
     let excess = remaining.saturating_sub(max_i64);
     if excess > 0 {
-        let evict_sql = format!(
-            "DELETE FROM {table} WHERE cache_key IN (
-                SELECT cache_key FROM {table}
-                ORDER BY last_accessed_at ASC, last_access_seq ASC, created_at ASC, cache_key ASC
-                LIMIT ?1
-            )"
-        );
-        tx.execute(&evict_sql, params![excess])
-            .map_err(|e| CoreError::Cache(format!("failed to evict LRU rows from {table}: {e}")))?;
+        let mut stmt = tx
+            .prepare_cached(table.evict_lru_sql())
+            .map_err(|e| CoreError::Cache(format!("failed to prepare evict {table_name}: {e}")))?;
+        stmt.execute(params![excess]).map_err(|e| {
+            CoreError::Cache(format!("failed to evict LRU rows from {table_name}: {e}"))
+        })?;
     }
     Ok(())
 }
@@ -951,7 +1070,7 @@ pub fn ocr_cache_key(
     language_hint: Option<&str>,
     image: &ImageData,
 ) -> String {
-    let img_hash = blake3::hash(image.rgba());
+    let img_hash = image.rgba_blake3_hash();
     let mut hasher = blake3::Hasher::new();
     hash_str(&mut hasher, "slex:ocr:v2");
     hash_str(&mut hasher, engine_fingerprint);
@@ -961,7 +1080,7 @@ pub fn ocr_cache_key(
     );
     hasher.update(&image.width().to_le_bytes());
     hasher.update(&image.height().to_le_bytes());
-    hasher.update(img_hash.as_bytes());
+    hasher.update(img_hash);
     hasher.finalize().to_hex().to_string()
 }
 

@@ -1,7 +1,9 @@
 use std::fmt;
 use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
@@ -194,13 +196,44 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// Validated, owned RGBA8 bitmap passed across capture, crop, and OCR layers.
+#[derive(Debug)]
+struct ImageDataInner {
+    rgba: Vec<u8>,
+    rgba_hash: OnceLock<[u8; 32]>,
+}
+
+/// Validated, reference-counted RGBA8 bitmap passed across capture, crop, and OCR layers.
+///
 /// Fields are private to enforce the invariant `rgba.len() == width * height * 4` and size caps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Cloning is O(1) via `Arc`, and the `blake3` pixel digest is computed lazily at most once.
+#[derive(Debug, Clone)]
 pub struct ImageData {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    inner: Arc<ImageDataInner>,
+}
+
+impl PartialEq for ImageData {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && (Arc::ptr_eq(&self.inner, &other.inner) || self.inner.rgba == other.inner.rgba)
+    }
+}
+
+impl Eq for ImageData {}
+
+impl Serialize for ImageData {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut st = serializer.serialize_struct("ImageData", 3)?;
+        st.serialize_field("width", &self.width)?;
+        st.serialize_field("height", &self.height)?;
+        st.serialize_field("rgba", &self.inner.rgba)?;
+        st.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for ImageData {
@@ -250,7 +283,10 @@ impl ImageData {
         Ok(Self {
             width,
             height,
-            rgba,
+            inner: Arc::new(ImageDataInner {
+                rgba,
+                rgba_hash: OnceLock::new(),
+            }),
         })
     }
 
@@ -263,11 +299,18 @@ impl ImageData {
     }
 
     pub fn rgba(&self) -> &[u8] {
-        &self.rgba
+        &self.inner.rgba
+    }
+
+    /// Returns the cached `blake3` digest of the raw RGBA8 pixel buffer (computed at most once).
+    pub fn rgba_blake3_hash(&self) -> &[u8; 32] {
+        self.inner
+            .rgba_hash
+            .get_or_init(|| *blake3::hash(&self.inner.rgba).as_bytes())
     }
 
     pub fn into_rgba(self) -> Vec<u8> {
-        self.rgba
+        Arc::try_unwrap(self.inner).map_or_else(|arc| arc.rgba.clone(), |inner| inner.rgba)
     }
 
     /// Crops the image to `rect`, clamping bounds to the image extents.
@@ -289,31 +332,35 @@ impl ImageData {
         let crop_w = rect.width.min(max_w);
         let crop_h = rect.height.min(max_h);
 
-        let mut out = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 4);
         let src_stride = (self.width as usize) * 4;
         let row_bytes = (crop_w as usize) * 4;
         let x_offset = (rect.x as usize) * 4;
+        let src = self.rgba();
+        let mut out = Vec::with_capacity(row_bytes * (crop_h as usize));
 
         for row in 0..(crop_h as usize) {
             let src_start = ((rect.y as usize) + row) * src_stride + x_offset;
-            out.extend_from_slice(&self.rgba[src_start..src_start + row_bytes]);
+            out.extend_from_slice(&src[src_start..src_start + row_bytes]);
         }
 
         Self::new_rgba(crop_w, crop_h, out)
     }
 
-    /// Encodes the RGBA8 bitmap as PNG bytes.
+    /// Encodes the RGBA8 bitmap as PNG bytes (using fast compression tuned for low-latency OCR uploads).
     pub fn to_png_bytes(&self) -> CoreResult<Vec<u8>> {
-        let mut buf = Vec::new();
+        let est_cap = ((self.width as usize).saturating_mul(self.height as usize) / 2).max(4096);
+        let mut buf = Vec::with_capacity(est_cap);
         {
             let mut encoder = png::Encoder::new(&mut buf, self.width, self.height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::FilterType::Sub);
             let mut writer = encoder
                 .write_header()
                 .map_err(|e| CoreError::InvalidImage(format!("png header error: {e}")))?;
             writer
-                .write_image_data(&self.rgba)
+                .write_image_data(self.rgba())
                 .map_err(|e| CoreError::InvalidImage(format!("png encode error: {e}")))?;
         }
         Ok(buf)
@@ -364,31 +411,44 @@ impl ImageData {
         let info = reader
             .next_frame(&mut raw)
             .map_err(|e| CoreError::InvalidImage(format!("png frame error: {e}")))?;
-        let data = &raw[..info.buffer_size()];
+        let frame_len = info.buffer_size();
 
         let rgba = match info.color_type {
-            png::ColorType::Rgba => data.to_vec(),
+            png::ColorType::Rgba => {
+                raw.truncate(frame_len);
+                raw
+            }
             png::ColorType::Rgb => {
-                let mut out =
-                    Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-                for chunk in data.as_chunks::<3>().0 {
-                    out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                let data = &raw[..frame_len];
+                let mut out = vec![0u8; final_rgba_bytes];
+                for (dst, chunk) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(data.as_chunks::<3>().0)
+                {
+                    *dst = [chunk[0], chunk[1], chunk[2], 255];
                 }
                 out
             }
             png::ColorType::Grayscale => {
-                let mut out =
-                    Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-                for &g in data {
-                    out.extend_from_slice(&[g, g, g, 255]);
+                let data = &raw[..frame_len];
+                let mut out = vec![0u8; final_rgba_bytes];
+                for (dst, &g) in out.as_chunks_mut::<4>().0.iter_mut().zip(data.iter()) {
+                    *dst = [g, g, g, 255];
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
-                let mut out =
-                    Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-                for chunk in data.as_chunks::<2>().0 {
-                    out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+                let data = &raw[..frame_len];
+                let mut out = vec![0u8; final_rgba_bytes];
+                for (dst, chunk) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(data.as_chunks::<2>().0)
+                {
+                    *dst = [chunk[0], chunk[0], chunk[0], chunk[1]];
                 }
                 out
             }
@@ -404,9 +464,13 @@ impl ImageData {
 
     /// Encodes the bitmap as a `data:image/png;base64,...` URI (used by VLM OCR backends).
     pub fn to_png_base64_data_url(&self) -> CoreResult<String> {
+        const PREFIX: &str = "data:image/png;base64,";
         let png_bytes = self.to_png_bytes()?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(png_bytes);
-        Ok(format!("data:image/png;base64,{encoded}"))
+        let encoded_len = png_bytes.len().div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(PREFIX.len() + encoded_len);
+        out.push_str(PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(&png_bytes, &mut out);
+        Ok(out)
     }
 }
 

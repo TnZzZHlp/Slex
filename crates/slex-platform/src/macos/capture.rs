@@ -45,21 +45,37 @@ impl ScreenCapture for MacScreenCapture {
             )));
         }
 
-        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
         // CoreGraphics kCGBitmapByteOrder32Little (0x2000) means BGRA in memory;
         // kCGBitmapByteOrder32Big (0x4000) means ARGB/RGBA.
         let bitmap_info = cg_image.bitmap_info();
         let byte_order = bitmap_info & 0x7000;
         let is_bgra_little = byte_order == 0x2000 || byte_order == 0;
 
-        for row in 0..(height as usize) {
-            let row_start = row * bytes_per_row;
-            let row_slice = &src[row_start..row_start + min_row_bytes];
-            for px in row_slice.as_chunks::<4>().0 {
-                if is_bgra_little {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                } else {
-                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        if is_bgra_little {
+            for (row, dst_row) in rgba.chunks_exact_mut(min_row_bytes).enumerate() {
+                let row_start = row * bytes_per_row;
+                let row_slice = &src[row_start..row_start + min_row_bytes];
+                for (dst, px) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row_slice.as_chunks::<4>().0)
+                {
+                    *dst = [px[2], px[1], px[0], 255];
+                }
+            }
+        } else {
+            for (row, dst_row) in rgba.chunks_exact_mut(min_row_bytes).enumerate() {
+                let row_start = row * bytes_per_row;
+                let row_slice = &src[row_start..row_start + min_row_bytes];
+                for (dst, px) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row_slice.as_chunks::<4>().0)
+                {
+                    *dst = [px[0], px[1], px[2], 255];
                 }
             }
         }

@@ -58,6 +58,8 @@ fn build_http_client_inner(cfg: &NetworkConfig, follow_redirects: bool) -> CoreR
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(1)))
         .read_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("Slex/0.1");
 
     if !follow_redirects {

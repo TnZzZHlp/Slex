@@ -12,6 +12,9 @@ pub mod translator;
 pub mod types;
 pub mod webdav;
 
+#[cfg(test)]
+mod perf_bench;
+
 pub use cache::{CacheStats, CacheStore, default_cache_path_for_config};
 pub use config::{
     AppConfig, CacheConfig, ConfigStore, LogLevel, ModelDownloadSource, OcrOutputView,

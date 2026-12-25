@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
+use serde::Deserialize;
+use serde::de::{self, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -62,6 +64,50 @@ pub(crate) enum SseEvent {
     Done,
 }
 
+#[derive(Deserialize)]
+struct SseChoice {
+    delta: Option<SseDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SseDelta {
+    content: Option<String>,
+}
+
+fn deserialize_first_choice<'de, D>(deserializer: D) -> Result<Option<SseChoice>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct FirstChoiceVisitor;
+
+    impl<'de> Visitor<'de> for FirstChoiceVisitor {
+        type Value = Option<SseChoice>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of choices")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let first = seq.next_element::<SseChoice>()?;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    deserializer.deserialize_seq(FirstChoiceVisitor)
+}
+
+#[derive(Deserialize)]
+struct SsePayloadWrapper {
+    error: Option<Value>,
+    #[serde(default, rename = "choices", deserialize_with = "deserialize_first_choice")]
+    first_choice: Option<SseChoice>,
+}
+
 /// Byte-buffered SSE frame decoder that preserves multi-byte UTF-8 sequences split across TCP chunks
 /// and supports multi-line `data:` SSE events per the WHATWG `EventSource` specification.
 #[derive(Debug, Default)]
@@ -101,10 +147,15 @@ impl SseDecoder {
                 line_bytes = &line_bytes[..line_bytes.len() - 1];
             }
             let line = std::str::from_utf8(line_bytes)
-                .map_err(|e| CoreError::Serialization(format!("invalid UTF-8 in SSE stream: {e}")))?
-                .to_owned();
+                .map_err(|e| CoreError::Serialization(format!("invalid UTF-8 in SSE stream: {e}")))?;
 
-            self.process_line(&line, &mut events)?;
+            process_sse_line(
+                &self.provider_id,
+                &mut self.event_data_lines,
+                &mut self.event_data_bytes,
+                line,
+                &mut events,
+            )?;
             cursor = line_end + 1;
         }
 
@@ -124,100 +175,137 @@ impl SseDecoder {
                 trailing = &trailing[..trailing.len() - 1];
             }
             let line = std::str::from_utf8(trailing)
-                .map_err(|e| CoreError::Serialization(format!("invalid UTF-8 at SSE EOF: {e}")))?
-                .to_owned();
+                .map_err(|e| CoreError::Serialization(format!("invalid UTF-8 at SSE EOF: {e}")))?;
+            process_sse_line(
+                &self.provider_id,
+                &mut self.event_data_lines,
+                &mut self.event_data_bytes,
+                line,
+                &mut events,
+            )?;
             self.buf.clear();
-            self.process_line(&line, &mut events)?;
         }
-        self.flush_event(&mut events)?;
+        flush_sse_event(
+            &self.provider_id,
+            &mut self.event_data_lines,
+            &mut self.event_data_bytes,
+            &mut events,
+        )?;
         Ok(events)
     }
+}
 
-    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> CoreResult<()> {
-        if line.is_empty() {
-            return self.flush_event(events);
-        }
-        // SSE comment / keep-alive line
-        if line.starts_with(':') {
-            return Ok(());
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            let value = rest.strip_prefix(' ').unwrap_or(rest);
-            // Some OpenAI-compatible servers emit consecutive `data: {...}` lines without blank lines.
-            // If we already have a complete standalone JSON object or `[DONE]` buffered, flush it first
-            // only if the buffered lines already parse; otherwise accumulate for multi-line SSE data.
-            if !self.event_data_lines.is_empty() {
-                let candidate = self.event_data_lines.join("\n");
-                if candidate.trim() == "[DONE]"
-                    || serde_json::from_str::<Value>(candidate.trim()).is_ok()
-                {
-                    self.flush_event(events)?;
-                }
-            }
-            if self.event_data_bytes.saturating_add(value.len()) > MAX_SSE_BUFFER_BYTES {
-                return Err(CoreError::Provider {
-                    provider: self.provider_id.clone(),
-                    message: "SSE multi-line event payload exceeded 2 MiB limit".into(),
-                });
-            }
-            self.event_data_bytes += value.len();
-            self.event_data_lines.push(value.to_string());
-        }
-        // Ignore other standard SSE fields (`event:`, `id:`, `retry:`)
-        Ok(())
+fn process_sse_line(
+    provider_id: &str,
+    event_data_lines: &mut Vec<String>,
+    event_data_bytes: &mut usize,
+    line: &str,
+    events: &mut Vec<SseEvent>,
+) -> CoreResult<()> {
+    if line.is_empty() {
+        return flush_sse_event(provider_id, event_data_lines, event_data_bytes, events);
     }
-
-    fn flush_event(&mut self, events: &mut Vec<SseEvent>) -> CoreResult<()> {
-        if self.event_data_lines.is_empty() {
-            return Ok(());
+    // SSE comment / keep-alive line
+    if line.starts_with(':') {
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix("data:") {
+        let value = rest.strip_prefix(' ').unwrap_or(rest);
+        // Some OpenAI-compatible servers emit consecutive `data: {...}` lines without blank lines.
+        // If we already have a complete standalone JSON object or `[DONE]` buffered, flush it first
+        // only if the buffered lines already parse; otherwise accumulate for multi-line SSE data.
+        if !event_data_lines.is_empty() {
+            let is_complete = if event_data_lines.len() == 1 {
+                let single = event_data_lines[0].trim();
+                single == "[DONE]" || serde_json::from_str::<de::IgnoredAny>(single).is_ok()
+            } else {
+                let candidate = event_data_lines.join("\n");
+                let trimmed = candidate.trim();
+                trimmed == "[DONE]" || serde_json::from_str::<de::IgnoredAny>(trimmed).is_ok()
+            };
+            if is_complete {
+                flush_sse_event(provider_id, event_data_lines, event_data_bytes, events)?;
+            }
         }
-        let payload = self.event_data_lines.join("\n");
-        self.event_data_lines.clear();
-        self.event_data_bytes = 0;
-
-        let trimmed = payload.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-        if trimmed == "[DONE]" {
-            events.push(SseEvent::Done);
-            return Ok(());
-        }
-
-        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-            CoreError::Serialization(format!("failed to parse SSE JSON payload: {e}"))
-        })?;
-
-        if let Some(err_obj) = val.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(Value::as_str).map_or_else(|| err_obj.to_string(), ToString::to_string);
+        if event_data_bytes.saturating_add(value.len()) > MAX_SSE_BUFFER_BYTES {
             return Err(CoreError::Provider {
-                provider: self.provider_id.clone(),
-                message: msg,
+                provider: provider_id.to_string(),
+                message: "SSE multi-line event payload exceeded 2 MiB limit".into(),
             });
         }
+        *event_data_bytes += value.len();
+        event_data_lines.push(value.to_string());
+    }
+    // Ignore other standard SSE fields (`event:`, `id:`, `retry:`)
+    Ok(())
+}
 
-        let choice = val.pointer("/choices/0");
+fn flush_sse_event(
+    provider_id: &str,
+    event_data_lines: &mut Vec<String>,
+    event_data_bytes: &mut usize,
+    events: &mut Vec<SseEvent>,
+) -> CoreResult<()> {
+    if event_data_lines.is_empty() {
+        return Ok(());
+    }
+    let joined;
+    let payload: &str = if event_data_lines.len() == 1 {
+        event_data_lines[0].as_str()
+    } else {
+        joined = event_data_lines.join("\n");
+        joined.as_str()
+    };
+
+    let trimmed = payload.trim();
+    let res = if trimmed.is_empty() {
+        Ok(())
+    } else if trimmed == "[DONE]" {
+        events.push(SseEvent::Done);
+        Ok(())
+    } else {
+        parse_sse_json_payload(provider_id, trimmed, events)
+    };
+
+    event_data_lines.clear();
+    *event_data_bytes = 0;
+    res
+}
+
+fn parse_sse_json_payload(
+    provider_id: &str,
+    trimmed: &str,
+    events: &mut Vec<SseEvent>,
+) -> CoreResult<()> {
+    let parsed: SsePayloadWrapper = serde_json::from_str(trimmed).map_err(|e| {
+        CoreError::Serialization(format!("failed to parse SSE JSON payload: {e}"))
+    })?;
+
+    if let Some(err_obj) = parsed.error {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| err_obj.to_string(), ToString::to_string);
+        return Err(CoreError::Provider {
+            provider: provider_id.to_string(),
+            message: msg,
+        });
+    }
+
+    if let Some(choice) = parsed.first_choice {
         let delta = choice
-            .and_then(|c| c.pointer("/delta/content"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let finish_reason = choice
-            .and_then(|c| c.get("finish_reason"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
+            .delta
+            .and_then(|d| d.content)
+            .filter(|s| !s.is_empty());
+        let finish_reason = choice.finish_reason.filter(|s| !s.is_empty());
         if delta.is_some() || finish_reason.is_some() {
             events.push(SseEvent::Chunk {
                 delta,
                 finish_reason,
             });
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[async_trait]

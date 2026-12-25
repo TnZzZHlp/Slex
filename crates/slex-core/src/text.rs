@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// Configurable text preprocessing pipeline executed before dispatching translation requests.
@@ -33,19 +35,44 @@ impl Default for TextCleanOptions {
     }
 }
 
+/// Single-pass line-ending normalization (`\r\n` and `\r` -> `\n`), zero-copy when no `\r` exists.
+fn normalize_line_endings(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&input[seg_start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[seg_start..]);
+    Cow::Owned(out)
+}
+
 /// Cleans raw input text according to `opts`.
 pub fn clean_text(input: &str, opts: &TextCleanOptions) -> String {
-    // 1. Strip UTF-8 BOM and normalize line endings to `\n`.
-    let normalized = input
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    // 1. Strip UTF-8 BOM and normalize line endings to `\n` in at most one pass.
+    let stripped = input.trim_start_matches('\u{feff}');
+    let normalized = normalize_line_endings(stripped);
 
     // 2. Optionally merge single line-breaks within paragraphs.
     let mut text = if opts.merge_line_breaks {
         merge_hard_line_breaks(&normalized)
     } else {
-        normalized
+        normalized.into_owned()
     };
 
     // 3. Optionally split code identifiers.
@@ -59,7 +86,10 @@ pub fn clean_text(input: &str, opts: &TextCleanOptions) -> String {
     }
 
     if opts.trim {
-        text = text.trim().to_string();
+        let trimmed = text.trim();
+        if trimmed.len() != text.len() {
+            text = trimmed.to_string();
+        }
     }
 
     text
@@ -125,21 +155,30 @@ fn is_markdown_structural_line(trimmed: &str) -> bool {
             return true;
         }
     }
-    // Horizontal rule (`---`, `***`, `___`)
-    let non_space: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if non_space.len() >= 3
-        && matches!(non_space[0], '-' | '*' | '_')
-        && non_space.iter().all(|&c| c == non_space[0])
-    {
-        return true;
+    // Horizontal rule (`---`, `***`, `___`) — zero-allocation check.
+    let first_byte = trimmed.as_bytes()[0];
+    if matches!(first_byte, b'-' | b'*' | b'_') {
+        let marker = char::from(first_byte);
+        let mut count = 0usize;
+        let mut all_match = true;
+        for ch in trimmed.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == marker {
+                count += 1;
+            } else {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match && count >= 3 {
+            return true;
+        }
     }
     // Single-line display math (`$$...$$` or `\[...\]`)
-    if (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4)
+    (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4)
         || (trimmed.starts_with("\\[") && trimmed.ends_with("\\]") && trimmed.len() >= 4)
-    {
-        return true;
-    }
-    false
 }
 
 /// Merges single `\n` breaks inside plain prose paragraphs while preserving blank-line paragraph
@@ -148,20 +187,36 @@ fn is_markdown_structural_line(trimmed: &str) -> bool {
 /// Handles PDF word hyphenation (`trans-\nlation` -> `translation`) and avoids inserting
 /// spaces between CJK characters.
 fn merge_hard_line_breaks(input: &str) -> String {
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut out = String::with_capacity(input.len());
+    let mut has_output = false;
+    let mut prose_lines: Vec<&str> = Vec::with_capacity(8);
     let mut code_fence: Option<(char, usize)> = None;
     let mut in_dollar_math = false;
     let mut in_bracket_math = false;
     let mut pending_blank = false;
 
-    let flush_prose = |prose: &mut Vec<&str>, out: &mut Vec<String>, blank: &mut bool| {
+    let push_line = |out: &mut String, has_output: &mut bool, line: &str| {
+        if *has_output {
+            out.push('\n');
+        }
+        out.push_str(line);
+        *has_output = true;
+    };
+
+    let flush_prose = |prose: &mut Vec<&str>,
+                       out: &mut String,
+                       has_output: &mut bool,
+                       blank: &mut bool| {
         if !prose.is_empty() {
-            if *blank && !out.is_empty() {
-                out.push(String::new());
+            if *blank && *has_output {
+                out.push('\n');
             }
             *blank = false;
-            out.push(join_paragraph_lines(prose));
+            if *has_output {
+                out.push('\n');
+            }
+            append_joined_paragraph_lines(out, prose);
+            *has_output = true;
             prose.clear();
         }
     };
@@ -172,21 +227,21 @@ fn merge_hard_line_breaks(input: &str) -> String {
 
         // Inside a fenced code block or multi-line display math block: preserve verbatim.
         if let Some(marker) = code_fence {
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             if is_closing_code_fence(trimmed, marker) {
                 code_fence = None;
             }
             continue;
         }
         if in_dollar_math {
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             if trimmed == "$$" || (trimmed.ends_with("$$") && !trimmed.starts_with("$$")) {
                 in_dollar_math = false;
             }
             continue;
         }
         if in_bracket_math {
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             if trimmed == "\\]" || trimmed.ends_with("\\]") {
                 in_bracket_math = false;
             }
@@ -194,8 +249,8 @@ fn merge_hard_line_breaks(input: &str) -> String {
         }
 
         if trimmed.is_empty() {
-            flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-            if !out_lines.is_empty() {
+            flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+            if has_output {
                 pending_blank = true;
             }
             continue;
@@ -203,77 +258,78 @@ fn merge_hard_line_breaks(input: &str) -> String {
 
         // Opening fenced code block
         if let Some(marker) = parse_code_fence(trimmed) {
-            flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-            if pending_blank && !out_lines.is_empty() {
-                out_lines.push(String::new());
+            flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+            if pending_blank && has_output {
+                out.push('\n');
                 pending_blank = false;
             }
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             code_fence = Some(marker);
             continue;
         }
 
         // Opening multi-line `$$` display math block
         if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
-            flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-            if pending_blank && !out_lines.is_empty() {
-                out_lines.push(String::new());
+            flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+            if pending_blank && has_output {
+                out.push('\n');
                 pending_blank = false;
             }
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             in_dollar_math = true;
             continue;
         }
 
         // Opening multi-line `\[` display math block
         if trimmed == "\\[" || (trimmed.starts_with("\\[") && !trimmed[2..].contains("\\]")) {
-            flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-            if pending_blank && !out_lines.is_empty() {
-                out_lines.push(String::new());
+            flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+            if pending_blank && has_output {
+                out.push('\n');
                 pending_blank = false;
             }
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             in_bracket_math = true;
             continue;
         }
 
         // Structural Markdown line (heading, list, quote, table, hr, single-line display math)
         if is_markdown_structural_line(trimmed) {
-            flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-            if pending_blank && !out_lines.is_empty() {
-                out_lines.push(String::new());
+            flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+            if pending_blank && has_output {
+                out.push('\n');
                 pending_blank = false;
             }
-            out_lines.push(line.to_string());
+            push_line(&mut out, &mut has_output, line);
             continue;
         }
 
         prose_lines.push(line);
     }
 
-    flush_prose(&mut prose_lines, &mut out_lines, &mut pending_blank);
-    out_lines.join("\n")
+    flush_prose(&mut prose_lines, &mut out, &mut has_output, &mut pending_blank);
+    out
 }
 
-fn join_paragraph_lines(lines: &[&str]) -> String {
-    let mut out = String::new();
+fn append_joined_paragraph_lines(out: &mut String, lines: &[&str]) {
+    let start_len = out.len();
     for raw_line in lines {
         let line = raw_line.trim_start();
         if line.is_empty() {
             continue;
         }
-        if out.is_empty() {
+        if out.len() == start_len {
             out.push_str(line);
             continue;
         }
 
-        let prev_char = out.chars().last();
+        let segment = &out[start_len..];
+        let prev_char = segment.chars().next_back();
         let next_char = line.chars().next();
 
         // Handle hyphenated word wrap: e.g. "trans-" + "lation" -> "translation"
         if prev_char == Some('-')
             && next_char.is_some_and(|c| c.is_ascii_alphabetic())
-            && out
+            && segment
                 .chars()
                 .rev()
                 .nth(1)
@@ -285,24 +341,23 @@ fn join_paragraph_lines(lines: &[&str]) -> String {
         }
         out.push_str(line);
     }
-    out
 }
 
 /// Splits `camelCase`, `PascalCase`, `HTTPServer`, `snake_case`, and `kebab-case` tokens.
 fn split_code_identifiers(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len() + 16);
+    let mut chars = input.chars().peekable();
+    let mut prev: Option<char> = None;
 
-    for i in 0..chars.len() {
-        let ch = chars[i];
-        let prev = i.checked_sub(1).map(|idx| chars[idx]);
-        let next = chars.get(i + 1).copied();
+    while let Some(ch) = chars.next() {
+        let next = chars.peek().copied();
 
         if (ch == '_' || ch == '-')
             && prev.is_some_and(char::is_alphanumeric)
             && next.is_some_and(char::is_alphanumeric)
         {
             out.push(' ');
+            prev = Some(ch);
             continue;
         }
 
@@ -318,6 +373,7 @@ fn split_code_identifiers(input: &str) -> String {
         }
 
         out.push(ch);
+        prev = Some(ch);
     }
 
     out
@@ -327,76 +383,78 @@ fn normalize_horizontal_whitespace(input: &str) -> String {
     let mut code_fence: Option<(char, usize)> = None;
     let mut in_dollar_math = false;
     let mut in_bracket_math = false;
+    let mut out = String::with_capacity(input.len());
 
-    input
-        .split('\n')
-        .map(|line| {
-            let trimmed = line.trim();
-            if let Some(marker) = code_fence {
-                if is_closing_code_fence(trimmed, marker) {
-                    code_fence = None;
-                }
-                return line.trim_end().to_string();
+    for (idx, line) in input.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if let Some(marker) = code_fence {
+            if is_closing_code_fence(trimmed, marker) {
+                code_fence = None;
             }
-            if in_dollar_math {
-                if trimmed == "$$" || (trimmed.ends_with("$$") && !trimmed.starts_with("$$")) {
-                    in_dollar_math = false;
-                }
-                return line.trim_end().to_string();
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if in_dollar_math {
+            if trimmed == "$$" || (trimmed.ends_with("$$") && !trimmed.starts_with("$$")) {
+                in_dollar_math = false;
             }
-            if in_bracket_math {
-                if trimmed == "\\]" || trimmed.ends_with("\\]") {
-                    in_bracket_math = false;
-                }
-                return line.trim_end().to_string();
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if in_bracket_math {
+            if trimmed == "\\]" || trimmed.ends_with("\\]") {
+                in_bracket_math = false;
             }
-            if let Some(marker) = parse_code_fence(trimmed) {
-                code_fence = Some(marker);
-                return line.trim_end().to_string();
-            }
-            if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
-                in_dollar_math = true;
-                return line.trim_end().to_string();
-            }
-            if trimmed == "\\[" || (trimmed.starts_with("\\[") && !trimmed[2..].contains("\\]")) {
-                in_bracket_math = true;
-                return line.trim_end().to_string();
-            }
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if let Some(marker) = parse_code_fence(trimmed) {
+            code_fence = Some(marker);
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
+            in_dollar_math = true;
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if trimmed == "\\[" || (trimmed.starts_with("\\[") && !trimmed[2..].contains("\\]")) {
+            in_bracket_math = true;
+            out.push_str(line.trim_end());
+            continue;
+        }
 
-            let leading_indent = if is_markdown_structural_line(trimmed) {
-                let indent_len = line.len() - line.trim_start().len();
-                &line[..indent_len]
-            } else {
-                ""
-            };
-            let body = if leading_indent.is_empty() {
-                line
-            } else {
-                &line[leading_indent.len()..]
-            };
+        let leading_indent = if is_markdown_structural_line(trimmed) {
+            let indent_len = line.len() - line.trim_start().len();
+            &line[..indent_len]
+        } else {
+            ""
+        };
+        let body = if leading_indent.is_empty() {
+            line.trim()
+        } else {
+            line[leading_indent.len()..].trim_end()
+        };
 
-            let mut collapsed = String::with_capacity(line.len());
-            collapsed.push_str(leading_indent);
-            let mut in_space = false;
-            for ch in body.chars() {
-                if ch == ' ' || ch == '\t' {
-                    if !in_space {
-                        collapsed.push(' ');
-                        in_space = true;
-                    }
-                } else {
-                    collapsed.push(ch);
-                    in_space = false;
+        out.push_str(leading_indent);
+        let mut in_space = false;
+        for ch in body.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !in_space {
+                    out.push(' ');
+                    in_space = true;
                 }
-            }
-            if leading_indent.is_empty() {
-                collapsed.trim().to_string()
             } else {
-                collapsed.trim_end().to_string()
+                out.push(ch);
+                in_space = false;
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]

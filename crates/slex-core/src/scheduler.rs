@@ -2580,7 +2580,7 @@ fn image_content_hash(image: &ImageData) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&image.width().to_le_bytes());
     hasher.update(&image.height().to_le_bytes());
-    hasher.update(image.rgba());
+    hasher.update(image.rgba_blake3_hash());
     *hasher.finalize().as_bytes()
 }
 
