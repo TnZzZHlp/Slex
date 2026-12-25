@@ -41,6 +41,18 @@ pub static APP_LOGO: Icon = Icon::svg(
 );
 
 /// Minimalist 24x24 stroke/fill icons matching Material Symbols Outlined from the Stitch screens.
+/// Merge hard line breaks into one flowing line (multiple source lines converge into a single one).
+pub static JOIN_LINES: Icon = Icon::svg(
+    "join_lines",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h9"/><path d="M3 17h9"/><path d="M12 7l5 5"/><path d="M12 17l5-5"/><path d="M17 12h4"/></svg>"#,
+);
+
+/// Remove redundant horizontal spaces (inward-pointing arrows squeeze text together).
+pub static STRIP_SPACES: Icon = Icon::svg(
+    "strip_spaces",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h4"/><path d="M8 9l3 3-3 3"/><path d="M20 12h-4"/><path d="M16 9l-3 3 3 3"/></svg>"#,
+);
+
 pub static SWAP_HORIZ: Icon = Icon::svg(
     "swap_horiz",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l-4 4 4 4"/><path d="M3 14h14"/><path d="M17 4l4 4-4 4"/><path d="M21 8H7"/></svg>"#,

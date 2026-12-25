@@ -256,6 +256,14 @@ pub enum OcrOutputMode {
     Translated,
 }
 
+/// Identity of the OCR result text currently bound to `ocr_result_edit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OcrEditTarget {
+    engine_id: String,
+    mode: OcrOutputMode,
+    provider_id: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslationPhase {
     Idle,
@@ -1251,6 +1259,9 @@ pub struct SlexAppState {
     pub ocr_session: OcrSession,
     pub ocr_copied_feedback: bool,
     pub ocr_copied_clear_at: Option<f64>,
+    pub ocr_result_edit: TextEdit,
+    ocr_result_edit_target: Option<OcrEditTarget>,
+    ocr_result_edit_synced_text: String,
 
     // Settings state (hydrated from AppConfig & persisted on save)
     pub settings_dropdown: Option<&'static str>,
@@ -1569,6 +1580,9 @@ impl SlexAppState {
             ocr_session: OcrSession::default(),
             ocr_copied_feedback: false,
             ocr_copied_clear_at: None,
+            ocr_result_edit: TextEdit::new(""),
+            ocr_result_edit_target: None,
+            ocr_result_edit_synced_text: String::new(),
 
             settings_dropdown: None,
             queued_prompt_changes: Vec::new(),
@@ -1708,6 +1722,7 @@ impl SlexAppState {
             image_size: Some((842, 236)),
             ..OcrSession::default()
         };
+        self.sync_ocr_result_edit_from_active();
     }
 
     pub const fn is_dark(&self, system_dark: bool) -> bool {
@@ -2254,6 +2269,7 @@ impl SlexAppState {
     }
 
     pub fn select_ocr_translation_provider_by_id(&mut self, id: &str) {
+        self.reconcile_ocr_result_edit();
         self.ocr_translation_provider_id = Some(id.to_string());
         self.ocr_session.translation_provider_id = Some(id.to_string());
         self.ocr_dropdown = None;
@@ -2266,6 +2282,7 @@ impl SlexAppState {
                 .find(|tr| tr.provider_id == id)
                 .map_or_else(String::new, |tr| tr.text.clone());
         }
+        self.sync_ocr_result_edit_from_active();
     }
 
     pub fn current_ocr_display_text(&self) -> &str {
@@ -2283,6 +2300,101 @@ impl SlexAppState {
                 }
             }
         }
+    }
+
+    fn current_ocr_edit_target(&self) -> Option<OcrEditTarget> {
+        let engine = self.active_ocr_engine()?;
+        Some(OcrEditTarget {
+            engine_id: engine.id.clone(),
+            mode: self.ocr_mode,
+            provider_id: match self.ocr_mode {
+                OcrOutputMode::Original => None,
+                OcrOutputMode::Translated => self.active_ocr_translation_provider_id(),
+            },
+        })
+    }
+
+    fn write_ocr_result_text(&mut self, target: &OcrEditTarget, text: &str) {
+        if let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == target.engine_id) {
+            match target.mode {
+                OcrOutputMode::Original => eng.recognized_text = text.to_string(),
+                OcrOutputMode::Translated => {
+                    eng.translated_text = text.to_string();
+                    if let Some(tr) = eng.translations.iter_mut().find(|t| {
+                        target
+                            .provider_id
+                            .as_deref()
+                            .is_some_and(|pid| t.provider_id == pid)
+                    }) {
+                        tr.text = text.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes pending `ocr_result_edit` edits back to the bound OCR result fields.
+    fn flush_ocr_result_edit(&mut self) {
+        if self.ocr_result_edit.text == self.ocr_result_edit_synced_text {
+            return;
+        }
+        let text = self.ocr_result_edit.text.clone();
+        if let Some(target) = self.ocr_result_edit_target.clone() {
+            self.write_ocr_result_text(&target, &text);
+        }
+        self.ocr_result_edit_synced_text = text;
+    }
+
+    /// Reloads `ocr_result_edit` from the active engine / mode / translation source.
+    fn sync_ocr_result_edit_from_active(&mut self) {
+        let target = self.current_ocr_edit_target();
+        let text = self.current_ocr_display_text().to_string();
+        self.ocr_result_edit = TextEdit::new(&text);
+        self.ocr_result_edit_synced_text = text;
+        self.ocr_result_edit_target = target;
+    }
+
+    /// Reconciles the live `ocr_result_edit` draft with the underlying OCR result state:
+    /// flush pending edits, otherwise re-sync when the active target or display text changed.
+    fn reconcile_ocr_result_edit(&mut self) {
+        if self.ocr_result_edit.text != self.ocr_result_edit_synced_text {
+            self.flush_ocr_result_edit();
+            return;
+        }
+        let target_mismatch = self.ocr_result_edit_target != self.current_ocr_edit_target();
+        let text_mismatch =
+            self.current_ocr_display_text() != self.ocr_result_edit_synced_text.as_str();
+        if target_mismatch || text_mismatch {
+            self.sync_ocr_result_edit_from_active();
+        }
+    }
+
+    fn apply_ocr_text_transform(&mut self, transform: impl FnOnce(&str) -> String) {
+        if self.current_ocr_display_error().is_some()
+            || self.ocr_session.ocr_recognizing
+            || (self.ocr_mode == OcrOutputMode::Translated
+                && self.is_active_ocr_translation_streaming())
+        {
+            return;
+        }
+        self.flush_ocr_result_edit();
+        let current = self.current_ocr_display_text().to_string();
+        if current.trim().is_empty() {
+            return;
+        }
+        let transformed = transform(&current);
+        if let Some(target) = self.current_ocr_edit_target() {
+            self.write_ocr_result_text(&target, &transformed);
+        }
+        self.sync_ocr_result_edit_from_active();
+    }
+
+    pub fn apply_ocr_remove_line_breaks(&mut self) {
+        self.apply_ocr_text_transform(slex_core::remove_line_breaks);
+    }
+
+    pub fn apply_ocr_remove_spaces(&mut self) {
+        self.apply_ocr_text_transform(slex_core::remove_redundant_spaces);
     }
 
     /// Returns the error relevant to the currently visible OCR output view.
@@ -2315,6 +2427,12 @@ impl SlexAppState {
         }
         self.active_ocr_translation_entry(engine)
             .is_none_or(|tr| tr.streaming)
+    }
+
+    /// Returns `true` when the in-flight OCR translation targets the currently active engine.
+    fn active_ocr_engine_is_translation_target(&self) -> bool {
+        self.ocr_session.target_engine_id.as_deref()
+            == self.active_ocr_engine().map(|e| e.id.as_str())
     }
 
     pub fn select_provider_by_id(&mut self, id: &str) {
@@ -2378,6 +2496,7 @@ impl SlexAppState {
     }
 
     pub fn set_ocr_output_mode(&mut self, mode: OcrOutputMode) {
+        self.reconcile_ocr_result_edit();
         let changed = self.ocr_mode != mode;
         self.ocr_mode = mode;
         if changed {
@@ -2389,9 +2508,11 @@ impl SlexAppState {
                 cfg.ocr.output_view = view;
             });
         }
+        self.sync_ocr_result_edit_from_active();
     }
 
     pub fn toggle_ocr_render_markdown(&mut self) {
+        self.reconcile_ocr_result_edit();
         self.ocr_render_markdown = !self.ocr_render_markdown;
         let enabled = self.ocr_render_markdown;
         self.persist_quick_preference_update(|cfg| {
@@ -2403,10 +2524,12 @@ impl SlexAppState {
         if idx >= self.ocr_engines.len() {
             return;
         }
+        self.reconcile_ocr_result_edit();
         let changed = self.active_ocr_engine_idx != idx;
         self.active_ocr_engine_idx = idx;
         self.ocr_popover_open = false;
         self.ocr_prompt_dropdown_engine_id = None;
+        self.sync_ocr_result_edit_from_active();
 
         if self.is_demo_scene || !changed {
             return;
@@ -2613,6 +2736,7 @@ impl SlexAppState {
             eng.translated_text.clear();
             eng.translations.clear();
         }
+        self.sync_ocr_result_edit_from_active();
     }
 
     pub fn cancel_pending_mini_translation(&mut self) {
@@ -2861,6 +2985,7 @@ impl SlexAppState {
     }
 
     pub fn trigger_copy_ocr(&mut self) {
+        self.reconcile_ocr_result_edit();
         if self.current_ocr_display_error().is_some()
             || (self.ocr_session.running && self.ocr_mode == OcrOutputMode::Translated)
         {
@@ -4112,6 +4237,7 @@ impl SlexAppState {
             eng.ocr_latency_ms = None;
             eng.error = None;
         }
+        self.sync_ocr_result_edit_from_active();
         if clear_notice {
             self.ocr_notice = None;
             self.ocr_prompt_notice_source = None;
@@ -4188,6 +4314,7 @@ impl SlexAppState {
             eng.ocr_latency_ms = None;
             eng.error = None;
         }
+        self.sync_ocr_result_edit_from_active();
         self.ocr_notice = None;
         self.ocr_prompt_notice_source = None;
         if !self.send_backend_cmd_to(
@@ -4209,6 +4336,7 @@ impl SlexAppState {
     }
 
     pub fn send_ocr_to_translator(&mut self, tx: &mut Tx) {
+        self.reconcile_ocr_result_edit();
         let text = self
             .active_ocr_engine()
             .map_or_default(|e| e.recognized_text.clone());
@@ -4407,6 +4535,7 @@ impl SlexAppState {
         }
 
         let prev_active_ocr_id = self.active_ocr_engine().map(|e| e.id.clone());
+        self.flush_ocr_result_edit();
         let prev_ocr_engines = std::mem::take(&mut self.ocr_engines);
         let mut merged_ocr =
             production_ocr_engines_from_config(&candidate.ocr.engines, &candidate.prompts);
@@ -4469,6 +4598,7 @@ impl SlexAppState {
                 .and_then(|id| self.ocr_engines.iter().position(|e| e.id == id))
                 .unwrap_or(0);
         }
+        self.reconcile_ocr_result_edit();
 
         let hotkeys_changed = candidate.hotkeys.translate_input
             != self.config.hotkeys.translate_input
@@ -6322,6 +6452,11 @@ impl SlexAppState {
                             })
                             .collect();
                     }
+                    if self.ocr_mode == OcrOutputMode::Translated
+                        && self.active_ocr_engine_is_translation_target()
+                    {
+                        self.sync_ocr_result_edit_from_active();
+                    }
                     return true;
                 }
 
@@ -6468,7 +6603,14 @@ impl SlexAppState {
                                     true
                                 })
                         });
-                    return updated && is_active;
+                    let changed = updated && is_active;
+                    if changed
+                        && self.ocr_mode == OcrOutputMode::Translated
+                        && self.active_ocr_engine_is_translation_target()
+                    {
+                        self.sync_ocr_result_edit_from_active();
+                    }
+                    return changed;
                 }
                 if self.active_request_id == Some(request_id) {
                     return self
@@ -6507,7 +6649,7 @@ impl SlexAppState {
                         .iter()
                         .find(|p| p.id == provider_id)
                         .map_or_else(|| provider_id.clone(), |p| p.name.clone());
-                    return self
+                    let changed = self
                         .ocr_session
                         .target_engine_id
                         .as_deref()
@@ -6543,6 +6685,13 @@ impl SlexAppState {
                                     true
                                 })
                         });
+                    if changed
+                        && self.ocr_mode == OcrOutputMode::Translated
+                        && self.active_ocr_engine_is_translation_target()
+                    {
+                        self.sync_ocr_result_edit_from_active();
+                    }
+                    return changed;
                 }
                 if self.active_request_id == Some(request_id) {
                     return self
@@ -6587,7 +6736,7 @@ impl SlexAppState {
                         .find(|p| p.id == provider_id)
                         .map_or_else(|| provider_id.clone(), |p| p.name.clone());
                     let formatted_err = format!("OCR 译文失败：{error}");
-                    return self
+                    let changed = self
                         .ocr_session
                         .target_engine_id
                         .as_deref()
@@ -6621,6 +6770,13 @@ impl SlexAppState {
                                     true
                                 })
                         });
+                    if changed
+                        && self.ocr_mode == OcrOutputMode::Translated
+                        && self.active_ocr_engine_is_translation_target()
+                    {
+                        self.sync_ocr_result_edit_from_active();
+                    }
+                    return changed;
                 }
                 if self.active_request_id == Some(request_id)
                     && let Some(item) = self.providers.iter_mut().find(|p| p.id == provider_id)
@@ -6664,6 +6820,11 @@ impl SlexAppState {
                         for tr in &mut eng.translations {
                             tr.streaming = false;
                         }
+                    }
+                    if self.ocr_mode == OcrOutputMode::Translated
+                        && self.active_ocr_engine_is_translation_target()
+                    {
+                        self.sync_ocr_result_edit_from_active();
                     }
                     return true;
                 }
@@ -6791,6 +6952,11 @@ impl SlexAppState {
                     eng.ocr_latency_ms = Some(latency_ms);
                     eng.error = None;
                 }
+                if self.ocr_mode == OcrOutputMode::Original
+                    && resolved_id.as_deref() == self.active_ocr_engine().map(|e| e.id.as_str())
+                {
+                    self.sync_ocr_result_edit_from_active();
+                }
                 if text.trim().is_empty() {
                     self.ocr_session.running = false;
                     if self.ocr_session.detected_codes.is_empty() {
@@ -6900,6 +7066,9 @@ impl SlexAppState {
                     && let Some(eng) = self.ocr_engines.iter_mut().find(|e| e.id == tid)
                 {
                     eng.error = Some(error.clone());
+                }
+                if resolved_id.as_deref() == self.active_ocr_engine().map(|e| e.id.as_str()) {
+                    self.sync_ocr_result_edit_from_active();
                 }
                 self.ocr_notice = Some(clip_failure.map_or_else(
                     || format!("OCR 识别失败：{error}"),
@@ -7751,6 +7920,7 @@ impl SlexAppState {
 
     pub fn poll_tick_with_tx(&mut self, now: f64, mut tx: Option<&mut Tx>) -> bool {
         self.clock_now = now;
+        self.reconcile_ocr_result_edit();
         let was_expanded = self.mini_window_expanded;
         let mut dirty = expire_flag(&mut self.copied_feedback, &mut self.copied_clear_at, now);
         dirty |= expire_flag(

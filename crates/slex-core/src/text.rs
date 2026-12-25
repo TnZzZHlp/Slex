@@ -343,6 +343,169 @@ fn append_joined_paragraph_lines(out: &mut String, lines: &[&str]) {
     }
 }
 
+/// Removes hard line breaks from OCR text while preserving paragraphs and Markdown.
+///
+/// Strips the UTF-8 BOM, normalizes line endings, then merges hard single line breaks while
+/// preserving blank-line paragraphs and Markdown structures (headings, lists, tables, blockquotes,
+/// fenced code blocks and display math blocks).
+pub fn remove_line_breaks(input: &str) -> String {
+    let stripped = input.trim_start_matches('\u{feff}');
+    let normalized = normalize_line_endings(stripped);
+    merge_hard_line_breaks(&normalized)
+}
+
+const fn is_horizontal_space(ch: char) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\u{3000}'
+}
+
+/// Returns the byte length of the Markdown structural prefix to preserve for a trimmed line
+/// (`## `, `- `, `* `, `+ `, `1. `, `> `, leading `|`), or `None` when the line has no such
+/// cleanable prefix.
+fn markdown_cleanable_prefix_len(trimmed: &str) -> Option<usize> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.is_empty() {
+            return Some(hashes);
+        }
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some(hashes + 1);
+        }
+        return None;
+    }
+    if let Some(after) = trimmed.strip_prefix('>') {
+        return Some(if after.starts_with(' ') { 2 } else { 1 });
+    }
+    if trimmed.starts_with('|') {
+        return Some(1);
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return Some(2);
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return Some(digits + 2);
+        }
+    }
+    None
+}
+
+/// Collapses horizontal whitespace runs inside a single already-trimmed line. Whitespace adjacent
+/// to a CJK character is removed entirely (CJK does not need word separation); whitespace between
+/// two non-CJK characters collapses to a single ASCII space.
+fn collapse_horizontal_spaces_cjk(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_horizontal_space(ch) {
+            let mut j = i;
+            while j < chars.len() && is_horizontal_space(chars[j]) {
+                j += 1;
+            }
+            let prev = out.chars().next_back();
+            let next = chars.get(j).copied();
+            if prev.is_some_and(is_cjk) || next.is_some_and(is_cjk) {
+                // Remove the run entirely.
+            } else if prev.is_some() {
+                out.push(' ');
+            }
+            i = j;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Removes redundant horizontal whitespace from OCR text.
+///
+/// Fenced code blocks and multi-line math blocks are preserved verbatim; Markdown structural
+/// prefixes (`## `, `- `, `> `, table pipes, etc.) keep their leading indentation so rendering
+/// stays intact.
+pub fn remove_redundant_spaces(input: &str) -> String {
+    let stripped = input.trim_start_matches('\u{feff}');
+    let normalized = normalize_line_endings(stripped);
+    let mut code_fence: Option<(char, usize)> = None;
+    let mut in_dollar_math = false;
+    let mut in_bracket_math = false;
+    let mut out = String::with_capacity(normalized.len());
+
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+
+        if let Some(marker) = code_fence {
+            if is_closing_code_fence(trimmed, marker) {
+                code_fence = None;
+            }
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if in_dollar_math {
+            if trimmed == "$$" || (trimmed.ends_with("$$") && !trimmed.starts_with("$$")) {
+                in_dollar_math = false;
+            }
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if in_bracket_math {
+            if trimmed == "\\]" || trimmed.ends_with("\\]") {
+                in_bracket_math = false;
+            }
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if let Some(marker) = parse_code_fence(trimmed) {
+            code_fence = Some(marker);
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if trimmed == "$$" || (trimmed.starts_with("$$") && !trimmed[2..].contains("$$")) {
+            in_dollar_math = true;
+            out.push_str(line.trim_end());
+            continue;
+        }
+        if trimmed == "\\[" || (trimmed.starts_with("\\[") && !trimmed[2..].contains("\\]")) {
+            in_bracket_math = true;
+            out.push_str(line.trim_end());
+            continue;
+        }
+
+        let indent_len = line.len() - line.trim_start().len();
+        let leading_indent = &line[..indent_len];
+
+        if let Some(prefix_len) = markdown_cleanable_prefix_len(trimmed) {
+            let prefix = &trimmed[..prefix_len];
+            let remainder = trimmed[prefix_len..].trim();
+            out.push_str(leading_indent);
+            out.push_str(prefix);
+            out.push_str(&collapse_horizontal_spaces_cjk(remainder));
+            continue;
+        }
+
+        if is_markdown_structural_line(trimmed) {
+            // Horizontal rule or single-line display math: keep verbatim.
+            out.push_str(leading_indent);
+            out.push_str(trimmed);
+            continue;
+        }
+
+        out.push_str(&collapse_horizontal_spaces_cjk(line.trim()));
+    }
+
+    out
+}
+
 /// Splits `camelCase`, `PascalCase`, `HTTPServer`, `snake_case`, and `kebab-case` tokens.
 fn split_code_identifiers(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
@@ -505,5 +668,68 @@ mod tests {
             cleaned,
             "## Theorem 1\n- First item\n  - Nested item\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nThis is a wrapped prose paragraph."
         );
+    }
+
+    #[test]
+    fn remove_line_breaks_joins_prose_and_preserves_structure() {
+        assert_eq!(
+            remove_line_breaks("这是一段被\n强制换行的中文\n句子。"),
+            "这是一段被强制换行的中文句子。"
+        );
+        assert_eq!(
+            remove_line_breaks("This is a trans-\nlation tool\nfor speed."),
+            "This is a translation tool for speed."
+        );
+        assert_eq!(
+            remove_line_breaks("First\nline.\n\nSecond\nline."),
+            "First line.\n\nSecond line."
+        );
+        assert_eq!(remove_line_breaks("\u{feff}Hello\r\nworld"), "Hello world");
+    }
+
+    #[test]
+    fn remove_line_breaks_preserves_markdown_and_math() {
+        let input = "## Title\n- item one\n- item two\n\n```rust\nlet x = 1;\n```\n\n$$\na + b\n$$\n\nWrapped\nparagraph.";
+        let out = remove_line_breaks(input);
+        assert_eq!(
+            out,
+            "## Title\n- item one\n- item two\n\n```rust\nlet x = 1;\n```\n\n$$\na + b\n$$\n\nWrapped paragraph."
+        );
+    }
+
+    #[test]
+    fn remove_redundant_spaces_handles_cjk_and_latin() {
+        assert_eq!(
+            remove_redundant_spaces("今 天 天 气 真 好 ， 25 度"),
+            "今天天气真好，25度"
+        );
+        assert_eq!(
+            remove_redundant_spaces("今\u{3000}天\u{3000}天\u{3000}气"),
+            "今天天气"
+        );
+        assert_eq!(remove_redundant_spaces("Hello   \t  world"), "Hello world");
+        assert_eq!(remove_redundant_spaces("版本 3 是 最新"), "版本3是最新");
+    }
+
+    #[test]
+    fn remove_redundant_spaces_preserves_blocks_and_prefixes() {
+        let input = "##  Hello   世界\n- item   one\n  - nested   item\n\n```\nlet   x = 1;\n```\n\n$$\na   + b\n$$\n\nplain  text   line";
+        let out = remove_redundant_spaces(input);
+        assert_eq!(
+            out,
+            "## Hello世界\n- item one\n  - nested item\n\n```\nlet   x = 1;\n```\n\n$$\na   + b\n$$\n\nplain text line"
+        );
+    }
+
+    #[test]
+    fn remove_redundant_spaces_handles_empty_input() {
+        assert_eq!(remove_redundant_spaces(""), "");
+        assert_eq!(remove_line_breaks(""), "");
+    }
+
+    #[test]
+    fn remove_redundant_spaces_does_not_treat_hash_tag_as_heading() {
+        assert_eq!(remove_redundant_spaces("  #tag   测 试"), "#tag测试");
+        assert_eq!(remove_redundant_spaces("#1 例 子"), "#1例子");
     }
 }

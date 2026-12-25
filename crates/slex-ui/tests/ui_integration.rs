@@ -352,6 +352,86 @@ fn ocr_pipeline_runs_real_backend_and_routes_translation_to_ocr_panel() {
 }
 
 #[test]
+fn ocr_text_transforms_skip_streaming_translation_but_apply_in_original_mode() {
+    let (mut st, _mock) = mock_platform_state("ocr-transform-streaming");
+    st.ocr_engines[0].recognized_text = "第一行\n第二行".into();
+    st.ocr_engines[0].recognized_for_image_seq = Some(1);
+    st.ocr_session.running = true;
+    st.ocr_session.ocr_recognizing = false;
+    st.ocr_session.translation_provider_id = Some("mock".into());
+    st.ocr_engines[0].translated_text = "第 一 行\n第 二 行".into();
+    st.ocr_engines[0].translations = vec![state::OcrTranslationResult {
+        provider_id: "mock".into(),
+        provider_name: "Mock".into(),
+        text: "第 一 行\n第 二 行".into(),
+        error: None,
+        streaming: true,
+        completed: false,
+        from_cache: false,
+    }];
+
+    // Translated view with an active streaming translation: transforms must be no-ops.
+    st.set_ocr_output_mode(OcrOutputMode::Translated);
+    assert_eq!(st.current_ocr_display_text(), "第 一 行\n第 二 行");
+    st.apply_ocr_remove_line_breaks();
+    st.apply_ocr_remove_spaces();
+    assert_eq!(st.current_ocr_display_text(), "第 一 行\n第 二 行");
+
+    // Original view (recognition already done, background translation still streaming):
+    // transforms apply to the recognized text.
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    st.apply_ocr_remove_line_breaks();
+    assert_eq!(st.ocr_engines[0].recognized_text, "第一行第二行");
+
+    st.ocr_engines[0].recognized_text = "第一 行".into();
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    st.apply_ocr_remove_spaces();
+    assert_eq!(st.ocr_engines[0].recognized_text, "第一行");
+}
+
+#[test]
+fn background_translation_events_do_not_clobber_original_mode_edit() {
+    let (mut st, _mock) = mock_platform_state("ocr-original-edit-guard");
+    st.ocr_engines[0].recognized_text = "Recognized original".into();
+    st.ocr_engines[0].recognized_for_image_seq = Some(1);
+    st.ocr_session.running = true;
+    st.ocr_session.request_id = Some(RequestId(1));
+    st.ocr_session.target_engine_id = Some("system_native".into());
+    st.ocr_session.translation_provider_id = Some("mock".into());
+    st.ocr_engines[0].translations = vec![state::OcrTranslationResult {
+        provider_id: "mock".into(),
+        provider_name: "Mock".into(),
+        text: String::new(),
+        error: None,
+        streaming: true,
+        completed: false,
+        from_cache: false,
+    }];
+
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    st.ocr_result_edit = TextEdit::new("User edited original");
+
+    assert!(st.apply_backend_event(BackendEvent::ProviderDelta {
+        request_id: RequestId(1),
+        provider_id: "mock".into(),
+        attempt_id: AttemptId(1),
+        delta: "partial translation".into(),
+    }));
+    assert_eq!(st.ocr_result_edit.text, "User edited original");
+
+    assert!(st.apply_backend_event(BackendEvent::ProviderCompleted {
+        request_id: RequestId(1),
+        provider_id: "mock".into(),
+        attempt_id: AttemptId(1),
+        full_text: "full translation".into(),
+        latency_ms: 5,
+        from_cache: false,
+    }));
+    assert_eq!(st.ocr_result_edit.text, "User edited original");
+    assert_eq!(st.ocr_engines[0].translations[0].text, "full translation");
+}
+
+#[test]
 fn independent_windows_render_borderless_translucent_views_and_separate_pins() {
     let env = Env {
         system_dark: false,
@@ -4840,4 +4920,151 @@ fn paddle_ocr_local_and_api_presets_switch_models_validate_and_persist() {
     slex_core::ConfigStore::save_atomic(&path, &candidate).expect("save config");
     let reloaded = slex_core::ConfigStore::load_or_default(&path).expect("reload config");
     assert_eq!(reloaded.ocr.engines, candidate.ocr.engines);
+}
+
+#[test]
+fn ocr_result_edit_syncs_to_render_and_copy() {
+    let (mut st, mock) = mock_platform_state("ocr-edit-sync");
+    st.ocr_engines[0].recognized_text = "Hello\nworld".into();
+    st.ocr_mode = OcrOutputMode::Original;
+
+    // Switching to source view reconciles the editor with the underlying recognized text.
+    st.toggle_ocr_render_markdown();
+    assert!(!st.ocr_render_markdown);
+    assert_eq!(st.ocr_result_edit.text, "Hello\nworld");
+
+    // Simulate a live edit, then switch back to rendered view (which flushes the edit).
+    st.ocr_result_edit = TextEdit::new("Edited\ntext here");
+    st.toggle_ocr_render_markdown();
+    assert!(st.ocr_render_markdown);
+    assert_eq!(st.current_ocr_display_text(), "Edited\ntext here");
+
+    // Copying must always read the latest edited content.
+    st.trigger_copy_ocr();
+    assert_eq!(mock.read_text().unwrap().as_deref(), Some("Edited\ntext here"));
+}
+
+#[test]
+fn ocr_edit_preserves_original_translated_and_engine_separately() {
+    let (mut st, _mock) = mock_platform_state("ocr-edit-separate");
+    st.ocr_engines[0].recognized_text = "eng0 original".into();
+    st.ocr_engines[0].translated_text = "eng0 translated".into();
+    let mut second = st.ocr_engines[0].clone();
+    second.id = "engine-1".into();
+    second.recognized_text = "eng1 original".into();
+    second.translated_text = "eng1 translated".into();
+    st.ocr_engines.push(second);
+
+    // Original view edit is flushed when switching to Translated and restored on the way back.
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    assert_eq!(st.ocr_result_edit.text, "eng0 original");
+    st.ocr_result_edit = TextEdit::new("eng0 original EDITED");
+    st.set_ocr_output_mode(OcrOutputMode::Translated);
+    assert_eq!(st.current_ocr_display_text(), "eng0 translated");
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    assert_eq!(st.current_ocr_display_text(), "eng0 original EDITED");
+
+    // Translated view edit is retained independently.
+    st.set_ocr_output_mode(OcrOutputMode::Translated);
+    st.ocr_result_edit = TextEdit::new("eng0 translated EDITED");
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    st.set_ocr_output_mode(OcrOutputMode::Translated);
+    assert_eq!(st.current_ocr_display_text(), "eng0 translated EDITED");
+
+    // Engine switching never leaks edits between engines.
+    st.select_ocr_engine(1);
+    assert_eq!(st.current_ocr_display_text(), "eng1 translated");
+    st.select_ocr_engine(0);
+    assert_eq!(st.current_ocr_display_text(), "eng0 translated EDITED");
+}
+
+#[test]
+fn ocr_cleanup_buttons_transform_current_display_text() {
+    let (mut st, _mock) = mock_platform_state("ocr-cleanup-buttons-state");
+    st.ocr_engines[0].recognized_text = "这是第一行\n这是第二行".into();
+    st.ocr_mode = OcrOutputMode::Original;
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+
+    st.apply_ocr_remove_line_breaks();
+    assert_eq!(st.current_ocr_display_text(), "这是第一行这是第二行");
+    assert_eq!(st.ocr_result_edit.text, "这是第一行这是第二行");
+
+    st.ocr_engines[0].recognized_text = "今 天 天 气 真 好".into();
+    st.apply_ocr_remove_spaces();
+    assert_eq!(st.current_ocr_display_text(), "今天天气真好");
+    assert_eq!(st.ocr_result_edit.text, "今天天气真好");
+}
+
+#[test]
+fn ocr_cleanup_buttons_work_in_render_and_source_views() {
+    let path = temp_config_path("ocr-cleanup-buttons-ui");
+    let cfg = AppConfig::default();
+    ConfigStore::save_atomic(&path, &cfg).unwrap();
+    let mock = MockPlatform::new();
+    let st = SlexAppState::from_config_and_platform(path, mock.into_services());
+    let env = Env::default();
+    let mut rt = Runtime::new(st, windows::view_ocr_window, (840.0, 480.0), env);
+
+    rt.state.ocr_engines[0].recognized_text = "这是第一行\n这是第二行".into();
+    rt.state.ocr_mode = OcrOutputMode::Original;
+    rt.state.set_ocr_output_mode(OcrOutputMode::Original);
+    assert!(rt.state.ocr_render_markdown);
+    rt.frame(0.0);
+    assert!(rt.find("ocr-remove-newlines").is_some());
+    assert!(rt.find("ocr-remove-spaces").is_some());
+
+    // Render view: the cleanup button transforms the visible text and syncs the editor.
+    tap_key(&mut rt, "ocr-remove-newlines");
+    assert_eq!(rt.state.current_ocr_display_text(), "这是第一行这是第二行");
+    assert_eq!(rt.state.ocr_result_edit.text, "这是第一行这是第二行");
+
+    // Source view: the editable text input is present and the space-strip button works.
+    tap_key(&mut rt, "ocr-render-toggle");
+    assert!(!rt.state.ocr_render_markdown);
+    assert!(rt.find("ocr-result-text").is_some());
+    rt.state.ocr_engines[0].recognized_text = "今 天 天 气 真 好".into();
+    rt.state.set_ocr_output_mode(OcrOutputMode::Original);
+    tap_key(&mut rt, "ocr-remove-spaces");
+    assert_eq!(rt.state.current_ocr_display_text(), "今天天气真好");
+    assert_eq!(rt.state.ocr_result_edit.text, "今天天气真好");
+}
+
+#[test]
+fn ocr_cleanup_buttons_ignore_loading_and_streaming_states() {
+    let (mut st, _mock) = mock_platform_state("ocr-cleanup-loading");
+    st.ocr_engines[0].recognized_text = "这是第一行\n这是第二行".into();
+    st.ocr_mode = OcrOutputMode::Original;
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+
+    // Recognizing state: no-op.
+    st.ocr_session.ocr_recognizing = true;
+    st.apply_ocr_remove_line_breaks();
+    assert_eq!(st.current_ocr_display_text(), "这是第一行\n这是第二行");
+
+    // Streaming translation state: no-op.
+    st.ocr_session.ocr_recognizing = false;
+    st.ocr_session.running = true;
+    st.ocr_session.translation_provider_id = Some("mock".into());
+    st.ocr_engines[0].translated_text = "第 一 行\n第 二 行".into();
+    st.ocr_engines[0].translations = vec![state::OcrTranslationResult {
+        provider_id: "mock".into(),
+        provider_name: "Mock".into(),
+        text: "第 一 行\n第 二 行".into(),
+        error: None,
+        streaming: true,
+        completed: false,
+        from_cache: false,
+    }];
+    st.set_ocr_output_mode(OcrOutputMode::Translated);
+    assert!(st.is_active_ocr_translation_streaming());
+    st.apply_ocr_remove_line_breaks();
+    st.apply_ocr_remove_spaces();
+    assert_eq!(st.current_ocr_display_text(), "第 一 行\n第 二 行");
+
+    // Error state: no-op.
+    st.ocr_session.running = false;
+    st.ocr_session.error = Some("识别失败".into());
+    st.set_ocr_output_mode(OcrOutputMode::Original);
+    st.apply_ocr_remove_line_breaks();
+    assert_eq!(st.current_ocr_display_text(), "这是第一行\n这是第二行");
 }

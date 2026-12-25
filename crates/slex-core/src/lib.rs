@@ -31,7 +31,7 @@ pub use protocol::{
     WebDavOpKind,
 };
 pub use runtime::BackendHandle;
-pub use text::{TextCleanOptions, clean_text};
+pub use text::{TextCleanOptions, clean_text, remove_line_breaks, remove_redundant_spaces};
 pub use translator::{TranslateRequest, Translator};
 pub use types::{
     AttemptId, BarcodeFormat, DetectedCode, ImageData, Language, OcrBlock, OcrMode, OcrResult,

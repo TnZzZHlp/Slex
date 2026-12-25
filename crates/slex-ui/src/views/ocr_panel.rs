@@ -581,14 +581,22 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
             }
 
             if show_text_area {
+                let has_recognized = s
+                    .active_ocr_engine()
+                    .is_some_and(|e| !e.recognized_text.is_empty());
+                // Once recognition completes for the current screenshot, keep the source editor
+                // mounted even when the user temporarily clears the text (avoids focus loss).
+                let has_result_context = s
+                    .active_ocr_engine()
+                    .is_some_and(|e| e.recognized_for_image_seq.is_some())
+                    || s.is_demo_scene;
+                let is_streaming = s.ocr_mode == OcrOutputMode::Translated
+                    && s.is_active_ocr_translation_streaming();
                 let (display, muted) = if raw.is_empty() {
-                    let has_recognized = s
-                        .active_ocr_engine()
-                        .is_some_and(|e| !e.recognized_text.is_empty());
-                    if s.ocr_session.running
-                        && (s.ocr_mode == OcrOutputMode::Original
-                            || !has_recognized
-                            || s.is_active_ocr_translation_streaming())
+                    if s.ocr_session.ocr_recognizing
+                        || (s.ocr_session.running
+                            && s.ocr_mode == OcrOutputMode::Translated
+                            && (!has_recognized || s.is_active_ocr_translation_streaming()))
                     {
                         let loading = if has_recognized && s.ocr_mode == OcrOutputMode::Translated {
                             "正在翻译识别文本..."
@@ -596,6 +604,8 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
                             "正在识别图像文本..."
                         };
                         (loading, true)
+                    } else if has_result_context {
+                        (raw, false)
                     } else {
                         (
                             match s.ocr_mode {
@@ -615,8 +625,6 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
                         .hard_breaks(true)
                         .html_as_text(true)
                         .math_allow_suffix(true);
-                    let is_streaming = s.ocr_mode == OcrOutputMode::Translated
-                        && s.is_active_ocr_translation_streaming();
                     Markdown::new(display)
                         .key("ocr-result-markdown")
                         .style(md_style)
@@ -626,6 +634,19 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
                         .scroll_wide(true)
                         .streaming(is_streaming)
                         .build(&kit)
+                } else if !muted && !is_streaming && !s.ocr_session.ocr_recognizing {
+                    let placeholder = match s.ocr_mode {
+                        OcrOutputMode::Original => "编辑 OCR 识别结果...",
+                        OcrOutputMode::Translated => "编辑 OCR 译文结果...",
+                    };
+                    text_input(&s.ocr_result_edit, body_font)
+                        .key("ocr-result-text")
+                        .label("编辑 OCR 结果文本")
+                        .placeholder(placeholder, t.text_secondary)
+                        .color(t.text_primary)
+                        .w_full()
+                        .min_h(160.0)
+                        .on_edit(|st: &mut SlexAppState| &mut st.ocr_result_edit)
                 } else {
                     text(display)
                         .key("ocr-result-text")
@@ -963,6 +984,24 @@ pub fn view_ocr_panel(s: &SlexAppState, t: &SlexTheme, dark: bool, layer: &mut V
     }
 
     output_actions = output_actions
+        .child(icon_button(
+            "ocr-remove-newlines",
+            &icons::JOIN_LINES,
+            15.0,
+            "智能去除换行",
+            false,
+            t,
+            SlexAppState::apply_ocr_remove_line_breaks,
+        ))
+        .child(icon_button(
+            "ocr-remove-spaces",
+            &icons::STRIP_SPACES,
+            15.0,
+            "智能去除空格",
+            false,
+            t,
+            SlexAppState::apply_ocr_remove_spaces,
+        ))
         .child(render_toggle)
         .child(toolbar_copy_button(
             "ocr-copy",
